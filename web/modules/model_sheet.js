@@ -12,7 +12,7 @@
  * leaving for the page, or the caller's `close()` close it; a pick closes it through the caller, a Pin and a tier
  * do not. Focus returns to `returnFocus` when the keyboard closed it. The bottom sheet is modal over its scrim
  * (DESIGN §10 "Layers and dismissal"): a press on the scrim closes it and only it, at the press's own click, so the
- * tap that dismisses reaches nothing beneath; Back gives it its Escape first (layers.js `back()`). Being modal, it
+ * tap that dismisses reaches nothing beneath; Back closes it alone (layers.js bindDialogLayer). Being modal, it
  * holds the focus (bindDialogFocus): opened by a finger the sheet itself takes it, so no keyboard rises, and Tab and
  * Shift+Tab wrap inside it, never reaching what lies under the scrim. The page's notices wait behind it (toast.js), so
  * what a Pin or a tier answers while it stays open is said in it (`modalNotice(handle.el, page)`, named at the press) and
@@ -25,6 +25,7 @@ import { createModelList, modelSearchField } from './model_list.js';
 import { createTierStrip, pinDecides } from './processing_choice.js';
 import { disposeNotices } from './toast.js';
 import { bindDialogFocus } from './ui_interactions.js';
+import { bindDialogLayer } from './layers.js';
 
 let serial = 0;
 let current = null;
@@ -83,7 +84,7 @@ export function openModelSheet({ anchor, label = 'Model', head = null, list, tie
 
     let closed = false;
     let position = null;
-    let disposeFocus = null;
+    let disposeFocus = null, disposeLayer = null;
     let askedPin = '';
     let askedSettings = false;
     let settingsRead = null;
@@ -173,6 +174,7 @@ export function openModelSheet({ anchor, label = 'Model', head = null, list, tie
         sheet.removeEventListener('focusout', onFocusOut);
         scrim?.removeEventListener('click', onScrim);
         position?.destroy?.();
+        disposeLayer?.();
         disposeFocus?.({ restoreFocus: false });  // the focus goes back below, once, as it does for the floating sheet
         rows.destroy();
         strip?.destroy();
@@ -199,7 +201,9 @@ export function openModelSheet({ anchor, label = 'Model', head = null, list, tie
     // Under a finger opening raises no keyboard: the field takes focus on its own press. A keyboard or a mouse starts
     // in the field. The bottom sheet traps Tab; a finger's sheet starts on itself, so the focus is already inside.
     const finger = Boolean(coarse());
-    if (bottom) disposeFocus = bindDialogFocus(sheet, { initialFocus: finger ? sheet : input, returnFocus: null });
-    else if (!finger) input.focus({ preventScroll: true });
+    if (bottom) {
+        disposeFocus = bindDialogFocus(sheet, { initialFocus: finger ? sheet : input, returnFocus: null });
+        disposeLayer = bindDialogLayer(sheet, () => close({ focus: true }));
+    } else if (!finger) input.focus({ preventScroll: true });
     return handle;
 }

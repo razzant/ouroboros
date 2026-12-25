@@ -400,6 +400,62 @@ def test_a_menu_opened_during_a_reread_survives_it(skills_browser, browser_name)
             skills.close(browser)
 
 
+@pytest.mark.parametrize("browser_name", ["chromium", "webkit"])
+def test_late_installed_grant_leaves_a_newer_installed_menu_in_charge_of_back(skills_browser, browser_name):
+    from playwright.sync_api import expect
+
+    browser = getattr(skills_browser, browser_name).launch(headless=True)
+    skills = None
+    try:
+        page = browser.new_page(viewport={"width": 390, "height": 844})
+        alpha = {**WEATHER, "name": "alpha", "type": "extension", "review_status": "clean",
+                 "review_gate": {"executable_review": True},
+                 "grants": {"all_granted": False, "missing_keys": ["EXAMPLE_KEY"]}}
+        skills = open_skills(page, extensions=[alpha, WEATHER])
+        page.goto(URL, wait_until="networkidle")
+        # The harness mounts Skills alone. Give it the same Back dispatcher as the app.
+        page.evaluate("async () => { window.shell = (await import('/static/modules/layers.js')).createLayerStack({shell: true}); }")
+        grant = page.locator('.skills-card[data-skill="alpha"] [data-skill-action="grant"]').first
+        more = page.locator('.skills-card[data-skill="weather"] [data-skill-menu-trigger]')
+        menu = page.locator('body > .skills-card-menu-dialog[open]:not([data-leaving])')
+        question = page.locator(".confirm-dialog")
+        path = "/api/extensions"
+
+        skills.hold.add(path)
+        grant.click()
+        skills.wait_for_request(path)
+        expect(grant).to_be_disabled()
+        more.click()
+        expect(menu).to_be_visible()
+        skills.hold.discard(path)
+        skills.release(path)
+        expect(grant).to_be_enabled()  # wait for the deferred action to settle, not just for the HTTP response
+        expect(question).to_have_count(0)
+        expect(menu).to_be_visible()
+        assert not skills.posts
+
+        assert page.evaluate("window.shell.back('host-back')")
+        expect(menu).to_have_count(0)
+        expect(more).to_be_focused()
+        # The focus that came back is live: the keyboard opens the same menu from it, and Back returns there again.
+        page.keyboard.press("Enter")
+        expect(menu).to_be_visible()
+        assert page.evaluate("window.shell.back('host-back')")
+        expect(menu).to_have_count(0)
+        expect(more).to_be_focused()
+        grant.click()
+        expect(question).to_contain_text("Grant access to alpha")
+        question.locator("[data-confirm-ok]").click()
+        path = "/api/skills/alpha/grants"
+        skills.wait_for_count(("POST", path), 1)
+        assert skills.posted(path) == [{"items": ["EXAMPLE_KEY"], "expected_content_hash": alpha["content_hash"]}]
+    finally:
+        if skills:
+            skills.close(browser)
+        else:
+            browser.close()
+
+
 UNMET = {"name": "error_tracker", "state": "unmet", "reason": "grant", "detail": "It needs your grant for SENTRY_DSN.",
          "process": {"role": "server"}}
 

@@ -1,9 +1,11 @@
 import { apiClient } from './api_client.js';
+import { captureQuestionTurn } from './confirm_dialog.js';
 import { fmt } from './i18n.js';
 import { rosterHandles } from './route_editor_primitives.js';
 
 /** `/review` runs on one enabled catalog row (absent `enabled` = on), named as its Settings card; none = the Main model. */
 export async function chooseAndSendReview({ openConfirmDialog, ws, readSettings = apiClient.settings }) {
+    const newest = captureQuestionTurn();  // the settings may answer late: what is opened or typed meanwhile is kept
     let settings, rows;
     try {
         settings = await readSettings();
@@ -12,7 +14,7 @@ export async function chooseAndSendReview({ openConfirmDialog, ws, readSettings 
     } catch {}
     if (!Array.isArray(rows)) rows = null;
     const handles = rosterHandles(rows, '');
-    const answer = await openConfirmDialog({
+    const asks = newest(), answer = asks && await openConfirmDialog({ ...asks,
         title: 'Deep self-review', input: true, confirmLabel: 'Queue review',
         body: `Who reviews the whole system?${rows ? '' : '\nThe subagent catalog could not be read, so only Main is available.'}`,
         choices: [{ value: '', label: 'Main model (default)' }, ...(rows || []).flatMap((row, index) =>

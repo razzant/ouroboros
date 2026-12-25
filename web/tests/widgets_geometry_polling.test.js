@@ -80,6 +80,8 @@ function resizeHarness({
     const styleWrites = { set: 0, remove: 0 };
     let observerCallback = null;
     let observerDisconnects = 0;
+    let mutationCallback = null;
+    let mutationRecords = [];
     let frameId = 0;
     const frames = new Map();
     // Every box and computed style the reporter reads (not the presence check of the root's box below).
@@ -91,16 +93,32 @@ function resizeHarness({
         frames.clear();
         pending.forEach((callback) => callback());
     };
-    // The reporter's timers (window.setTimeout), run only when a case says so, as a frame out of view sees them.
+    // The reporter's timers (window.setTimeout), run only when a case says so: all at once, as a frame out of view sees
+    // them (`flushTimers`), or each when it is due as the document's clock goes on (`pass`).
+    let clock = 1000;
     let timerId = 0;
     const timers = new Map();
     const timerDelays = [];
     const flushTimers = () => {
         const pending = [...timers.values()];
         timers.clear();
-        pending.forEach((callback) => callback());
+        pending.forEach(({ callback }) => callback());
+    };
+    const pass = (ms) => {
+        const until = clock + ms;
+        for (;;) {
+            const [id, timer] = [...timers].sort(([, one], [, other]) => one.due - other.due)[0] || [];
+            if (!timer || timer.due > until) break;
+            clock = timer.due;
+            timers.delete(id);
+            timer.callback();
+        }
+        clock = until;
     };
     // The reporter owns overflow-y and writes nothing else: any other declaration it set would fail here.
+    const queueStyleChange = (target) => {
+        if (mutationCallback) mutationRecords.push({ type: 'attributes', attributeName: 'style', target });
+    };
     const createStyle = (label, initial = {}) => {
         const declarations = new Map();
         if (initial.value) declarations.set('overflow-y', initial);
@@ -115,12 +133,14 @@ function resizeHarness({
                 declarations.set(name, { value, priority });
                 styleWrites.set += 1;
                 sequence.push(`${label}:set:${value}:${priority}`);
+                queueStyleChange(label === 'html' ? documentElement : body);
             },
             removeProperty(name) {
                 assert.equal(name, 'overflow-y', `${label}: the reporter removed ${name}`);
                 declarations.delete(name);
                 styleWrites.remove += 1;
                 sequence.push(`${label}:remove`);
+                queueStyleChange(label === 'html' ? documentElement : body);
             },
         };
     };
@@ -221,7 +241,12 @@ function resizeHarness({
         innerWidth,
         requestAnimationFrame(callback) { frames.set(++frameId, callback); return frameId; },
         cancelAnimationFrame(id) { frames.delete(id); },
-        setTimeout(callback, delay) { timers.set(++timerId, callback); timerDelays.push(delay); return timerId; },
+        performance: { now: () => clock },
+        setTimeout(callback, delay) {
+            timers.set(++timerId, { callback, due: clock + delay });
+            timerDelays.push(delay);
+            return timerId;
+        },
         clearTimeout(id) { timers.delete(id); },
         // The bridge's channel, which the resize reporter posts through.
         __ouroWidgetReport(message) {
@@ -241,6 +266,15 @@ function resizeHarness({
         observe(target) { assert.equal(target, root); }
         disconnect() { observerDisconnects += 1; }
     }
+    // The document's own changes, noticed when a case makes them (`mutate`).
+    class FakeMutationObserver {
+        constructor(callback) { mutationCallback = callback; }
+        observe() {}
+        disconnect() { mutationCallback = null; mutationRecords = []; }
+        takeRecords() { const records = mutationRecords; mutationRecords = []; return records; }
+    }
+    let resizedTo = innerHeight;
+    let observedHeight = contentHeight();
     const getComputedStyle = (target) => {
         geometryReads += 1;
         if (target !== body) return target.computed;
@@ -260,10 +294,11 @@ function resizeHarness({
         'window',
         'ResizeObserver',
         'getComputedStyle',
+        'MutationObserver',
         script ?? moduleResizeScript(floor, maxHeight, borderReserve, { wholeDocument, frame: hostFrame ?? innerHeight,
             asked: heldExcess > 0
                 ? frameRequest({ natural: hostFrame ?? innerHeight, held: heldExcess, at: hostFrame ?? innerHeight }) : null }),
-    )(document, window, FakeResizeObserver, getComputedStyle);
+    )(document, window, FakeResizeObserver, getComputedStyle, FakeMutationObserver);
     if (entryRan) window.__ouroWidgetEntryRan?.();
     return {
         messages,
@@ -273,7 +308,7 @@ function resizeHarness({
         bodyStyle: () => Object.fromEntries(body.style.declarations),
         bodyAttribute: () => body.getAttribute('style'),
         // The author's own script changes the body's style attribute.
-        authorAttribute: setAuthorAttribute,
+        authorAttribute(text) { setAuthorAttribute(text); queueStyleChange(body); },
         listeners,
         documentListeners,
         observerDisconnects: () => observerDisconnects,
@@ -282,8 +317,32 @@ function resizeHarness({
         pendingTimers: () => timers.size,
         timerDelays,
         flushTimers,
+        pass,
         geometryReads: () => geometryReads,
         notify(height) { state.height = height; observerCallback(); },
+        // In the order a browser keeps: the document changes itself (a mutation, or the event of an image that got its
+        // size), which is noticed at once; the page gives the frame a height, which the document reads from then on;
+        // then a rendering update, a frame of 16 ms: the resize its frame got (`onResize`: what the document's own
+        // listener does), the animation frames, the root's new size.
+        mutate(height = state.height, event = [{ type: 'childList' }]) {
+            state.height = height;
+            if (Array.isArray(event)) mutationCallback?.(event);
+            else documentListeners.get(event.type)?.(event);
+        },
+        give(height) { window.innerHeight = height; },
+        update(onResize = () => {}) {
+            pass(16);
+            if (window.innerHeight !== resizedTo) {
+                resizedTo = window.innerHeight;
+                listeners.get('resize')?.();
+                onResize();
+            }
+            flushFrame();
+            if (contentHeight() !== observedHeight) {
+                observedHeight = contentHeight();
+                observerCallback();
+            }
+        },
         resize(height) {
             state.height = height;
             observerCallback();
@@ -961,9 +1020,15 @@ test('real content that changes under a held frame takes the hold off, and a hol
     assert.equal(capped.overflowState().html.value, '');
 });
 
+// A finite animation as an engine gives it, with its own clock; a case acts on it by setting these fields.
+function scriptMotion(endTime = 300) {
+    return { playState: 'running', playbackRate: 1, currentTime: 0,
+        effect: { getComputedTiming: () => ({ endTime }) } };
+}
+
 for (const [extra, endBetween] of [[3, true], [2, false]]) {
     test(`a placed box finishes easing ${endBetween ? 'between echoes' : 'before the last confirmation'}`, () => {
-        const ease = { playState: 'running', effect: { getTiming: () => ({ iterations: 1 }) } };
+        const ease = scriptMotion();
         let bottom = 240 - 2 * extra;
         let running = endBetween ? [ease] : [];
         const frame = resizeHarness({ ...boardPage, initialHeight: 100, innerHeight: 100,
@@ -1058,7 +1123,7 @@ test('a cancelled transition drops its mark and one begun at a stop cannot reope
 });
 
 test('a fade over before the first confirmation gives a follower no extra step', () => {
-    let running = [{ playState: 'running', effect: { getTiming: () => ({ iterations: 1 }) } }];
+    let running = [scriptMotion()];
     const frame = resizeHarness({ ...boardFollower, innerHeight: 320, animations: () => running });
     frame.frame(336);
     running = [];
@@ -1069,7 +1134,7 @@ test('a fade over before the first confirmation gives a follower no extra step',
 });
 
 test('a stop made while an animation runs stands until nothing moves, then looks once more and stays', () => {
-    const fade = { playState: 'running', effect: { getTiming: () => ({ iterations: 1 }) } };
+    const fade = scriptMotion();
     let running = [fade];
     const harness = resizeHarness({ floor: 0, wholeDocument: true, followsViewport: true, paddingBottom: 0,
         borderBottom: 0, bodyTop: 8, marginBottom: 8, maxHeight: 8192, innerHeight: 320, animations: () => running });
@@ -1102,7 +1167,7 @@ test('a stop made while an animation runs stands until nothing moves, then looks
 });
 
 test('a stop made while an animation runs, which ends while its page hides it, is looked at once more when shown', () => {
-    const fade = { playState: 'running', effect: { getTiming: () => ({ iterations: 1 }) } };
+    const fade = scriptMotion();
     // Widgets is left with the frame kept running, its page leaving it no box or a window smaller by the zoom (WebKit),
     // and the animation ends there. Shown again in any order of window, word and look, the stop is looked at once in its
     // own window (looked at only on a cue there, it stood unlooked when the word came first).
@@ -1160,7 +1225,7 @@ test('a stop made while an animation runs, which ends while its page hides it, i
 // (unsaid, the card kept it for a list loaded meanwhile); asking again later, it stops two echoes on, as on a still
 // board (a look armed early stopped it at its first confirmation).
 test('a stop is looked at once after its animation ends: one step, then for good, and nothing left armed', () => {
-    const fade = { playState: 'running', effect: { getTiming: () => ({ iterations: 1 }) } };
+    const fade = scriptMotion();
     for (const [label, extra, stop] of [['16 px outside', { bodyTop: 8, marginBottom: 8 }, [368, 368]],
         ['a pixel outside', { rootOf: (inner) => inner + 1 }, [323, 323]]]) {
         let running = [fade];
@@ -1205,7 +1270,7 @@ test('a stop is looked at once after its animation ends: one step, then for good
 // (a look that fit a pixel past its stop stayed armed, and the first confirmation of the later layout made a stop of it
 // at 462 px).
 test('a look once more that fits a pixel past its stop arms nothing: a layout that converges later is followed', () => {
-    const fade = { playState: 'running', effect: { getTiming: () => ({ iterations: 1 }) } };
+    const fade = scriptMotion();
     let running = [fade];
     const capped = resizeHarness({ ...boardPage, innerHeight: 320, animations: () => running,
         rootOf: (inner) => Math.min(inner + 1, 323) });
@@ -1217,6 +1282,455 @@ test('a look once more that fits a pixel past its stop arms nothing: a layout th
     capped.setRootOf((inner) => Math.ceil(inner / 2 + 300));
     const converged = settleBoard(capped, 0, 16);
     assert.ok(Math.abs(converged.at(-1) - 600) <= 2, `${converged}`);
+});
+
+// A list that grows by itself, 20 px a row between 8 px margins and 8 ms later a change that moves nothing (its
+// counter), in a browser's order (the harness's mutate, give and update): a row each 120 ms, after `quiet` updates of
+// 16 ms. A `late` row comes before the frame has answered for the row before it: the frame gets exactly the height last
+// asked and finds 20 px more there, an echo as a follower makes it. Any other row finds the frame at rest.
+const growRows = (frame, { from, to, late, event, quiet = 4 }) => {
+    for (let row = from; row <= to; row += 1) {
+        for (let update = 0; update < quiet; update += 1) frame.update();
+        frame.mutate(20 * row, event);
+        if (late(row)) frame.give(frame.messages.at(-1).height);
+        frame.pass(8);
+        frame.mutate(20 * row, event);
+        frame.update();
+        frame.update();
+        if (!late(row + 1)) frame.give(frame.messages.at(-1).height);
+        frame.update();
+    }
+};
+// 640 ms in which the page answers every report by the next update.
+const rest = (frame, { onResize, onUpdate = () => {} } = {}) => {
+    for (let update = 0; update < 40; update += 1) {
+        frame.give(frame.messages.at(-1).height);
+        onUpdate();
+        frame.update(onResize);
+    }
+};
+const said = (frame, from = 0) => frame.messages.slice(from).map(({ height, window, echoed, held }) => (
+    `${height} in ${window}${echoed ? ` echoed ${echoed}` : ''}${held ? ` held ${held}` : ''}`));
+const armed = (frame) => [frame.pendingFrames(), frame.pendingTimers()];
+const tenRows = { ...boardList, innerHeight: 216, initialHeight: 200 };
+
+// No document event says that a script paused, slowed, ended or cancelled its animation: one found running defers the
+// look for the time it had left then, once. An infinite one never does.
+test('a finite animation defers the last look no longer than it had left, whatever its script does to it', () => {
+    for (const [name, act] of Object.entries({
+        paused: (fade) => { fade.playState = 'paused'; },
+        slowed: (fade) => { fade.playbackRate = 0.001; },
+        ended: (fade) => { fade.playState = 'finished'; },
+        cancelled: (fade) => { Object.assign(fade, { playState: 'idle', currentTime: null }); },
+    })) {
+        const fade = scriptMotion();
+        const frame = resizeHarness({ ...tenRows, animations: () => [fade, scriptMotion(Infinity)] });
+        growRows(frame, { from: 11, to: 13, late: (row) => row > 11 });
+        // The stop's rows have had their time (144 ms): the fade is found running, and its script acts.
+        frame.pass(112);
+        frame.update();
+        act(fade);
+        const stopped = frame.messages.length;
+        frame.pass(299);
+        assert.deepEqual([said(frame, stopped), armed(frame)], [[], [0, 1]], `${name}: nothing before that`);
+        frame.pass(1);
+        rest(frame);
+        assert.deepEqual(said(frame, stopped), ['276 in 256 echoed 20', '276 in 276'], name);
+        assert.equal(frame.overflowState().html.value, 'hidden', name);
+        assert.deepEqual([frame.timerDelays.filter((delay) => delay !== 100), armed(frame)], [[144, 300], [0, 0]],
+            name);
+    }
+    // Found as a follower stops, and running on past its time: one step, then for good.
+    const follower = resizeHarness({ ...boardFollower, innerHeight: 320, animations: () => [scriptMotion()] });
+    rest(follower);
+    assert.deepEqual(said(follower), ['336 in 320', '352 in 336 echoed 16', '352 in 352 held 16',
+        '368 in 352 echoed 16', '368 in 368 held 16']);
+    assert.deepEqual([follower.timerDelays.filter((delay) => delay !== 100), armed(follower)], [[300], [0, 0]]);
+    assert.equal(follower.overflowState().html.value, '', 'the follower scrolls');
+});
+
+test('retiring a stop ends its wait for an animation, and a carried echo cannot buy a new look on remount', () => {
+    for (const retire of ['dispose', 'fit']) {
+        const frame = resizeHarness({ ...boardFollower, innerHeight: 320, animations: () => [scriptMotion()] });
+        settleBoard(frame, 0);
+        assert.deepEqual([said(frame).at(-1), armed(frame)], ['352 in 352 held 16', [0, 1]]);
+        if (retire === 'dispose') frame.dispose();
+        else frame.viewport({ floor: 0, ceiling: 360, frame: 352, fit: 1 });
+        assert.deepEqual(armed(frame), [0, 0], retire);
+    }
+    const fade = scriptMotion();
+    const frame = resizeHarness({ ...boardFollower, innerHeight: 368, animations: () => [fade],
+        script: moduleResizeScript(0, 8192, 0,
+            { wholeDocument: true, frame: 368, asked: { height: 368, window: 352, echoed: 16 } }) });
+    frame.flushFrame();
+    rest(frame, { onResize: () => frame.mutate() });
+    fade.playState = 'finished';
+    frame.documentListeners.get('animationend')({ type: 'animationend' });
+    rest(frame);
+    assert.deepEqual(said(frame), ['368 in 368 held 16']);
+    assert.deepEqual(armed(frame), [0, 0]);
+});
+
+// The order in which CI's stream_interval can end at 256 px of 276 (WebKit, #5008): its last two rows each came before
+// the frame had answered for the one before, two echoes of 20 px that nothing told from a follower's, and no row came
+// after them to end the stop.
+test('a stop that rows made as the frame answered is looked at once no more come: the last row is shown', () => {
+    const frame = resizeHarness(tenRows);
+    growRows(frame, { from: 11, to: 13, late: (row) => row > 11 });
+    assert.deepEqual(said(frame), ['216 in 216', '236 in 216', '256 in 236 echoed 20', '256 in 256 held 20']);
+    assert.equal(frame.overflowState().html.value, '', 'it stands and scrolls meanwhile');
+    // One timer that is not an animation frame's (100 ms): as long again as since row 12, 120 ms and the 24 ms to the
+    // stop. A row that kept coming would be here by then.
+    assert.deepEqual([armed(frame), frame.timerDelays.filter((delay) => delay !== 100)], [[0, 1], [144]]);
+    const stopped = frame.messages.length;
+    frame.pass(144 - 2 * 16 - 1);
+    assert.deepEqual([said(frame, stopped), armed(frame)], [[], [0, 1]], 'nothing before that');
+    frame.pass(1);
+    rest(frame);
+    assert.deepEqual(said(frame, stopped), ['276 in 256 echoed 20', '276 in 276']);
+    assert.equal(frame.overflowState().html.value, 'hidden');
+    assert.deepEqual(armed(frame), [0, 0]);
+});
+
+// The last look of a list of thirteen rows, asked (276 px, in 256) of a page that has not answered yet; `row` draws
+// one more and gives the document's height with it.
+const lastLook = () => {
+    const frame = resizeHarness(tenRows);
+    growRows(frame, { from: 11, to: 13, late: (row) => row > 11 });
+    assert.equal(said(frame).at(-1), '256 in 256 held 20');
+    frame.pass(112);
+    frame.update();
+    assert.equal(said(frame).at(-1), '276 in 256 echoed 20');
+    let height = 260;
+    return { frame, from: frame.messages.length, row: () => { frame.mutate(height += 20); return height + 16; } };
+};
+
+test('rows drawn before the page answers correct the last look each time, measured before it does or after', () => {
+    const twice = ['296 in 256 echoed 20', '316 in 296 echoed 20', '316 in 316'];
+    for (const [name, meanwhile, words] of [
+        ['one, measured after the answer', ({ frame, row }) => { row(); frame.give(276); },
+            ['296 in 276 echoed 20', '296 in 296']],
+        ['one, measured before it', ({ frame, row }) => { row(); frame.update(); },
+            ['296 in 256 echoed 20', '296 in 296']],
+        ['one, and one more after the answer', ({ frame, row }) => { row(); frame.give(276); row(); },
+            ['316 in 276 echoed 20', '316 in 316']],
+        ['one measured, then one not', ({ frame, row }) => { row(); frame.update(); row(); }, twice],
+        ['the same, the first request answered then', ({ frame, row }) => { row(); frame.update(); row();
+            frame.give(276); frame.update(); }, twice],
+        ['one measured, then one where the first request was answered', ({ frame, row }) => { row(); frame.update();
+            frame.give(276); frame.update(); row(); }, twice],
+        ['one, its page having hidden it in a smaller window meanwhile', ({ frame, row }) => { frame.frame(233);
+            frame.frame(256); row(); }, ['296 in 276 echoed 20', '296 in 296']],
+    ]) {
+        const look = lastLook();
+        meanwhile(look);
+        rest(look.frame);
+        assert.deepEqual([said(look.frame, look.from), look.frame.overflowState().html.value, armed(look.frame)],
+            [words, 'hidden', [0, 0]], name);
+    }
+});
+
+// Every order of five steps: a row (0), a frame (1), the page's answer to its oldest request and a frame (2). Only a
+// row between an answer and the first measure at it looks like a document that answers its size (the next test).
+test('a list ends whole however its rows and the page\'s answers fall while its last look is asked', () => {
+    const seen = {};
+    const wanted = {};
+    for (let choice = 0; choice < 3 ** 5; choice += 1) {
+        const { frame, from, row } = lastLook();
+        const name = choice.toString(3).padStart(5, '0');
+        let whole = 276;
+        let answered = from - 1;
+        for (const step of name) {
+            if (step === '2' && answered < frame.messages.length) frame.give(frame.messages[answered++].height);
+            if (step === '0') whole = row();
+            else frame.update();
+        }
+        rest(frame);
+        seen[name] = [said(frame).at(-1), frame.overflowState().html.value, armed(frame)];
+        wanted[name] = [`${whole} in ${whole}`, 'hidden', [0, 0]];
+    }
+    assert.deepEqual(byCase(seen), byCase(wanted));
+});
+
+// A document that answers its size, here by a row at each resize, gets what it drew by itself before and no more: the
+// next stop is for good.
+test('rows drawn as the frame resizes renew no last look', () => {
+    for (const [name, meanwhile, words] of [
+        ['none by itself', () => {}, ['276 in 276 held 20']],
+        ['two by itself, both measured', ({ frame, row }) => { row(); frame.update(); row(); frame.update(); },
+            ['296 in 256 echoed 20', '316 in 256 echoed 20', '316 in 316 held 20']],
+        ['two, one measured', ({ frame, row }) => { row(); frame.update(); row(); },
+            ['296 in 256 echoed 20', '336 in 296 echoed 20', '336 in 336 held 20']],
+        ['two, one gone as the first request is answered', ({ frame, row }) => { row(); frame.update(); row();
+            frame.give(276); frame.mutate(280); frame.update(); }, ['296 in 256 echoed 20', '296 in 296 held 40']],
+        ['one, and one more as the first request is answered', ({ frame, row }) => { row(); frame.update();
+            frame.give(276); frame.update(row); }, ['296 in 256 echoed 20', '296 in 296 held 40']],
+    ]) {
+        const look = lastLook();
+        meanwhile(look);
+        rest(look.frame, { onResize: look.row });
+        assert.deepEqual([said(look.frame, look.from), look.frame.overflowState().html.value, armed(look.frame)],
+            [words, '', [0, 0]], name);
+    }
+});
+
+// Nothing is measured in a hidden tab. A row drawn there while the last look is asked is seen as the tab is shown, in
+// the window the look was asked from, whether or not a timer gave its measure up. Where the page has answered by then,
+// nothing tells that row from a follower's extra, and the stop is for good.
+test('a row drawn in a hidden tab while the last look is asked counts once shown, unless the page has answered', () => {
+    const shownAfter = (away) => {
+        const { frame, from, row } = lastLook();
+        frame.pageHidden(true);
+        const reads = frame.geometryReads();
+        row();
+        away(frame);
+        assert.equal(frame.geometryReads(), reads, 'nothing is measured while hidden');
+        frame.pageHidden(false);
+        rest(frame);
+        return [said(frame, from), frame.overflowState().html.value, armed(frame)];
+    };
+    const whole = [['296 in 276 echoed 20', '296 in 296'], 'hidden', [0, 0]];
+    assert.deepEqual({
+        'its timer still to come': shownAfter((frame) => frame.pass(50)),
+        'its timer given up': shownAfter((frame) => frame.pass(300000)),
+        'the page has answered': shownAfter((frame) => { frame.give(276); frame.pass(300000); }),
+    }, {
+        'its timer still to come': whole,
+        'its timer given up': whole,
+        'the page has answered': [['276 in 276 held 20'], '', [0, 0]],
+    });
+});
+
+test('an unchanged document is not measured while its last look waits for the page, asked once or again', () => {
+    const { frame, from, row } = lastLook();
+    for (const words of [[], ['296 in 256 echoed 20']]) {
+        if (words.length) row();
+        frame.update();
+        frame.update();
+        const reads = frame.geometryReads();
+        for (let update = 0; update < 10; update += 1) frame.update();
+        assert.equal(frame.geometryReads(), reads, 'nothing changed: nothing measured');
+        frame.mutate();
+        frame.update();
+        assert.deepEqual([said(frame, from), armed(frame)], [words, [0, 0]], 'written anew at its size: nothing said');
+    }
+});
+
+// The price of that correction: a follower that also grew by itself before the answer gets one step for each growth,
+// and that stop is for good; written anew where an older request was answered, or in a hidden tab, it gets none. Its
+// next document stops on the echo carried.
+test('a follower that grows by itself while its last look is asked gains one step, and none over a remount', () => {
+    for (const [name, meanwhile, words] of [
+        ['once, measured after the answer', (frame, grow) => grow(), ['404 in 368 echoed 16', '404 in 404 held 36']],
+        ['twice, once measured before it', (frame, grow) => { grow(); frame.flushFrame(); grow(); },
+            ['388 in 352 echoed 16', '444 in 388 echoed 16', '444 in 444 held 56']],
+        ['once, written anew where the first request was answered', (frame, grow) => { grow(); frame.flushFrame();
+            frame.frame(368); frame.mutate(); }, ['388 in 352 echoed 16', '388 in 388 held 36']],
+        ['never, written anew in a hidden tab', (frame) => { frame.pageHidden(true); frame.mutate();
+            frame.pageHidden(false); }, ['368 in 368 held 16']],
+    ]) {
+        let own = 0;
+        let running = [scriptMotion()];
+        const page = { ...boardList, rootOf: (inner) => inner + own, animations: () => running };
+        const frame = resizeHarness({ ...page, innerHeight: 320 });
+        settleBoard(frame, 0);
+        running = [];
+        frame.documentListeners.get('animationend')({ type: 'animationend' });
+        frame.flushFrame();
+        const from = frame.messages.length - 1;
+        meanwhile(frame, () => { own += 20; frame.mutate(); });
+        settleBoard(frame, 0);
+        assert.deepEqual(said(frame, from), ['368 in 352 echoed 16', ...words], name);
+        assert.deepEqual([frame.overflowState().html.value, armed(frame)], ['', [0, 0]], name);
+        own = 0;
+        const { height, window: at, echoed } = frame.messages.at(-2);
+        const again = resizeHarness({ ...page, innerHeight: height, script: moduleResizeScript(0, 8192, 0,
+            { wholeDocument: true, frame: height, asked: { height, window: at, echoed } }) });
+        again.flushFrame();
+        settleBoard(again, 0);
+        assert.deepEqual(said(again), [`${height} in ${height} held 16`], `${name}, mounted again`);
+    }
+});
+
+test('five minutes in a hidden tab between echoes do not lengthen the quiet interval', () => {
+    const frame = resizeHarness(tenRows);
+    const late = (row) => row > 11;
+    growRows(frame, { from: 11, to: 12, late });
+    assert.equal(said(frame).at(-1), '256 in 236 echoed 20');
+    assert.deepEqual(armed(frame), [0, 0], 'no measurement is waiting for the tab');
+    frame.pageHidden(true);
+    frame.pass(300000);
+    frame.pageHidden(false);
+    growRows(frame, { from: 13, to: 13, late });
+    assert.equal(said(frame).at(-1), '256 in 256 held 20');
+    assert.deepEqual(frame.timerDelays.filter((delay) => delay !== 100), [144]);
+    rest(frame);
+    assert.deepEqual([said(frame).at(-1), frame.overflowState().html.value, armed(frame)], ['276 in 276', 'hidden', [0, 0]]);
+});
+
+test('a stop that ends through content growth or a new fit cancels its quiet timer immediately', () => {
+    for (const end of ['new content', 'new fit']) {
+        const frame = resizeHarness(tenRows);
+        growRows(frame, { from: 11, to: 13, late: (row) => row > 11 });
+        assert.deepEqual(armed(frame), [0, 1]);
+        if (end === 'new content') {
+            frame.resize(280);
+            frame.frame(296);
+        } else {
+            frame.viewport({ floor: 0, ceiling: 8192, frame: 256, fit: 1 });
+            frame.frame(276);
+        }
+        frame.flushFrame();
+        assert.deepEqual(armed(frame), [0, 0], end);
+    }
+});
+
+test('scrollbar writes discard their own mutation records and preserve an earlier author style change', () => {
+    for (const authorChanged of [false, true]) {
+        const frame = resizeHarness({ ...boardFollower, innerHeight: 320 });
+        settleBoard(frame, 0);
+        assert.deepEqual(said(frame), ['336 in 320', '352 in 336 echoed 16', '352 in 352 held 16']);
+        if (authorChanged) frame.authorAttribute('color: red;');
+        // A resize observation rechecks the held document with its scrollbar hidden, then releases it again.
+        frame.resize(320);
+        assert.deepEqual(armed(frame), authorChanged ? [1, 1] : [0, 0]);
+        frame.flushFrame();
+        assert.deepEqual(armed(frame), [0, 0]);
+        assert.equal(said(frame).length, 3, 'a style change that moves nothing asks for no height');
+    }
+});
+
+// The frame answers row 11 five seconds late, with row 12. A digit that changes in place meanwhile and is measured to
+// move nothing is not one of the rows: the stop stands as long with it as without it, as long again as since row 12
+// (144 ms in frames of 16 ms; 1056 ms in frames of 130 ms, where the 100 ms timers measure first).
+test('a change that moves nothing, measured before a late answer, does not lengthen how long a stop of rows stands', () => {
+    const late = (row) => row > 11;
+    const seen = {};
+    const wanted = {};
+    for (const [every, stands] of [[16, 144], [130, 1056]]) {
+        for (const digit of [false, true]) {
+            const harness = resizeHarness(tenRows);
+            const frame = { ...harness, update: (onResize) => { harness.pass(every - 16); harness.update(onResize); } };
+            growRows(frame, { from: 11, to: 11, late });
+            if (digit) frame.mutate(220, [{ type: 'characterData' }]);
+            frame.update();
+            frame.pass(5000);
+            growRows(frame, { from: 12, to: 13, late });
+            const stopped = said(frame).at(-1);
+            const timers = frame.timerDelays.filter((delay) => delay !== 100);
+            rest(frame);
+            const name = `frames of ${every} ms, ${digit ? 'a digit' : 'no digit'}`;
+            seen[name] = [stopped, timers, said(frame).slice(-2), frame.overflowState().html.value, armed(frame)];
+            wanted[name] = ['256 in 256 held 20', [stands], ['276 in 256 echoed 20', '276 in 276'], 'hidden', [0, 0]];
+        }
+    }
+    assert.deepEqual(byCase(seen), byCase(wanted));
+});
+
+// Every choice of late rows among the last seven of eighteen: rows, images that get their size (no mutation), and rows
+// that come faster after the third (a stop's time still runs when the next is made). A stop is ended by the row after
+// it, never looked at between two rows, or is looked at after the last (the 18 choices that end on a stop left that row
+// outside).
+test('a list ends whole whichever of its rows came as the frame answered, and however many did', () => {
+    const seen = {};
+    const wanted = {};
+    for (const [kind, growth] of [['rows', {}], ['images', { event: { type: 'load' } }], ['faster rows', { quiet: 22 }]]) {
+        for (let choice = 0; choice < 1 << 7; choice += 1) {
+            const frame = resizeHarness(tenRows);
+            const late = (row) => row > 11 && Boolean(choice >> (row - 12) & 1);
+            growRows(frame, { ...growth, from: 11, to: 13, late });
+            growRows(frame, { ...growth, from: 14, to: 18, late, quiet: 4 });
+            const looks = frame.messages.filter((message, at) => message.echoed && frame.messages[at - 1].held).length;
+            rest(frame);
+            const name = `${kind}, late ${choice.toString(2).padStart(7, '0')}`;
+            seen[name] = [looks, said(frame).at(-1), frame.overflowState().html.value, armed(frame)];
+            wanted[name] = [0, '376 in 376', 'hidden', [0, 0]];
+            if (choice === 0b1111111) {
+                assert.deepEqual(said(frame), ['216 in 216', '236 in 216', '256 in 236 echoed 20', '256 in 256 held 20',
+                    '296 in 256', '316 in 296 echoed 20', '316 in 316 held 20', '356 in 316', '376 in 356 echoed 20',
+                    '376 in 376'], name);
+            }
+        }
+    }
+    assert.deepEqual(byCase(seen), byCase(wanted));
+});
+
+// The look is one step and then for good for a document that never ends: one that writes itself anew or adds a row at
+// each answer makes the stop a list makes. One that changes nothing itself (CSS), not before each of the two echoes, or
+// only what was measured to move nothing, stops where it did, whatever the pointer and the focus do.
+test('a document that changes itself at each answer gains one step, any other none, and nothing stays armed', () => {
+    const cue = (frame) => ['pointerover', 'focusin'].forEach((type) => frame.documentListeners.get(type)({ type }));
+    const rows = { ...boardList, innerHeight: 320, initialHeight: 320 };
+    const seen = {};
+    const wanted = {};
+    for (const [name, page, change, heights] of [
+        ['written anew at each answer', boardFollower, (frame) => ({ onResize: () => frame.mutate() }),
+            [336, 352, 352, 368, 368]],
+        ['written anew in every frame', boardFollower, (frame) => ({ onUpdate: () => frame.mutate() }),
+            [336, 352, 352, 368, 368]],
+        ['written anew in every frame, its page slow', boardFollower, (frame) => { const { give } = frame;
+            let calls = 0;
+            frame.give = (height) => { if (++calls % 3 === 0) give(height); };
+            return { onUpdate: () => frame.mutate() }; }, [336, 352, 352, 368, 368]],
+        ['a row added at each answer', rows, (frame) => { let height = 320;
+            return { onResize: () => frame.mutate(height += 20) }; }, [336, 356, 356, 376, 376]],
+        ['100vh between margins', boardFollower, () => ({}), [336, 352, 352]],
+        ['110vh', { ...boardPage, rootOf: (inner) => Math.ceil(inner * 1.1) }, () => ({}), [352, 388, 388]],
+        ['100vh + 1 px', { ...boardPage, rootOf: (inner) => inner + 1 }, () => ({}), [321, 322, 322]],
+        ['pointer and focus in every frame', boardFollower, (frame) => ({ onUpdate: () => cue(frame) }), [336, 352, 352]],
+        ...[0, 1].map((answer) => [`written anew at answer ${answer + 1} alone`, boardFollower, (frame) => { let at = 0;
+            return { onResize: () => { if (at++ === answer) frame.mutate(); } }; }, [336, 352, 352]]),
+        ['written anew and measured before each answer', boardFollower, (frame) => { const { give } = frame; let at = 320;
+            frame.give = (height) => { if (height !== at) { frame.mutate(); frame.update(); } give(at = height); };
+            return {}; }, [336, 352, 352]],
+    ]) {
+        const frame = resizeHarness({ innerHeight: 320, ...page });
+        const changes = change(frame);
+        rest(frame, changes);
+        frame.mutate();
+        cue(frame);
+        rest(frame, changes);
+        frame.update();
+        seen[name] = [frame.messages.map((message) => message.height), frame.messages.at(-1).held > 0,
+            frame.overflowState().html.value, armed(frame)];
+        wanted[name] = [heights, true, '', [0, 0]];
+    }
+    assert.deepEqual(byCase(seen), byCase(wanted));
+});
+
+// The look waits on its cue where it cannot be taken: a page or a browser tab that hides the frame, a fade still running.
+// What the page was away does not count in how long the stop stands (300 s here), and nothing is left once disposed.
+test('a stop keeps its look over a hidden page, a hidden tab and a fade, and stands no longer for time away', () => {
+    const shown = (frame) => {
+        frame.show(256);
+        frame.viewport({ floor: 0, ceiling: 8192, shown: true, frame: 256, fit: 1 });
+    };
+    let running = [];
+    const seen = {};
+    for (const [name, last, hide, show] of [
+        ['page', 13, (frame) => frame.hide(), shown],
+        ['page, left between the two echoes', 12, (frame) => { frame.hide(); frame.mutate(260); }, shown],
+        ['tab', 13, (frame) => frame.pageHidden(true), (frame) => frame.pageHidden(false)],
+        ['fade', 13, () => { running = [scriptMotion(600000)]; },
+            (frame) => { running = []; frame.documentListeners.get('animationend')({ type: 'animationend' }); }],
+    ]) {
+        const frame = resizeHarness({ ...tenRows, animations: () => running });
+        growRows(frame, { from: 11, to: last, late: (row) => row > 11 });
+        const left = frame.messages.length;
+        hide(frame);
+        frame.pass(300000);
+        if (name === 'fade') frame.update();
+        assert.deepEqual(said(frame, left), [], `${name}: nothing said meanwhile`);
+        show(frame);
+        rest(frame);
+        seen[name] = [said(frame).at(-1), frame.overflowState().html.value, armed(frame)];
+    }
+    const whole = ['276 in 276', 'hidden', [0, 0]];
+    assert.deepEqual(byCase(seen), byCase({ page: whole, 'page, left between the two echoes': whole, tab: whole, fade: whole }));
+    const frame = resizeHarness(tenRows);
+    growRows(frame, { from: 11, to: 13, late: (row) => row > 11 });
+    frame.dispose();
+    assert.deepEqual(armed(frame), [0, 0], 'disposed: nothing waits');
 });
 
 test('a board frame measures nothing for its timers while the browser tab is hidden, and once when it is shown', () => {
@@ -1812,7 +2326,7 @@ test('a growth left at any step, visit after visit, goes on and stops where it w
         // Leave after the host accepts the last look but before the child sees its new height.
         for (const steps of [7, 18]) {
             const board = cardBoard(render);
-            let running = [{ playState: 'running', effect: { getTiming: () => ({ iterations: 1 }) } }];
+            let running = [scriptMotion()];
             const fading = { ...boardFollower, animations: () => running };
             const first = await visit(board, fading, steps, at => { if (at === 4) running = []; });
             const back = await visit(board, boardFollower, 18);
@@ -1830,6 +2344,17 @@ test('a growth left at any step, visit after visit, goes on and stops where it w
             const back = await visit(board, boardFollower, 18);
             assert.deepEqual([first.most, back.most, ...kept(board), back.scrolls], [368, 368, 368, 16, true],
                 `the last height after a delayed transition end survives leaving after ${steps} steps`);
+        }
+        // A follower that writes itself anew at each answer gets that one step too, never one a visit; left before its
+        // look is asked (from step 3 on: its next document stops on the echo carried), it stands at the stop kept.
+        for (const [steps, stop] of [[2, 368], [3, 352], [11, 352], [12, 368]]) {
+            const board = cardBoard(render);
+            const rewrites = (at, frame) => { if (at % 3 === 2) { frame.mutate(); frame.pass(30); } };
+            const most = [];
+            for (let left = 0; left < 4; left += 1) most.push((await visit(board, boardFollower, steps, rewrites)).most);
+            const whole = await visit(board, boardFollower, 18, rewrites);
+            assert.deepEqual([Math.max(...most, whole.most), ...kept(board), whole.scrolls], [stop, stop, 16, true],
+                `a follower written anew at each answer, left after ${steps} steps`);
         }
         const grower = { ...boardPage, rootOf: (inner) => Math.ceil(inner * 1.1) };
         // calc(100vh + 160px) under its own 799 px max-height: 480, 640, then 799, an extra a pixel short of 160 px.
