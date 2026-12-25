@@ -966,7 +966,8 @@ def execute_panic_stop(
             attempt("local-model", model.stop_server, settle=True)
         attempt("daemon", _daemon_panic_settle, loads="ouroboros.claudexor_daemon", settle=True)
         if managed:
-            attempt("execution-domain", lambda: _domain_panic_step(attempt, data_dir), settle=True)
+            attempt("execution-domain", lambda: _domain_panic_step(attempt, data_dir), loads="ouroboros.execution_domain",
+                    settle=True)
         attempt("commands", lambda: held("ouroboros.tools.shell_process", "kill_all_tracked_subprocesses"), settle=True)
         attempt("executors", lambda: _executors_panic_settle(data_dir), loads="ouroboros.workspace_executor", settle=True)
         attempt("services", lambda: _services_panic_settle(data_dir), loads="ouroboros.workspace_executor", settle=True)
@@ -1049,7 +1050,8 @@ def _domain_panic_step(attempt: Any, settle: pathlib.Path | None = None) -> Any:
         if settle is None:
             attempt(f"container-{name}", lambda name=name: panic_request(name), loads="ouroboros.execution_domain")
         else:
-            attempt(f"container-{name}", lambda name=name: panic_settle(settle, name), settle=True)
+            attempt(f"container-{name}", lambda name=name: panic_settle(settle, name), loads="ouroboros.execution_domain",
+                    settle=True)
     if shared and settle is None:  # in the record written before the exit, with no answer to wait for
         attempt(f"container-{shared}", lambda: "not asked to stop: the policy does not list this name", native=True)
     return {"containers": len(containers)}

@@ -233,6 +233,7 @@ def _managed_extension_error(*targets: Any) -> "JSONResponse | None":
 # The one 409 of the writers whose target exists (mkdir, transfer, upload). ``error`` keeps each route's own sentence
 # for clients that read only it; ``code`` and ``name`` let a client say its own words around the name (CLIENT_CONTRACT §10).
 PATH_ALREADY_EXISTS = "path_already_exists"
+FILE_CHANGED = "file_changed"
 
 
 def _path_exists_error(message: str, name: str) -> JSONResponse:
@@ -300,7 +301,7 @@ def _file_response(target: pathlib.Path, *, filename: str | None = None, media_t
 
 
 def _sanitize_upload_filename(filename: str) -> str:
-    """The name a new entry gets. A control sign, a line break too, becomes a space: no later request could name it."""
+    """The name a new entry gets. A control sign, a line break too, becomes a space: most could be named by no later request."""
     raw = re.sub(r"[\x00-\x1f\x7f]+", " ", filename or "").replace("\\", "/").strip()
     name = pathlib.PurePosixPath(raw).name.strip()
     if not name or name in {".", ".."}:
@@ -579,6 +580,16 @@ async def api_files_content(request: Request) -> FileResponse | JSONResponse:
         return json_error(str(exc), status=500)
 
 
+class _FileChanged(Exception):
+    """Someone else saved the file since the text this save began from was read."""
+
+
+def _holds(path: pathlib.Path, *texts: str) -> bool:
+    """Whether the file is one of these texts, byte for byte and whole."""
+    wanted = {text.encode("utf-8") for text in texts}
+    return _read_prefix(path, max(map(len, wanted)) + 1) in wanted
+
+
 async def api_files_write(request: Request) -> JSONResponse:
     try:
         payload = await request.json()
@@ -611,10 +622,18 @@ async def api_files_write(request: Request) -> JSONResponse:
             return JSONResponse({"error": f"Not a file: {rel_path}"}, status_code=400)
         elif target.suffix.lower() in _IMAGE_PREVIEW_EXTENSIONS or not _guess_text_file(target):
             return json_error("Only text files can be edited in the browser.", status=400)
+        content, expected = str(payload.get("content")), payload.get("expected")
+
+        def land(replace: Any, staged: Any, place: Any) -> None:
+            # The last look before the rename, and before each retry Windows needs while a program holds the file. The new
+            # text there already is this same save, its answer lost.
+            if not created and expected is not None and not _holds(resolved, str(expected), content):
+                raise _FileChanged
+            replace(staged, place)
 
         # The text as sent, its line endings included; the file a link names, so the link and the file's mode stay. A link
         # that names no file gives its place to the new one.
-        write_text_atomic(target if created else resolved, str(payload.get("content")))
+        write_text_atomic(target if created else resolved, content, publication=land)
         rel = _relative_path(root_dir, target)
         return JSONResponse({
             "ok": True,
@@ -624,6 +643,9 @@ async def api_files_write(request: Request) -> JSONResponse:
             "name": target.name,
             "size": int(target.stat().st_size),
         })
+    except _FileChanged:
+        return JSONResponse({"error": f"File was changed since it was read: {target.name}", "code": FILE_CHANGED,
+                             "name": target.name}, status_code=409)
     except ValueError as exc:
         return json_error(str(exc), status=400)
     except Exception as exc:
@@ -652,7 +674,7 @@ async def api_files_mkdir(request: Request) -> JSONResponse:
             return _CONTROL_PLANE_FILES_API_ERROR
         if (managed := _managed_extension_error(destination)) is not None:
             return managed
-        if destination.exists():
+        if os.path.lexists(destination):
             return _path_exists_error(f"Path already exists: {name}", name)
         destination.mkdir(parents=False, exist_ok=False)
 
@@ -835,7 +857,7 @@ async def api_files_upload(request: Request) -> JSONResponse:
             return _CONTROL_PLANE_FILES_API_ERROR
         if (managed := _managed_extension_error(destination)) is not None:
             return managed
-        if destination.exists():
+        if os.path.lexists(destination):
             return _path_exists_error(f"File already exists: {filename}", filename)
 
         tmp_destination = atomic_temp_path(destination)  # this upload's alone

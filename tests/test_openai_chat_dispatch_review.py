@@ -231,10 +231,7 @@ def test_start_fit_before_loop_and_first_physical_send_agree(tmp_path, monkeypat
         assert forms[1][1] == sent["tools"]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_nested_client_chat_does_not_inherit_the_callers_reader(tmp_path, monkeypatch, asynchronous):
-    import asyncio
-
+def test_nested_client_chat_does_not_inherit_the_callers_reader(tmp_path, monkeypatch):
     from ouroboros.llm import LLMClient
     from ouroboros.request_wire_recovery import current_wire_schema_reader, request_wire_call_scope
     from ouroboros.tools.tool_discovery import schema_reader_for
@@ -254,10 +251,7 @@ def test_nested_client_chat_does_not_inherit_the_callers_reader(tmp_path, monkey
 
         monkeypatch.setattr(client, "_chat_local", local)
         with request_wire_call_scope(reader):
-            if asynchronous:
-                result, _ = asyncio.run(client.chat_async(messages, "fixture", tools=offered, use_local=True))
-            else:
-                result, _ = client.chat(messages, "fixture", tools=offered, use_local=True)
+            result, _ = client.chat(messages, "fixture", tools=offered, use_local=True)
             assert result["content"] == "Done."
             assert current_wire_schema_reader() is reader
 

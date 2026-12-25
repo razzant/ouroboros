@@ -1,7 +1,7 @@
 """Provider target resolution, client construction and route affinity.
 
 Which provider a model id belongs to, which credentials and base url that route
-uses, which client object serves it (cached, of one call, async or local), and
+uses, which client object serves it (cached, of one call or local), and
 which affinity key keeps repeat calls on one warm upstream — all of it is the
 same question: where does this call go. The probe entry points live here because
 they answer that question about a route without being a chat turn; their
@@ -307,7 +307,7 @@ class OriginalNotHeld(ProviderNotDispatched):
     (``LLMClient._client_holding_originals``)."""
 
 
-def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -> Tuple[Any, Dict[str, str]]:
+def _remote_http_client(target: Dict[str, Any]) -> Tuple[Any, Dict[str, str]]:
     """The keepalive client and default headers for ``target``'s SDK client. Dedicated OpenRouter, OpenCode Go, a send
     carrying an attached original and each profiled client (``net_transport.profiled_client``: compatible profiles,
     AI/ML API, Z.ai) refuse an SDK fallback; other routes may drop app identity to take the SDK's default. The person's own
@@ -316,7 +316,7 @@ def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -
 
     single_send = single_physical_send_active()
     refuses = single_send or target.get("follow_redirects") is False
-    http_client = sdk_http_client(target, async_client=async_client, follow_redirects=not refuses)
+    http_client = sdk_http_client(target, follow_redirects=not refuses)
     headers = dict(target.get("default_headers") or {})
     if http_client is None and refuses:
         if single_send:
@@ -337,17 +337,6 @@ def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -
                 "openai SDK cannot build a client that refuses redirects; OpenRouter app attribution omitted")
             headers = {key: value for key, value in headers.items() if key not in OPENROUTER_APP_HEADERS}
     return http_client, headers
-
-
-def _sdk_client(target: Dict[str, Any], *, async_client: bool = False) -> Any:
-    """``target``'s SDK client, sync or async (``LLMClient`` caches each), on the keepalive transport, which keeps the
-    SDK's pool limits and a proxy-routed install's mounts (``net_transport.keepalive_http_client``)."""
-    from ouroboros.net_transport import new_openai_client
-
-    http_client, headers = _remote_http_client(target, async_client=async_client)
-    given = {"http_client": http_client, "base_url": target.get("base_url") or None, "default_headers": headers or None}
-    return new_openai_client(target, async_client=async_client, api_key=str(target.get("api_key") or ""), max_retries=0,
-                             **{key: value for key, value in given.items() if value is not None})
 
 
 def _kind_target(provider: str, get: Any, connection: str, configured: Any) -> Dict[str, Any]:
@@ -626,7 +615,7 @@ class _ProviderRoutingMixin:
                 except Exception:
                     pass
 
-        client, messages, target = self._client_holding_originals(self._get_remote_client, target, messages)
+        client, messages, target = self._client_holding_originals(target, messages)
         kwargs = self._build_remote_kwargs(
             target, messages, reasoning_effort, max_tokens, tool_choice, temperature, tools,
             allow_server_web_search=allow_server_web_search,
@@ -793,7 +782,14 @@ class _ProviderRoutingMixin:
 
     @staticmethod
     def _new_remote_client(target: Dict[str, Any]):
-        return _sdk_client(target)
+        """``target``'s SDK client (``_get_remote_client`` caches it) on the keepalive transport, which keeps the SDK's
+        pool limits and a proxy-routed install's mounts (``net_transport.keepalive_http_client``)."""
+        from ouroboros.net_transport import new_openai_client
+
+        http_client, headers = _remote_http_client(target)
+        given = {"http_client": http_client, "base_url": target.get("base_url") or None, "default_headers": headers or None}
+        return new_openai_client(target, api_key=str(target.get("api_key") or ""), max_retries=0,
+                                 **{key: value for key, value in given.items() if value is not None})
 
     @staticmethod
     def _remote_client_key(target: Dict[str, Any]) -> tuple:
@@ -811,19 +807,18 @@ class _ProviderRoutingMixin:
                 tuple(sorted((target.get("sdk_account") or {}).items())), target.get("profile"),
                 target.get("follow_redirects") is False, bool(target.get(INLINE_ORIGINAL_TARGET_KEY)), way_out(target))
 
-    @staticmethod
-    def _client_holding_originals(get: Any, target: Dict[str, Any], messages: List[Dict[str, Any]]):
-        """``(get(target), messages, target)``: the SDK client a send takes and what it sends. Where that client is
+    def _client_holding_originals(self, target: Dict[str, Any], messages: List[Dict[str, Any]]):
+        """``(client, messages, target)``: the cached SDK client a send takes and what it sends. Where that client is
         built, before anything is sent, a send whose original no redirect-free client can hold (``OriginalNotHeld``)
         goes on once as text on the route's ordinary client, each original a note naming why; a ``vlm_query`` original
         refuses instead (``vision_media.release_unheld_originals``)."""
         try:
-            return get(target), messages, target
+            return self._get_remote_client(target), messages, target
         except OriginalNotHeld:
             from ouroboros.tools.vision_media import release_unheld_originals
 
             messages, target = release_unheld_originals(messages, target)
-            return get(target), messages, target
+            return self._get_remote_client(target), messages, target
 
     def _get_remote_client(self, target: Dict[str, Any]):
         cache_key = self._remote_client_key(target)
@@ -868,12 +863,6 @@ class _ProviderRoutingMixin:
         self._local_clients[key] = client
         return client
 
-    def _get_async_remote_client(self, target: Dict[str, Any]):
-        cache_key = self._remote_client_key(target)
-        if cache_key not in self._async_remote_clients:
-            self._async_remote_clients[cache_key] = _sdk_client(target, async_client=True)
-        return self._async_remote_clients[cache_key]
-
     @staticmethod
     def _no_proxy_timeout(read_timeout: Optional[float] = None):
         import httpx
@@ -890,9 +879,3 @@ class _ProviderRoutingMixin:
         from ouroboros.net_transport import make_no_proxy_client
 
         return make_no_proxy_client(target, cls._no_proxy_timeout(timeout))
-
-    @classmethod
-    def _make_no_proxy_async_client(cls, target: Dict[str, Any], timeout: Optional[float] = None):
-        from ouroboros.net_transport import make_no_proxy_async_client
-
-        return make_no_proxy_async_client(target, cls._no_proxy_timeout(timeout))

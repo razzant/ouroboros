@@ -17,7 +17,7 @@ from tests.test_admission_contention import database_reader, publish
 from tests._cases import chosen_rows
 
 SURFACES = ("ordinary", "run_operation", "submit_tool", "handed_inline_tool", "model_send",
-            "model_send_async", "async_operation", "async_preparation")
+            "async_operation", "async_preparation")
 
 
 @pytest.fixture
@@ -52,17 +52,14 @@ def _invoke(surface, source, body):
             return owner_pause.submit_tool(source, "probe", executor.submit, handed).result()
         finally:
             executor.shutdown()
-    reservation = SimpleNamespace(scope=source, attempt_id="physical-probe")
     if surface == "model_send":
-        return _usage_wait.model_send(reservation, body)
+        return _usage_wait.model_send(SimpleNamespace(scope=source, attempt_id="physical-probe"), body)
 
     async def complete():
         assert not store._ADMISSION_NO_WAIT.get(), "Task creation copied the admission guard"
         return await asyncio.to_thread(body)
 
     async def start():
-        if surface == "model_send_async":
-            return await _usage_wait.model_send_async(reservation, complete, retain_on_cancel=lambda *_: None)
         if surface == "async_operation":
             return await owner_pause.submit_async_operation(source, complete)
         return await owner_pause.submit_async_preparation(complete, source=source)
@@ -70,7 +67,7 @@ def _invoke(surface, source, body):
     return asyncio.run(start())
 
 
-@pytest.mark.parametrize("surface", chosen_rows(SURFACES, 0, 7))
+@pytest.mark.parametrize("surface", chosen_rows(SURFACES, 0, 6))
 @pytest.mark.parametrize("budget", [None, 0.8])
 def test_handed_body_waits_out_real_sqlite_contention_with_its_original_policy(source, surface, budget):
     effects = []
@@ -189,17 +186,10 @@ def test_failed_submission_restores_transient_parent_scope_without_losing_other_
     assert not store._ADMISSION_NO_WAIT.get() and store._WAIT_BUDGET.get() is None
 
 
-@pytest.mark.parametrize(("asynchronous", "reason", "stage"), [
-    (False, "contention", "submit"),
-    (False, "identity_unreadable", "claim"),
-    (False, "permission", "claim"),
-    (False, "kernel_refused", "submit"),
-    (True, "permission", "claim"),
-    (True, "kernel_refused", "submit"),
+@pytest.mark.parametrize(("reason", "stage"), [
+    ("contention", "submit"), ("identity_unreadable", "claim"), ("permission", "claim"), ("kernel_refused", "submit")
 ])
-def test_launch_lock_outcome_keeps_proven_unsent_distinct_from_contention(
-    source, monkeypatch, stage, reason, asynchronous,
-):
+def test_launch_lock_outcome_keeps_proven_unsent_distinct_from_contention(source, monkeypatch, stage, reason):
     from ouroboros.llm_attempt import _PhysicalSendNotStarted
     from ouroboros import queue_observation
     publish(source.drive_root)
@@ -219,14 +209,9 @@ def test_launch_lock_outcome_keeps_proven_unsent_distinct_from_contention(
     def send():
         sends.append(True)
         return "answer"
-    async def send_async():
-        return send()
     submit, submitted = owner_pause.submit_model, []
     monkeypatch.setattr(owner_pause, "submit_model", lambda *args, **kw: submitted.append(True) or submit(*args, **kw))
     def run():
-        if asynchronous:
-            return asyncio.run(usage.execute_physical_attempt_async(
-                request, send_async, extractor=lambda _r: ({}, 0.1, True)))
         return usage.execute_physical_attempt(request, send, extractor=lambda _r: ({}, 0.1, True))
     with usage.physical_attempt_limit(1):
         if reason == "contention":  # submitted twice, sent once, one claim

@@ -888,7 +888,7 @@ def record_launch_purpose(record: Dict[str, Any]) -> str:
 def record_birth_matches(record: Dict[str, Any]) -> bool:
     """A launch record's leader is still the process it recorded: pid and birth (``canonical_birth`` on both sides).
     Service records and memory-gated command records alike: the command was registered as its gate shim and has
-    exec'd its argv since, so its command hash no longer names it; a birth survives an exec and is not reused."""
+    exec'd its argv since, so its command line no longer names it; a birth survives an exec and is not reused."""
     from ouroboros.process_census import birth_text, canonical_birth
 
     return canonical_birth(birth_text(int(record.get("host_pid") or 0))) == canonical_birth(record.get("host_birth"))

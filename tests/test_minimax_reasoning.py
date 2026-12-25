@@ -5,7 +5,6 @@ uses reasoning_content. Keep both forms distinct. These synthetic SSE deltas
 exercise existing assembly only; they establish no MiniMax deduplication rule.
 """
 
-import asyncio
 import copy
 import json
 import queue
@@ -41,7 +40,7 @@ def make_client(monkeypatch):
     monkeypatch.setenv("MINIMAX_REGION", "global_en")
     clients = []
 
-    def make(script, *, asynchronous=False, expected_replay=None, split=True):
+    def make(script, *, expected_replay=None, split=True):
         client, sent = LLMClient(), []
 
         def respond(request):
@@ -67,43 +66,35 @@ def make_client(monkeypatch):
             return httpx.Response(200, json=result)
 
         transport = httpx.MockTransport(respond)
-        remote = (openai.AsyncOpenAI if asynchronous else openai.OpenAI)(
+        remote = openai.OpenAI(
             api_key="fixture-not-live", base_url="https://minimax.invalid/v1", max_retries=0,
-            http_client=(httpx.AsyncClient if asynchronous else httpx.Client)(transport=transport))
+            http_client=httpx.Client(transport=transport))
         clients.append(remote)
         monkeypatch.setattr(client, "_get_remote_client", lambda *_a, **_kw: remote)
-        monkeypatch.setattr(client, "_get_async_remote_client", lambda *_a, **_kw: remote)
         return client, sent
 
     yield make
     for remote in clients:
-        if isinstance(remote, openai.AsyncOpenAI):
-            asyncio.run(remote.close())
-        else:
-            remote.close()
+        remote.close()
 
 
-def _call(client, history, *, stream=False, asynchronous=False, model="minimax::MiniMax-M3.1", effort=None):
+def _call(client, history, *, stream=False, model="minimax::MiniMax-M3.1", effort=None):
     kwargs = dict(messages=history, model=model, tools=TOOLS, stream=stream,
                   max_tokens=1024, wait_for_resources=False)
     if effort is not None:
         kwargs["reasoning_effort"] = effort
-    return asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+    return client.chat(**kwargs)
 
 
 def _response(message, finish="tool_calls"):
     return completion(choices=[{"index": 0, "message": message, "finish_reason": finish}])
 
 
-@pytest.mark.parametrize(("carrier", "model", "stream", "asynchronous"), [
-    ("reasoning_content", "minimax::MiniMax-M3.1", False, False),
-    ("reasoning_details", "minimax::MiniMax-M3.1-Flash", True, False),
-    ("reasoning_details", "minimax::MiniMax-M3.1-Flash", True, True),
-    ("both", "minimax::MiniMax-M3.1", False, False),
-    ("absent", "minimax::MiniMax-M3.1-Flash", True, False),
-    ("absent", "minimax::MiniMax-M3.1-Flash", True, True),
+@pytest.mark.parametrize(("carrier", "model", "stream"), [
+    ("reasoning_content", "minimax::MiniMax-M3.1", False), ("reasoning_details", "minimax::MiniMax-M3.1-Flash", True),
+    ("both", "minimax::MiniMax-M3.1", False), ("absent", "minimax::MiniMax-M3.1-Flash", True)
 ])
-def test_same_route_tool_continuation_keeps_exact_carriers(isolated, make_client, asynchronous, stream, model, carrier):
+def test_same_route_tool_continuation_keeps_exact_carriers(isolated, make_client, stream, model, carrier):
     reasoning = {}
     if carrier in {"reasoning_content", "both"}:
         reasoning["reasoning_content"] = "\n Check the weather.  "
@@ -121,9 +112,9 @@ def test_same_route_tool_continuation_keeps_exact_carriers(isolated, make_client
         first = WireResponse(sse(*(chunk(delta) for delta in deltas),
                                  chunk(finish="tool_calls", usage=completion()["usage"])))
     final = _response({"role": "assistant", "content": "Sunny.", **reasoning}, "stop")
-    client, sent = make_client([first, final], asynchronous=asynchronous, expected_replay=reasoning)
+    client, sent = make_client([first, final], expected_replay=reasoning)
     history = [{"role": "user", "content": "Weather?"}]
-    msg, usage = _call(client, history, stream=stream, asynchronous=asynchronous, model=model)
+    msg, usage = _call(client, history, stream=stream, model=model)
     assert {key: msg.get(key) for key in reasoning} == reasoning
     assert msg["content"] == "" and msg["tool_calls"] == [CALL]
     assert usage["provider"] == "minimax"
@@ -133,7 +124,7 @@ def test_same_route_tool_continuation_keeps_exact_carriers(isolated, make_client
         assert usage["stream_receipt"]["manifest_ref"]
     history.extend([msg, {"role": "tool", "tool_call_id": CALL["id"], "content": "Sunny"}])
     canonical = copy.deepcopy(history)
-    result, _ = _call(client, history, asynchronous=asynchronous, model=model)
+    result, _ = _call(client, history, model=model)
     assert result["content"] == "Sunny."
     assert _visible_round_text(result["content"]) == "Sunny."
     assert history == canonical
@@ -168,8 +159,8 @@ def test_unknown_and_empty_shapes_are_retained_without_display_coercion(isolated
     assert body == original
 
 
-@pytest.mark.parametrize(("stream", "asynchronous"), [(False, False), (False, True), (True, False)])
-def test_host_capsules_are_removed_without_editing_opaque_carriers(isolated, make_client, asynchronous, stream):
+@pytest.mark.parametrize("stream", [False, True])
+def test_host_capsules_are_removed_without_editing_opaque_carriers(isolated, make_client, stream):
     raw = {"opaque": {"_context_capsule": {"signature": "provider-owned=="}, "keep": [False, "π"]}}
     reasoning = {"reasoning_details": copy.deepcopy(raw), "reasoning_content": copy.deepcopy(raw)}
     first = {"role": "assistant", "content": "", "tool_calls": [CALL], **reasoning}
@@ -178,12 +169,12 @@ def test_host_capsules_are_removed_without_editing_opaque_carriers(isolated, mak
         response = WireResponse(sse(chunk({**first, "tool_calls": [{"index": 0, **CALL}]}),
                                     chunk(finish="tool_calls", usage=completion()["usage"])))
     client, sent = make_client([response, _response({"role": "assistant", "content": "done"}, "stop")],
-                               asynchronous=asynchronous, expected_replay=reasoning)
+                               expected_replay=reasoning)
     history = [{"role": "user", "content": "lookup", "_context_capsule": {"generation": 1}}]
-    msg, _ = _call(client, history, stream=stream, asynchronous=asynchronous)
+    msg, _ = _call(client, history, stream=stream)
     history.extend([msg, {"role": "tool", "tool_call_id": CALL["id"], "content": "ok"}])
     canonical = copy.deepcopy(history)
-    _call(client, history, asynchronous=asynchronous)
+    _call(client, history)
     assert history == canonical
     assert "_context_capsule" not in sent[0]["messages"][0]
     assert "_context_capsule" not in sent[1]["messages"][0]
@@ -338,15 +329,14 @@ def test_repeated_reasoning_fragments_are_not_guessed_duplicates(isolated, make_
     assert msg["reasoning_content"] == "again again "
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_incomplete_minimax_stream_keeps_unknown_and_never_resends(isolated, make_client, asynchronous):
+def test_incomplete_minimax_stream_keeps_unknown_and_never_resends(isolated, make_client):
     from ouroboros.transport_custody import _capture_on_chain
 
     response = httpx.Response(200, headers={"content-type": "text/event-stream"},
                               content=sse(chunk({"reasoning_content": "partial"}), done=False))
-    client, sent = make_client([response], asynchronous=asynchronous)
+    client, sent = make_client([response])
     with pytest.raises(Exception) as caught:
-        _call(client, [{"role": "user", "content": "lookup"}], stream=True, asynchronous=asynchronous)
+        _call(client, [{"role": "user", "content": "lookup"}], stream=True)
     assert len(sent) == 1 and response.is_closed
     assert _capture_on_chain(caught.value).state == "unresolved"
     assert [(row["state"], row["revision"]) for row in rows(isolated)] == [("unresolved", 4)]
@@ -383,11 +373,10 @@ def _done():
     return _response({"role": "assistant", "content": "done"}, "stop")
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("requested,wire", sorted(FLASH_WIRE.items()))
-def test_flash_sends_a_documented_tier_and_keeps_requested_apart(isolated, make_client, asynchronous, requested, wire):
-    client, sent = make_client([_done()], asynchronous=asynchronous)
-    msg, usage = _call(client, _hello(), asynchronous=asynchronous, model=FLASH, effort=requested)
+def test_flash_sends_a_documented_tier_and_keeps_requested_apart(isolated, make_client, requested, wire):
+    client, sent = make_client([_done()])
+    msg, usage = _call(client, _hello(), model=FLASH, effort=requested)
     assert msg["content"] == "done" and len(sent) == 1
     assert sent[0]["model"] == "MiniMax-M3.1-Flash" and sent[0]["reasoning_effort"] == wire
     assert "thinking" not in sent[0]
@@ -407,11 +396,10 @@ def test_flash_sends_a_documented_tier_and_keeps_requested_apart(isolated, make_
         }
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_flash_projection_and_disclosure_reach_the_stream_lane(isolated, make_client, asynchronous):
+def test_flash_projection_and_disclosure_reach_the_stream_lane(isolated, make_client):
     reply = WireResponse(sse(chunk({"role": "assistant", "content": "done"}, "stop", usage=completion()["usage"])))
-    client, sent = make_client([reply], asynchronous=asynchronous)
-    _, usage = _call(client, _hello(), stream=True, asynchronous=asynchronous, model=FLASH, effort="none")
+    client, sent = make_client([reply])
+    _, usage = _call(client, _hello(), stream=True, model=FLASH, effort="none")
     assert sent[0]["stream"] is True and sent[0]["reasoning_effort"] == "low"
     assert usage["reasoning_effort_clamped"]["requested"] == "none"
     assert usage["reasoning_effort_clamped"]["applied"] == "low"

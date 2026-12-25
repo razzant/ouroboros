@@ -32,6 +32,15 @@ TERMINAL_MESSAGE_ID = re.compile(r"(?:final|cancel|cascade):(?P<task>[^:]+):(?P<
 FIRST_SEND_UNCONFIRMED = "first_send_unconfirmed"
 
 
+def delivery_id_for(task_id: str, text: str) -> str:
+    """Stable terminal identity: ``final:<tid>:<sha256[:16]>``.
+
+    Callers hash task/status framing and core answer, excluding mutable custody
+    disclosures. Replay can refresh those notes without owing a second answer."""
+    digest = hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()[:16]
+    return f"final:{task_id}:{digest}"
+
+
 class InvalidAnswerSource(ValueError):
     """A ref or its readable bytes disagree with the sender's exact receipt."""
 
@@ -227,7 +236,7 @@ def registered_answer(root: Any, task_id: str, *, attempt: int | None = None, re
     caller's one shared read; where it proves no answer, an owed ID without a readable row is a reading gap."""
     from ouroboros.project_completion_facts import recorded_attempt
     from ouroboros.task_finalization import HOST_AUTHORED_TERMINAL_ORIGINS
-    from supervisor.terminal_delivery import delivery_id_for, terminal_answer_receipts
+    from supervisor.terminal_delivery import terminal_answer_receipts
 
     def decided(source):
         # The registered decided end (``task_finalization.ended_by_event``) counts only for this exact attempt.
@@ -303,7 +312,6 @@ def registered_answer(root: Any, task_id: str, *, attempt: int | None = None, re
 def recovered_answer_identity(row: dict, recovery: dict) -> tuple[str, str, str, int] | None:
     """The exact recovered model answer that a sender receipt can prove; a send given up on can still return."""
     from ouroboros.project_completion_facts import recorded_attempt
-    from supervisor.terminal_delivery import delivery_id_for
 
     text, tid = row.get("result"), row.get("task_id")
     if (row.get("status") != "failed" or row.get("reason_code") != "finalization_incomplete"

@@ -739,6 +739,8 @@ def _send_message(evt: Dict[str, Any], ctx: Any, *, carried: bool = False, room_
         if delivery_id:
             progress_meta = dict(progress_meta or {})
             progress_meta["delivery_id"] = delivery_id
+            if evt.get("terminal_origin") == "model_final" and progress_meta.get("delegation_role") == "subagent":
+                progress_meta["terminal_origin"] = "model_final"  # a child's own report: its ending's notice names this row
         if may_send is not None and not may_send():
             return False
         if delivery_key[0] and not _terminal_send_allowed(ctx, delivery_key, evt, pending, fenced=fenced,

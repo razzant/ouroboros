@@ -402,7 +402,7 @@ def test_a_container_command_stops_through_its_owned_pidfile_never_the_container
     monkeypatch.setattr(subprocess, "Popen", popen)
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(executor, "kill_process_tree", kill_cli)
-    monkeypatch.setattr(executor, "_process_command_sha256", lambda _pid: "")
+    monkeypatch.setattr(executor, "_host_fingerprint", lambda _pid: {})
     monkeypatch.setattr(executor, "_panic_requested", False)
     monkeypatch.setattr(executor, "_FOREGROUND", {})
     ref = executor.normalize_executor_ref({"type": "docker_exec", "container_name": "box", "network": "host",

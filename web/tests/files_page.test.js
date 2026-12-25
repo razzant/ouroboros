@@ -1,0 +1,275 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { domDouble } from './dom_double.js';
+
+// The whole Files page over a small disk: what its parts do to one another, which a part tested alone, with its
+// neighbours stubbed out, does not show.
+const { doc } = domDouble({ parseHtml: true });
+const disk = { 'clients.csv': 'name;phone\nAnna;1\nBoris;2\n', 'january.csv': 'January' };
+const links = { 'latest.csv': 'january.csv' };
+let reading = null, writing = null, why = [], most = Infinity, gone = '';
+const opened = [], storage = { getItem: () => null, setItem() {}, removeItem() {} };
+const win = Object.assign(doc.defaultView, {
+    document: doc, window: doc.defaultView, localStorage: storage, sessionStorage: storage,
+    location: { href: 'http://127.0.0.1:8765/', hash: '', origin: 'http://127.0.0.1:8765' }, navigator: {},
+    requestAnimationFrame: (run) => setTimeout(run, 0), cancelAnimationFrame: clearTimeout, setTimeout, clearTimeout,
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }), getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    pywebview: { api: { show_file() {}, download_file_to_downloads() {}, open_listed_file: async (path) => { opened.push(path); return { ok: true }; } } },
+    fetch: async (address, { body } = {}) => {
+        const url = new URL(address, 'http://127.0.0.1:8765'), what = url.pathname.split('/').pop();
+        if (what === 'upload') {
+            const { name, file } = Object.fromEntries(body);
+            if (name in disk) return Response.json({ error: 'taken', code: 'path_already_exists', name }, { status: 409 });
+            disk[name] = await file.text();
+            return Response.json({ path: name, name });
+        }
+        const sent = body ? JSON.parse(body) : {}, asked = sent.path ?? url.searchParams.get('path') ?? '.', path = links[asked] ?? asked;
+        if (what === 'read') await reading?.();
+        if (what === gone) return Response.json({ error: 'The disk is gone' }, { status: 500 });
+        if (what === 'write') {
+            const other = 'expected' in sent && ![sent.expected, sent.content].includes(disk[path]);
+            if (!other) disk[path] = sent.content;
+            await writing?.();
+            if (other) return Response.json({ error: 'File was changed', code: 'file_changed', name: path }, { status: 409 });
+        }
+        const cut = disk[path]?.length > most ? ['size'] : why;
+        return Response.json(what === 'list'
+            ? { root_path: '/me', path: '.', parent_path: '.', breadcrumb: [], entries: [...Object.keys(disk), ...Object.keys(links)].map((name) => ({ name, path: name, type: 'file', size: 9, is_symlink: name in links })) }
+            : { path, name: path, display_path: `/me/${path}`, size: disk[path].length, is_text: true, truncated: cut.includes('size'), read_only: cut, content: disk[path].slice(0, most) });
+    },
+});
+Object.assign(globalThis, { document: doc, window: win, fetch: win.fetch, localStorage: storage, sessionStorage: storage, matchMedia: win.matchMedia,
+    getComputedStyle: win.getComputedStyle, requestAnimationFrame: win.requestAnimationFrame });
+const kind = Object.getPrototypeOf(doc.body), plain = kind.matches;  // the double's grammar has no #id
+kind.matches = function matches(selector, scope) { return plain.call(this, selector.replace(/#([\w-]+)/g, '[id="$1"]'), scope); };
+doc.createComment = () => doc.createElement('comment');
+doc.body.append(Object.assign(doc.createElement('div'), { id: 'content' }));
+
+const settle = async () => { for (let i = 0; i < 12; i += 1) await new Promise((next) => setTimeout(next, 1)); };
+const { initFiles } = await import('../modules/files.js');
+initFiles({ state: { activePage: 'files' } });
+await settle();
+const page = doc.getElementById('page-files');
+page.classList.add('active');
+const at = (selector) => page.querySelector(selector), status = () => at('#files-preview-status').textContent;
+const row = (name) => page.querySelectorAll('.files-entry').find((entry) => entry.dataset.path === name);
+const press = async (node) => { node.click(); await settle(); };
+const type = (from, to, inputType = 'insertText') => {
+    at('.files-editor').value = at('.files-editor').value.replace(from, to);
+    at('.files-editor').emit('input', { inputType });
+};
+const back = async () => { win.emit('focus', {}); await settle(); };
+/** Presses Save and answers what it asks; false: it asked nothing. */
+const save = async (answer = 'ok') => {
+    await press(at('#files-save'));
+    const button = doc.body.querySelector(`[data-confirm-${answer}]`), asked = doc.body.querySelector('[data-confirm-body]')?.textContent ?? false;
+    if (asked) assert.equal(doc.activeElement, doc.body.querySelector('[data-confirm-cancel]'), 'whoever types on after Cmd+S presses Cancel with the next space');
+    if (button) await press(button);
+    return asked;
+};
+
+test('a text opened through a link is saved with the button, into the file it was read from', async () => {
+    await press(row('latest.csv'));
+    type('January', 'January, corrected');
+    assert.deepEqual([at('#files-save').disabled, row('latest.csv').hasAttribute('data-unsaved'), row('january.csv').hasAttribute('data-unsaved')], [false, true, false]);
+    links['latest.csv'] = 'clients.csv';  // the link leads elsewhere by now
+    await save();
+    assert.deepEqual([status(), disk['january.csv'], disk['clients.csv'].slice(0, 4)], ['Saved.', 'January, corrected', 'name']);
+});
+
+test('Undo and Redo give every cell its own line breaks back, past a Save too', async () => {
+    disk['cells.csv'] = '1;x\ny\r\n2;x\r\ny\r\n3;z\r\n';  // two cells that look alike, broken differently
+    await press(at('#files-refresh'));
+    await press(row('cells.csv'));
+    const all = disk['cells.csv'].replaceAll('\r', '').replace('z', 'zz'), second = all.replace('x\ny', ''), none = second.replace('x\ny', '');  // as a text field shows it
+    const step = (text, how) => type(at('.files-editor').value, text, how);
+    step(all, 'insertText');
+    step(second, 'deleteContentBackward');
+    step(none, 'deleteContentBackward');
+    step(second, 'historyUndo');
+    step(none, 'historyRedo');
+    step(second, 'historyUndo');
+    await save();
+    assert.equal(disk['cells.csv'], '1;\r\n2;x\r\ny\r\n3;zz\r\n');
+    step(all, 'historyUndo');
+    await save();
+    assert.equal(disk['cells.csv'], '1;x\ny\r\n2;x\r\ny\r\n3;zz\r\n');
+    delete disk['cells.csv'];
+});
+
+test('Open externally hands over the file itself, so back in front the page shows what the other program saved', async () => {
+    await press(row('clients.csv'));
+    await press(at('#files-open-external'));
+    assert.deepEqual([opened, status()], [['clients.csv'], 'Opened clients.csv externally.']);
+    await back();
+    assert.equal(at('.files-editor').value, 'name;phone\nAnna;1\nBoris;2\n', 'nothing changed: nothing is read into the page');
+    disk['clients.csv'] = disk['clients.csv'].replace('Boris;2', 'Boris;777');
+    await back();
+    type('Anna;1', 'Anna;111');
+    let meanwhile = '';
+    writing = async () => { await back(); meanwhile = status(); };  // the window comes in front while the page's own Save runs
+    assert.equal(await save(), false, 'nobody else saved the file: nothing is asked');
+    await settle();
+    writing = null;
+    assert.deepEqual([meanwhile, status()], ['Saving…', 'Saved.'], 'its own words are no other program\'s change');
+    assert.equal(disk['clients.csv'], 'name;phone\nAnna;111\nBoris;777\n', 'both corrections');
+});
+
+const CHANGED = 'clients.csv was changed elsewhere; your draft does not have those changes.';
+const ASKED = 'clients.csv was changed after it was read here. Your text will take the place of those changes.';
+const EXCEL = 'saved in Excel', DRAFT = 'name;phone\nAnna;5\nBoris;777\n';
+
+test('a draft over a file saved elsewhere stays, and Save asks before it replaces that file', async () => {
+    type('Anna;111', 'Anna;5');
+    disk['clients.csv'] = EXCEL;
+    await back();
+    assert.deepEqual([status(), at('.files-editor').value, disk['clients.csv']], [CHANGED, DRAFT, EXCEL]);
+    await press(at('#files-refresh'));
+    assert.deepEqual([status(), at('.files-editor').value], [CHANGED, DRAFT], 'Refresh looks at the open file too');
+    type('Anna;5', 'Anna;55');
+    type('Anna;55', 'Anna;5');
+    assert.deepEqual([status(), await save('cancel')], ['', ASKED], 'whatever was said and wiped before it');
+    assert.deepEqual([status(), at('.files-editor').value, disk['clients.csv'], at('#files-save').disabled],
+        ['Not saved: clients.csv was changed elsewhere.', DRAFT, EXCEL, false]);
+    let more = null;
+    writing = () => { more ??= type('Anna;5', 'Anna;6') ?? true; };  // typed on while the answer is on its way
+    assert.deepEqual([await save(), status(), disk['clients.csv']], [ASKED, 'Saved. Newer edits are still unsaved.', DRAFT], 'the text of the press, by the person\'s own choice');
+    writing = null;
+    gone = 'write';
+    assert.deepEqual([await save(), status(), disk['clients.csv'], at('.files-editor').value],
+        [false, 'Request failed: The disk is gone', DRAFT, DRAFT.replace('Anna;5', 'Anna;6')], 'a Save that failed asks nothing and replaced nothing');
+    gone = '';
+    // Put back by the other program as it was read here, there is nothing to replace.
+    disk['clients.csv'] = EXCEL;
+    await back();
+    disk['clients.csv'] = DRAFT;
+    assert.deepEqual([await save(), status()], [false, 'Saved.']);
+});
+
+test('what the person does while the page reads the file again comes first', async () => {
+    // A letter typed during either of the two reads is a draft: it stays, and Save asks.
+    for (const during of [1, 2]) {
+        const before = at('.files-editor').value;
+        let reads = 0;
+        reading = () => { if (++reads === during) type('Anna', 'Anne'); };
+        disk['clients.csv'] = EXCEL;
+        await back();
+        reading = null;
+        assert.deepEqual([status(), at('.files-editor').value], [CHANGED, before.replace('Anna', 'Anne')], `read ${during}`);
+        type('Anne', 'Anna;');
+        assert.equal(await save('cancel'), ASKED, `read ${during}`);
+        type('Anna;', 'Anna');  // as it was read: no draft
+    }
+    // Another file pressed meanwhile opens, and the words about the first one never stand over it.
+    const far = async () => { await back(); await settle(); await settle(); };  // what is pressed in between has reads of its own
+    for (const during of [1, 2]) {
+        await press(row('clients.csv'));
+        disk['clients.csv'] = `${EXCEL} ${during}`;
+        let reads = 0;
+        reading = async () => {
+            if (++reads !== during) return;
+            reading = null;
+            await press(row('january.csv'));
+            type('January', 'My January');
+        };
+        await far();
+        assert.deepEqual([at('.files-editor').value, status()], ['My January, corrected', ''], `read ${during}`);
+        type('My January', 'January');
+    }
+    await press(row('clients.csv'));
+    disk['clients.csv'] = EXCEL;
+    reading = () => { reading = settle; row('january.csv').click(); };  // still being read when the first answer comes
+    await far();
+    reading = null;
+    assert.equal(at('.files-editor').value, 'January, corrected');
+    await press(row('clients.csv'));
+    disk['clients.csv'] = `${EXCEL} again`;
+    reading = () => { reading = null; at('#files-refresh').click(); };
+    await far();
+    assert.equal(at('.files-editor').value, `${EXCEL} again`, 'Refresh pressed meanwhile brings the open file along');
+    disk['clients.csv'] = EXCEL;
+    at('#files-refresh').click();
+    reading = () => { reading = null; return settle(); };
+    await press(row('january.csv'));  // before the list came, and read slowly: the file pressed last is the one that opens
+    await settle();
+    assert.equal(at('.files-editor').value, 'January, corrected');
+    await press(row('clients.csv'));
+    disk['clients.csv'] = EXCEL;
+    await press(row('january.csv'));
+    // Saved here meanwhile: the page's own words are no change of another program's.
+    reading = async () => {
+        reading = null;
+        type('January', 'February');
+        assert.equal(await save(), false);
+        type('February', 'March');
+    };
+    await far();
+    assert.deepEqual([at('.files-editor').value, disk['january.csv'], status()], ['March, corrected', 'February, corrected', '']);
+    type('March', 'February');
+});
+
+test('a text that grew here past what the page is shown is still the page\'s own; Save compares all of it', async () => {
+    await press(row('january.csv'));
+    most = 30;
+    type('February', 'February with many more rows');
+    assert.deepEqual([await save(), status()], [false, 'Saved.']);
+    await back();
+    type('many', 'several');
+    assert.deepEqual([status(), await save(), status()], ['', false, 'Saved.']);
+    const mine = disk['january.csv'];
+    disk['january.csv'] = mine.replace('corrected', 'corrupted');  // as long as before, past the beginning the page is shown
+    await back();
+    type('several', 'ten');
+    assert.match(await save('cancel'), /^january\.csv was changed after it was read here\./);
+    await press(at('#files-refresh'));
+    assert.equal(status(), '', 'only the host sees it');
+    disk['january.csv'] += '!';
+    await press(at('#files-refresh'));
+    assert.equal(status(), 'january.csv was changed elsewhere; your draft does not have those changes.');
+    await save();
+    most = Infinity;
+});
+
+test('a text only shown is read again when it changed, never at every return', async () => {
+    await press(row('clients.csv'));
+    // The same beginning of a file grown past what the page reads: no longer one to edit here.
+    for (const reason of ['size', 'encoding']) {
+        why = [reason];
+        await back();
+        assert.deepEqual([at('.files-editor'), at('#files-save').hidden], [null, true]);
+        let reads = 0;
+        reading = () => { reads += 1; };
+        await back();
+        reading = null;
+        assert.equal(reads, 1, 'looked at, not shown anew: the place read to stays');
+        why = [];
+        await back();
+        assert.equal(at('.files-editor').value, EXCEL);
+    }
+});
+
+test('of files dropped together the others land, and one line says how many, which did not and why', async () => {
+    const drop = async (...names) => {
+        await press(row('january.csv'));
+        const files = names.map((name) => new File(['new'], name));
+        page.emit('drop', { preventDefault() {}, stopPropagation() {}, dataTransfer: { files, types: ['Files'] } });
+        await settle();
+        return [status(), at('#files-preview-status').dataset.tone, at('#files-preview-meta').textContent];
+    };
+    assert.deepEqual(await drop('a.txt', 'clients.csv', 'b.txt', 'january.csv'),
+        ['Uploaded 2 of 4. Not uploaded: clients.csv, january.csv. File already exists: clients.csv', 'danger', ''], 'all of it over the list: a narrow page shows no other line');
+    assert.ok(row('b.txt').classList.contains('selected'), 'the last one that landed is the one chosen');
+    assert.deepEqual([disk['a.txt'], disk['b.txt'], disk['clients.csv'], Boolean(row('b.txt'))], ['new', 'new', 'saved in Excel', true]);
+    assert.equal((await drop('c.txt', 'd.txt'))[0], 'Upload complete: c.txt, d.txt in ..');
+    assert.equal((await drop('a.txt', 'b.txt'))[0], 'Not uploaded: a.txt, b.txt. File already exists: a.txt');
+    assert.equal((await drop('a.txt'))[0], 'File already exists: a.txt', 'one alone fails as it always did');
+    gone = 'list';  // landed, but the folder cannot be read again: what did not land is still said
+    assert.match((await drop('e.txt', 'a.txt'))[0], /^Uploaded 1 of 2\. Not uploaded: a\.txt\. File already exists: a\.txt.*The disk is gone/);
+    gone = '';
+});
+
+test('a browser has no program to open a file in: Download stands alone', async () => {
+    delete win.pywebview;
+    await press(row('clients.csv'));
+    assert.deepEqual([at('#files-open-external').hidden, at('#files-download').hidden], [true, false]);
+});

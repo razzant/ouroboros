@@ -9,7 +9,6 @@ learning keeps its own strict settled-capture gate.
 
 from __future__ import annotations
 
-import asyncio
 import copy
 import json
 
@@ -188,15 +187,8 @@ def _settlement_failure(monkeypatch, active, *, fail_unresolved):
     monkeypatch.setattr(ua, "mark_unresolved", unresolved)
 
 
-@pytest.mark.parametrize(("asynchronous", "settlement"), [
-    pytest.param(False, "settled", id='sync-settled'),
-    pytest.param(False, "dispatched", id='sync-dispatched'),
-    pytest.param(False, "unresolved", id='sync-unresolved'),
-    pytest.param(True, "unresolved", id='async-unresolved'),
-])
-def test_returned_response_discloses_its_exact_wire_candidate(
-    wire_env, monkeypatch, settlement, asynchronous,
-):
+@pytest.mark.parametrize("settlement", ["settled", "dispatched", "unresolved"])
+def test_returned_response_discloses_its_exact_wire_candidate(wire_env, monkeypatch, settlement):
     """The paid candidate is disclosed whatever the ledger managed to record."""
     root, evidence = wire_env
     target = _target(provider="openrouter")
@@ -214,9 +206,6 @@ def test_returned_response_discloses_its_exact_wire_candidate(
         active["paid"] = settlement != "settled"
         return response
 
-    async def create_async(**candidate):
-        return create(**candidate)
-
     if settlement != "settled":
         _settlement_failure(
             monkeypatch, active, fail_unresolved=settlement == "dispatched",
@@ -231,19 +220,11 @@ def test_returned_response_discloses_its_exact_wire_candidate(
         )
         return returned, capture, before, message, usage, usage_projection(root)
 
-    async def _run_async():
-        return _observe(await client._create_chat_completion_with_retries_async(
-            create_async, _payload(), target,
-        ))
-
     scope = UsageScope(drive_root=root, task_id="wire-task", root_task_id="wire-task")
     with request_wire_call_scope(), usage_scope(scope):
-        if asynchronous:
-            returned, capture, before, message, usage, after = asyncio.run(_run_async())
-        else:
-            returned, capture, before, message, usage, after = _observe(
-                client._create_chat_completion_with_retries(create, _payload(), target),
-            )
+        returned, capture, before, message, usage, after = _observe(
+            client._create_chat_completion_with_retries(create, _payload(), target),
+        )
 
     # The paid response survives its accounting outcome, and is sent exactly once.
     assert returned is response

@@ -351,6 +351,8 @@ def _chat_record(
                 record["reply_attempt"] = reply_attempt  # a first attempt's is 0 (``ToolContext.authoring_attempt``)
             if type(task_attempt) is int and task_attempt >= 0:  # its own ending's attempt (``recorded_attempt``)
                 record["task_attempt"] = task_attempt
+            if meta.get("terminal_origin"):  # a child's own final (``events_chat_delivery``), whatever ends it later
+                record["terminal_origin"] = str(meta["terminal_origin"])
         if direction == "out" and task_id and record_type != "relay_entry" and "reply_to" not in meta:
             from ouroboros.chat_references import origin_reply
             meta["reply_to"] = origin_reply(root, task_id, meta, chat_id=chat_id, display_row={**meta, **record, "quiz": quiz})

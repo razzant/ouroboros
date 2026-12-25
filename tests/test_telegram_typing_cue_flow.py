@@ -468,9 +468,10 @@ def test_a_review_panel_types_while_a_seat_works_and_resumes_when_quota_returns(
         with usage_scope(UsageScope(review_slot_id="a")):
             try:
                 operation.wait.wait(None, SimpleNamespace(code="subscription_window_exhausted"),
-                                    {"model_role": "review", "model": "plain-model"}, caller_cancel=cancel)
+                                    {"model_role": "review", "model": "plain-model",
+                                     "model_poll_control": lambda: "cancelled" if cancel.is_set() else None})
             except ModelWaitInterrupted as exc:
-                assert cancel.is_set() and exc.control_reason == "caller_cancelled"
+                assert cancel.is_set() and exc.control_reason == "cancelled"
 
     waiting = threading.Thread(target=reviewer_waits_for_quota, daemon=True)
     with review_operation._LOCK:

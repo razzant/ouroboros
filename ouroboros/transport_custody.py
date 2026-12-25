@@ -103,7 +103,7 @@ def http_response_on_chain(error: Any) -> bool:
         seen.add(id(error))
         if (answer := _http_answer(getattr(error, "response", None))) is not None:
             return answer
-        error = transport_exception_cause(error)
+        error = error.__cause__
     return False
 
 
@@ -118,7 +118,7 @@ def answer_on_chain(error: Any) -> bool:
         seen.add(id(current))
         if getattr(current, "provider_response_received", False) is True:
             return True
-        current = transport_exception_cause(current)
+        current = current.__cause__
     return http_response_on_chain(error) or stream_incomplete_on_chain(error)
 
 
@@ -269,20 +269,6 @@ def is_pre_dispatch_transport_failure(exc: BaseException) -> bool:
     return False
 
 
-def transport_exception_cause(error: BaseException) -> Any:
-    """Explicit causes, plus asyncio's same-cancellation wrapper on Python 3.10.
-
-    Task boundaries can replace CancelledError while retaining the original as
-    another CancelledError in __context__. Only this typed chain belongs to the
-    same cancellation; ordinary implicit fallback exceptions remain unrelated.
-    """
-    import asyncio
-    cause = error.__cause__
-    if cause is None and isinstance(error, asyncio.CancelledError) and isinstance(error.__context__, asyncio.CancelledError):
-        cause = error.__context__
-    return cause
-
-
 def _capture_on_chain(error: BaseException) -> Any:
     """Read the explicit chain, never the contextvar's possibly unrelated last capture."""
     seen: set = set()
@@ -290,7 +276,7 @@ def _capture_on_chain(error: BaseException) -> Any:
         if (capture := getattr(error, "physical_attempt_capture", None)) is not None:
             return capture
         seen.add(id(error))
-        error = transport_exception_cause(error)
+        error = error.__cause__
     return None
 
 
@@ -302,7 +288,7 @@ def stream_incomplete_on_chain(error: BaseException, *, exclude_rejected: bool =
         seen.add(id(current))
         if getattr(current, "stream_incomplete", False):
             return not (exclude_rejected and getattr(current, "stream_rejected", False))
-        current = transport_exception_cause(current)
+        current = current.__cause__
     return False
 
 
@@ -318,7 +304,7 @@ def connection_failed(error: BaseException | None) -> bool:
                               requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
             return True
         seen.add(id(error))
-        error = transport_exception_cause(error)
+        error = error.__cause__
     return False
 
 
@@ -768,10 +754,12 @@ def changed_repeat_handover(error: BaseException, blocked: Any) -> Any:
     raise error
 
 
-def release_pre_dispatch_attempt(reservation: Any, exc: BaseException, *, expected_revision: int | None = None) -> bool:
-    """Release on typed no-dispatch proof; a lost CAS is not success unless already released."""
+def release_pre_dispatch_attempt(reservation: Any, exc: BaseException, *, expected_revision: int | None = None,
+                                 expected_seq: int | None = None) -> str:
+    """Release on typed no-dispatch proof. The state the row is in now: a lost CAS returns the other writer's;
+    "" without the proof or after a failed write."""
     if not is_pre_dispatch_transport_failure(exc):
-        return False
+        return ""
     from ouroboros.usage_accounting import _transition
 
     try:
@@ -780,12 +768,13 @@ def release_pre_dispatch_attempt(reservation: Any, exc: BaseException, *, expect
             "released",
             _allow_dispatched_release=True,
             _expected_revision=expected_revision,
+            _expected_seq=expected_seq,
             reason=f"before_dispatch_failed:{type(exc).__name__}",
         )
     except Exception:
         log.exception("Failed to release pre-dispatch physical attempt")
-        return False
-    return row["state"] == "released"
+        return ""
+    return row["state"]
 
 
 def _provider_error_type(error: BaseException, capture: Any) -> str:
@@ -801,7 +790,7 @@ def _provider_error_type(error: BaseException, capture: Any) -> str:
         explicit = getattr(current, "type", None)
         if isinstance(explicit, str) and explicit.strip():
             return explicit.strip()
-        current = transport_exception_cause(current)
+        current = current.__cause__
     captured = str(getattr(capture, "provider_error_type", "") or "")
     return "" if captured in names else captured
 

@@ -1526,6 +1526,9 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
 
         if not is_progress and stored:
             answer_attempt = answer_attempt if stored.get("task_attempt") == answer_attempt else None  # what its row keeps
+            if meta.get("terminal_origin") != stored.get("terminal_origin"):
+                # A child's final saved before its row named its author answers a replay as stored: name none, as its reload.
+                meta.pop("terminal_origin", None)
             rooms = frame_rooms(DATA_DIR, stored)
             meta.update(projection_fields(stored), **rooms, **frame_project(DATA_DIR, stored, rooms.get("also_rooms", [])))
         if _text.strip() in ("", "\u200b"):

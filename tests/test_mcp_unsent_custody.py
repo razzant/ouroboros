@@ -6,8 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import mcp_client, owner_pause, store
-from tests.test_batch4_producer_custody import _registry
-from tests.test_invocation_ownership import claims, owner, run
+from tests._invocation_harness import _registry, claims, owner, run
 from tests.test_mcp_client import _settings
 
 

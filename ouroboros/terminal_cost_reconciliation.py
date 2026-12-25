@@ -626,8 +626,8 @@ def reconcile_abandoned_usage(drive_root: pathlib.Path) -> None:
                     if not raw_review or not _pending_raw_review(stored):
                         unproven.discard(attempt_id)
                 elif disposition == "released":
-                    if not release_pre_dispatch_attempt(reservation, ProviderNotDispatched("recovered model operation never started"),
-                                                        expected_revision=row["revision"]):
+                    if release_pre_dispatch_attempt(reservation, ProviderNotDispatched("recovered model operation never started"),
+                                                    expected_revision=row["revision"]) != "released":
                         continue
                     unproven.discard(attempt_id)
                 elif disposition == "abandoned":
