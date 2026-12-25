@@ -32,7 +32,7 @@ ouroboros/tools/verify.py — registers `verify_and_record`: runs a check and wr
 ouroboros/artifacts.py — keeps a task's `artifact_store` (`task_results/artifacts/<task_id>/`): results, attachments, long texts, `.scratch_manifest.json` (§6.1)
 ouroboros/artifact_directories.py — saves a folder as a result of a task: a ZIP and a list of its files with hashes
 ouroboros/artifact_storage.py — copies files as clones where the disk allows, never as hard links; compresses old records in place (PERSISTENCE)
-ouroboros/previous_versions.py — keeps my human's file as it was before a tool changed it, in `source_handles/previous_versions/`, and names the copy (§6.1)
+ouroboros/previous_versions.py — keeps my human's file as it was before a tool changed it, in `source_handles/previous_versions/`, and names the copy (§6.14)
 ouroboros/tools/query_data.py — registers `query_data`: reads runtime records by kind, never by path (§6.1 "Tool capability and execution")
 ouroboros/query_data_sql.py — runs one read-only SQL query on the `current`, `money` or `packs` store
 ouroboros/tools/recent_tasks.py — registers `recent_tasks`, pages of past results, and `live_roots`, the works running now
@@ -44,10 +44,10 @@ ouroboros/card_store.py — keeps living cards in `state/cards/`, up to 200 pres
 ouroboros/chat_uploads.py — stores each chat attachment once in `data/uploads` and tells its kind from its bytes (§4, §12 "Host Service boundary")
 ouroboros/tools/secret_hitl.py — registers `showSecretHitl`: asks my human in a protected form for a key a skill declared; I never see it (§11.1)
 ouroboros/tools/core_task_mail.py — carries out `forward_to_worker`, mail to another task; tells what became of an ended work (`ended_work_facts`, §5 "Admission and addressing")
-ouroboros/tools/control_relay.py — carries out `tell_task`: sends another work my note with quoted words of my human (§6.1 "Owner routing verbs")
+ouroboros/tools/control_relay.py — carries out `tell_task`: sends another work my note with quoted words of my human (§6.7 "Owner routing verbs")
 ouroboros/tools/control_ui_translation.py — registers `search_ui_translations` and `pin_ui_translation`: pins my human's wording of an interface text (§3.2 "Settings and onboarding")
 ouroboros/tools/control_update_description.py — registers `record_update_description`: saves my text about an official update (§3 "Updates")
-ouroboros/tools/search.py — registers `web_search`: asks the sources `search_routes.py` allows, or a skill's (`search_sources.py`, §6.1 "Web access mechanisms")
+ouroboros/tools/search.py — registers `web_search`: asks the sources `search_routes.py` allows, or a skill's (`search_sources.py`, §6.14 "Web access mechanisms")
 ouroboros/tools/browser.py — registers `browse_page` and `browser_action`: opens pages in WebKit or the pinned Chromium, acts on them, takes screenshots (§6.5 "My own browser")
 ouroboros/tools/browser_session.py — keeps a task's browser running between my calls; asks `browser_policy.py` about its requests, not about redirects and WebSockets
 ouroboros/tools/browser_download.py — saves the file a page visit surely brought, and ties a page script to the document Safety read
@@ -73,7 +73,7 @@ ouroboros/sign_in_offers.py — notes in `state/sign_in/offers.json` in which ch
 ouroboros/tools/imagegen.py — registers `list_image_models`, `generate_image` and `recover_image` (IMAGE_GENERATION)
 ouroboros/tools/video_tools.py — registers `list_video_models`, `generate_video` and `recover_video`, which never orders again (VIDEO_GENERATION)
 ouroboros/video_routes.py — resolves the connection and model I name for a video; never falls back (§6.2 "Configured routes and primary return")
-ouroboros/tools/vision.py — registers `view_image`, which puts a local image into my context, and `vlm_query` and `analyze_screenshot`, which ask a vision model separately (§6.1)
+ouroboros/tools/vision.py — registers `view_image`, which puts a local image into my context, and `vlm_query` and `analyze_screenshot`, which ask a vision model separately (§6.14)
 ouroboros/tools/vision_process.py — runs a separate call to a vision model in a child process, which a deadline or a Stop can end
 ouroboros/tools/vision_media.py — sends a video, audio or PDF file unchanged, up to 20 MiB, in a `vlm_query` or my main request, only on the route my human chose (§6.2)
 ouroboros/tools/media.py — registers `extract_pdf_text` (old name `ocr_pdf`; reads no scans), `youtube_transcript`, `extract_video_frames` and `read_archive`
@@ -158,9 +158,9 @@ ouroboros/review_history.py — gathers the earlier rounds of a task, from any c
 ouroboros/review_history_brief.py — writes the section on earlier rounds for every reviewer: this checkout's whole, the others in short
 ouroboros/review_evidence.py — freezes my browser and image checks per commit attempt; shows which answer followed which look (§6.4 "Commit review evidence")
 ouroboros/review_evidence_sections.py — writes evidence for reviewers: what the task promised, what the host confirmed, my human's words verbatim
-ouroboros/tools/review_result.py — runs the review of a task's result (`review_change(subject="result")`); holds its delivery until I have the outcome or finish without it (§6.1 "Result review")
-ouroboros/result_material.py — lists what a task produced and keeps an exact copy of each file for its review (§6.1 "Result review")
-ouroboros/result_excerpts.py — cuts text excerpts from a task's products for reviewers without tools (§6.1 "Result review")
+ouroboros/tools/review_result.py — runs the review of a task's result (`review_change(subject="result")`); holds its delivery until I have the outcome or finish without it (§6.7 "Result review")
+ouroboros/result_material.py — lists what a task produced and keeps an exact copy of each file for its review (§6.7 "Result review")
+ouroboros/result_excerpts.py — cuts text excerpts from a task's products for reviewers without tools (§6.7 "Result review")
 ouroboros/task_continuation.py — saves in `state/review_continuations/` why a review stopped a work, for a later work to take up
 ouroboros/tools/plan_review.py — registers `plan_task`: writing a plan is free, asking reviewers costs money; wrong calls get a `PLAN_*` refusal (§6.5 "Plan construction and review")
 ouroboros/tools/plan_body_pack.py — gathers what governs a plan that changes my body: the constitution, the key invariants, the frozen contracts and the chapters its files need, whole, the rest by name (§6.5 "What the council on a plan receives")
@@ -253,7 +253,7 @@ ouroboros/delegate_source_coverage.py — records which parts of a too long work
 ouroboros/delegate_terminal.py — writes into a task's saved result which delegated runs are open, ended or undecided
 ouroboros/delegate_result_taken.py — tells the engine once that a finished patch is saved here (`taken`)
 ouroboros/delegate_state_sweep.py — removes the wait and recovery files of ended tasks, such as those in `state/delegate_recovery/`
-ouroboros/review_thread_retention.py — saves a finished reviewer conversation whole before the engine may retire it (§6.1 "Headless finalization and workspace patch capture")
+ouroboros/review_thread_retention.py — saves a finished reviewer conversation whole before the engine may retire it (§6.7 "What a task changed: the capture")
 ouroboros/historical_retirement.py — releases once per installation older reviewer conversations and folder registrations made for one use
 ouroboros/delegate_directory.py — prepares a delegated run on a plain folder and saves the files it changed
 ouroboros/delegate_folder_delivery.py — applies or discards a delegated run's folder copy; holds back what a failed apply may have left half done
@@ -282,14 +282,14 @@ ouroboros/tools/patch_verdict.py — writes the verdict on a patch as file and r
 ouroboros/subagent_worktrees.py — makes and removes private Git copies (`copies.noindex/`), recorded in `state/private_copies/`, pinned by a branch or `refs/ouroboros/delegated*/` (PERSISTENCE)
 ouroboros/worktree_removal.py — removes one private copy and its pins; proves before a repeated try that the rest is saved
 ouroboros/workspace_copies.py — tells whether a private copy is one of my body; checks rights again before its changes are applied (PERSISTENCE)
-ouroboros/workspace_residual.py — saves what is unsaved in a finished copy into its task's `sources.sqlite`; what cannot be saved holds the copy (§6.1)
+ouroboros/workspace_residual.py — saves what is unsaved in a finished copy into its task's `sources.sqlite`; what cannot be saved holds the copy (§6.14)
 ouroboros/private_copy_read.py — reads the records of private copies for previews and checks, without writing anything (PERSISTENCE)
 ouroboros/copy_environments.py — removes the temporary environment beside a private copy (`<copy>.env`) once the work is over (PERSISTENCE)
 ouroboros/body_candidate.py — gives each author of my code a separate copy of the running commit (§6.4 "Own-body candidates")
 ouroboros/genesis_project.py — creates an empty Git project for a helper that builds from nothing or for a new Project
 ouroboros/owner_keep.py — saves my human's Keep on one task, which every cleaner reads before it removes that task's files (PERSISTENCE)
 ouroboros/tools/task_retention.py — registers `set_task_retention`: sets or releases a Keep, only from a root and on words of my human in this turn
-ouroboros/owner_stop_receipt.py — records at Wrap up what was saved of a work, its helpers and runs (§5 "Stop policy and hurry")
+ouroboros/owner_stop_receipt.py — records at Wrap up what was saved of a work, its helpers and runs (§5.1 "Stop policy and hurry")
 ouroboros/subagent_messages.py — defines which fields identify a helper's message; keeps what the host observed apart from the helper's own words
 ouroboros/helper_receipt.py — writes the receipt of a helper's start: what was asked, prepared and seen
 ouroboros/subagent_history.py — records per catalog row when it last ran, on which model and account (`state/subagent_last_delegation.json`)
@@ -470,8 +470,8 @@ ouroboros/room_appearances.py — indexes the rows a Project shows though they w
 ouroboros/room_messages.py — keeps the time of each room's newest message, by which the sidebar orders Projects (§3.1 "Main rows and host-stamped card rows")
 ouroboros/room_archive.py — shows saved rooms, for reading only, while the Project registry cannot be read (§3.1)
 ouroboros/chat_annotations.py — records in `logs/chat_annotations.jsonl` where each message was routed; past 800 KB it drops outdated rows (PERSISTENCE)
-ouroboros/routing_wait.py — waits for the receipt of a started work or a sent note; tells me later what became of it (`[SENT_ACTS]`, §6.1 "Owner routing verbs")
-ouroboros/promotion_intent.py — saves the start of a new work before it is sent, so that a restart can tell `not_started` (§6.1 "Owner routing verbs", §10 invariant 27)
+ouroboros/routing_wait.py — waits for the receipt of a started work or a sent note; tells me later what became of it (`[SENT_ACTS]`, §6.7 "Owner routing verbs")
+ouroboros/promotion_intent.py — saves the start of a new work before it is sent, so that a restart can tell `not_started` (§6.7 "Owner routing verbs", §10 invariant 27)
 ouroboros/owner_words.py — shows helpers, delegated runs and reviewers my human's dated words that govern a work, word for word (§10 invariant 26)
 ouroboros/owner_citation.py — opens a message or press of my human by its address and proves it is theirs; grants nothing (§6.1 "Safety and runtime mode")
 ouroboros/unanswered_owner_mail.py — marks words of my human as Not answered when the turn that took them ended without finishing
@@ -488,7 +488,7 @@ ouroboros/store_hot_facts.py — keeps what controls and lists read, such as pau
 ouroboros/store_task_cards.py — keeps a card's number of tool calls and last line in a small row of its own (PERSISTENCE)
 ouroboros/store_bindings.py — records once per task in `state/current.sqlite` to which Project it belongs (§6.15 "Project registry and lease")
 ouroboros/store_timing.py — measures how long each store transaction waited for and held its lock, for `logs/store_sites.jsonl` (PERSISTENCE)
-ouroboros/maintenance_jobs.py — keeps one row `job:<name>` per background job: its state, how far it came, what it released and what it still holds (§6.1)
+ouroboros/maintenance_jobs.py — keeps one row `job:<name>` per background job: its state, how far it came, what it released and what it still holds (§6.14)
 ouroboros/install_identity.py — names the installation in `state/install.json` and says whether this process may change a stored folder (PERSISTENCE)
 ouroboros/task_results.py — merges a status or result into a task's record, keeps an ended task ended, finds root and parent (`resolve_ctx_lineage`, §6.1 "Task lifecycle")
 ouroboros/task_store.py — reads and patches task records in the current store, one, many or a whole tree (PERSISTENCE)
@@ -499,11 +499,11 @@ ouroboros/outcome_ending.py — decides once, for every page and for me, how a w
 ouroboros/tool_error_words.py — puts in plain words which tool call failed or why a check did not pass (§3.1 "Task cards, errors and reason lines")
 ouroboros/terminal_projection.py — publishes the result of an ended root in its Project and in Main without a model (§3.1 "Main rows and host-stamped card rows")
 ouroboros/terminal_time.py — keeps when each attempt of a task ended, apart from its publication (§6.5 "Post-task work")
-ouroboros/pause_notices.py — words why a work pauses for a technical reason; keeps the notice owed until the chat has it (§5 "Bridge intake and commands")
-ouroboros/headless.py — prepares a task's own data folder, takes over the results of a helper, publishes the patch and files of an ended task (§6.1)
+ouroboros/pause_notices.py — words why a work pauses for a technical reason; keeps the notice owed until the chat has it (§5 "Bridge intake")
+ouroboros/headless.py — prepares a task's own data folder, takes over the results of a helper, publishes the patch and files of an ended task (§6.7)
 ouroboros/headless_status.py — names the states of a task's files, from pending to ready or failed; constants only
 ouroboros/history_retention.py — separates what of a helper's work is taken over at once from the history that follows later (`memory_export.json`)
-ouroboros/task_custody.py — decides whether an admitted task's data folder may go; first saves what only it holds (`settle_child_drive`, §6.1)
+ouroboros/task_custody.py — decides whether an admitted task's data folder may go; first saves what only it holds (`settle_child_drive`, §6.14)
 ouroboros/drive_pruning.py — picks old data folders in `state/headless_tasks/` and `task_drives/` for `settle_child_drive`; removes old task trees
 ouroboros/drive_pass.py — removes the data folders of finished works in a maintenance child; what only the server knows it asks over its pipes (§5)
 ouroboros/drive_use.py — tells why a finished task's data folder must stay: related work, a pending Continue, a process or a fact it cannot read
@@ -515,7 +515,7 @@ ouroboros/workspace_preflight.py — reports a workspace's kind, tools and Git s
 ouroboros/workspace_executor.py — runs a task's commands and services on this computer or in its Docker container (§9 "Process custody")
 ouroboros/workspace_executor_paths.py — translates paths between this computer and a container (§6.1 "Resource roots and physical file identity")
 ouroboros/docker_process_observer.py — builds the shell check that tells inside a container whether a process still runs (§9 "Process custody")
-ouroboros/workspace_patch_capture.py — writes what a task changed as `workspace.patch` and `workspace_patch.json`; lists withheld credentials (`sensitive_blocked`, §6.1)
+ouroboros/workspace_patch_capture.py — writes what a task changed as `workspace.patch` and `workspace_patch.json`; lists withheld credentials (`sensitive_blocked`, §6.7)
 ouroboros/workspace_patch_rules.py — says what stays out of a workspace patch, such as tools' own folders and `.env` files, and why; names it for a terminal (`left_out_line`)
 ouroboros/workspace_file_outputs.py — carries changed files a patch cannot hold, large or binary, beside it (§6.3 "Snapshots, capture and disposition")
 ouroboros/workspace_capture_result.py — reads one published patch or file result and checks it against its manifest
