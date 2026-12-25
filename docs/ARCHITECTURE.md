@@ -38,7 +38,7 @@ This book keeps three layers current. **Structural**: the components, modules, e
 
 ## Reference Atlas
 
-- [DEVELOPMENT.md](DEVELOPMENT.md) — changing my body: authority, naming, size, governance, review, kinds of change, CI.
+- [DEVELOPMENT.md](DEVELOPMENT.md) — how I change my body, a chapter for each kind of change.
 - [DESIGN.md](DESIGN.md) — my interface and host-styled widgets (`web/ui.css`). Always read before designing one or its mockup, in any folder (`start_task`: `context_requires_self_body_docs=True`).
 - [PERSISTENCE.md](PERSISTENCE.md) — my data folder: forms, writers, lifetimes, effects of a deletion.
 - [CLIENT_CONTRACT.md](CLIENT_CONTRACT.md) — client rules beyond `GET /api/contract`: order, outcomes, identities, cards.

@@ -12,7 +12,9 @@ import {
     openViaHostBridge,
     openExternalViaHostBridge,
     openListedFile,
+    showOpenedFiles,
 } from '../modules/ui_helpers.js';
+import { applyPayload, pendingMisses, setMissTransport, tx } from '../modules/i18n.js';
 import { createLoginCardController } from '../modules/harness_login_cards.js';
 import { domDouble } from './dom_double.js';
 
@@ -257,6 +259,20 @@ test('bridge failures toast with the verb of what actually failed', async () => 
     assert.deepEqual(hx.calls.toasts, [{ message: 'Could not open file: guard refused', tone: 'error' }]);
 });
 
+test('a save, a failed open and a failed copy ask for their words, never for the file or the reason', async (t) => {
+    setMissTransport(() => Promise.resolve(null));
+    applyPayload({ language: 'ru', english: false, revision: 1, entries: {} });
+    t.after(() => applyPayload({ language: '', english: true, entries: {} }));
+    const saves = makeHarness({ api: { save_bytes_to_downloads: async () => ({ ok: true, path: '/home/o/Downloads/Quill 3.png' }) } });
+    await saves.click(makeAnchor({ href: 'data:image/png;base64,AAECAw==', download: 'Quill 3.png' }));
+    const opens = makeHarness({ api: FILE_API, openFileImpl: async () => { throw new Error('no such file: /Users/quill/7.md'); } });
+    await opens.click(makeAnchor({ href: '/api/tasks/t-1/artifacts/7.md', target: '_blank' }));
+    const said = [...saves.calls.toasts, ...opens.calls.toasts].map(({ message }) => tx(message));  // the overlay's own question about a toast
+    await copyTextWithToast('x', { win: { navigator: {} }, doc: copyPage({ exec: false }), toast: (message) => said.push(tx(message)) });
+    assert.deepEqual(said, ['Saved to Downloads: Quill 3.png', 'Could not open file: no such file: /Users/quill/7.md', 'Could not copy: Clipboard access is unavailable']);
+    assert.deepEqual(pendingMisses(), ['Saved to Downloads: {name}', 'Could not open file: {reason}', 'Clipboard access is unavailable', 'Could not copy: {reason}']);
+});
+
 test('old launcher without save_bytes_to_downloads toasts that saving is unavailable', async () => {
     const hx = makeHarness({ api: {} });
     const event = await hx.click(makeAnchor({ href: 'data:image/png;base64,AAAA', download: '' }));
@@ -447,6 +463,20 @@ test('the notice of earlier changes starts its time when the person is back at t
             t.mock.timers.tick(6000);
             assert.equal(closed, 1);
         }
+    } finally {
+        globalThis.window = prior;
+    }
+});
+
+test('a folder the app could not show is said in the app\'s own words, as they came; the page\'s own sentence translates', async () => {
+    const prior = globalThis.window, said = [];
+    try {
+        for (const answer of [{ ok: false, error: 'No such file: /Users/quill/opened' }, null]) {
+            globalThis.window = { pywebview: { api: { show_file: async () => answer } } };
+            await showOpenedFiles('', (...args) => said.push(args));
+        }
+        assert.deepEqual(said, [['No such file: /Users/quill/opened', 'error', { translate: false }],
+            ['The folder could not be opened.', 'error', { translate: true }]]);
     } finally {
         globalThis.window = prior;
     }

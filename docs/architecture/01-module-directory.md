@@ -469,6 +469,7 @@ ouroboros/subscription_install_presets.py — proposes the first agents and revi
 ouroboros/colab_bootstrap.py — starts me from source in a Google Colab notebook, with the settings on Drive (§8)
 ouroboros/ui_language.py — checks the language tag of the interface (`OUROBOROS_UI_LANGUAGE`, §10 "Facts and who may read them")
 ouroboros/i18n_memory.py — keeps the translations in `state/i18n/<tag>.json`, my human's wording first (§10 "Facts and who may read them")
+ouroboros/i18n_cleanup.py — takes out of a dictionary made by an older version, once, whatever is not the program's own words, and hands out exports without it (§10 "Facts and who may read them")
 ouroboros/ui_translation.py — translates missing phrases with the Light model, or answers `language_needs_model` without one (§3.2 "Settings and onboarding")
 ouroboros/host_notice.py — words a notice of the host for the page, Telegram and me (DESIGN "Chat authorship and System rows")
 ouroboros/update_channels.py — maps Stable, QA and Development to the branches `main`, `ouroboros-stable` and `ouroboros` (§8)

@@ -59,7 +59,8 @@ async function open(t, path, { state = body(routing()), clock = true, answer = a
     });
     const opened = [];
     const asked = [];
-    const ctx = { openSettings: (to) => { opened.push(to); return true; },
+    const titles = [];  // the names the page gave itself, as written
+    const ctx = { openSettings: (to) => { opened.push(to); return true; }, setLiteralTitle: (title) => titles.push(title),
         ask: async (question) => { asked.push(question); question.content?.mount(new NodeStub()); return answer(question); },
         ...(clock ? { stateSnapshots: snapshots } : {}) };
     const container = new NodeStub();
@@ -69,7 +70,7 @@ async function open(t, path, { state = body(routing()), clock = true, answer = a
     const $ = (selector) => container.querySelector(selector);
     const field = () => $('[data-rules-text]');
     const box = (kind) => container.querySelectorAll('[data-read]').find((node) => node.dataset.read === kind);
-    return { ...env, server, ctx, container, handle, opened, asked, push, $, field, box,
+    return { ...env, server, ctx, container, handle, opened, asked, titles, push, $, field, box,
         press: async (target) => { await container.fire('click', { target: typeof target === 'string' ? $(target) : target }); await settle(); },
         type: async (text) => { field().value = text; await container.fire('input', { target: field() }); await settle(); },
         tick: async (kind, on) => { box(kind).checked = on; await container.fire('change', { target: box(kind) }); await settle(); },
@@ -95,7 +96,7 @@ test('a read that fails offers Retry; an older server has no model rules, until 
 
 test('with no skill to apply them and none saved, the page names what is needed, with a door to it and no form', async (t) => {
     const page = await open(t, 'models/rules', { state: body(routing({ routers: [], policy: null })) });
-    assert.deepEqual([page.obstacles(), page.$('[data-form-body]').hidden], [['none'], true]);
+    assert.deepEqual([page.obstacles(), page.$('[data-form-body]').hidden, page.titles], [['none'], true, []]);
     assert.match(page.$('[data-form-state]').textContent, /Model rules need a skill that applies them\.\s*Install one, or turn it on if you have it\./);
     await page.press('[data-door]');
     assert.deepEqual(page.opened, ['page:skills']);
@@ -294,6 +295,7 @@ test('a skill\'s own model needs no router: it is chosen, read, confirmed and re
     const page = await open(t, 'models/skill/notes', { state: body(routing({ routers: [], policy: null, tools: [{ skill: 'notes', title: 'Notes' }],
         tool_models: { other } })) });
     assert.equal(page.$('.settings-page-lead').textContent, 'Notes can ask a model for its own work. It asks the one you choose here, and none until then.');
+    assert.deepEqual([...new Set(page.titles)], ['Notes'], 'the page takes the skill\'s own name as its title, never a word to translate');
     assert.deepEqual([page.obstacles(), page.$('[data-form-remove]').hidden, page.checked()], [[], true, []]);
     assert.match(page.$('[data-tool-model]').textContent, /Not chosen yet\s*Choose a model/);
     await page.press('[data-editor-save]');

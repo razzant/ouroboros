@@ -63,6 +63,37 @@ def test_absolute_in_root_keeps_exact_file_identity(environment, root):
     assert relative.target_path == binding.target_path
 
 
+@pytest.mark.parametrize('deliverables', ['', 'home/Deliverables', 'disk/Deliverables'])
+def test_the_address_an_answer_shows_opens_the_same_file(environment, monkeypatch, tmp_path, deliverables):
+    """A file asked for by its whole path was shown as ``root:Users/…``: the slash gone, the folders kept, and nothing
+    there. So was a result in Deliverables, by its bare name, which the home does not hold."""
+    reg, ctx, home, _work, _data = environment
+    if deliverables:
+        monkeypatch.setenv('OUROBOROS_DELIVERABLES_ROOT', str(tmp_path / deliverables))
+        monkeypatch.delenv('OUROBOROS_USER_FILES_ROOT')  # no jail: a result may lie on another disk
+        places = [('user_files', tmp_path / deliverables / 'film.md')]
+        (home / 'film.md').write_text('a namesake at home', encoding='utf-8')
+    else:
+        places = [(root, resource_root_path(ctx, root) / 'sub' / 'film.md')
+                  for root in ('artifact_store', 'task_drive', 'user_files', 'active_workspace')]
+    for root, target in places:
+        body = f'the needle of {root}'
+        answers = {
+            'write': reg.execute('write_file', {'root': root, 'path': str(target), 'content': body}),
+            'read': reg.execute('read_file', {'root': root, 'path': str(target)}),
+            'miss': reg.execute('read_file', {'root': root, 'path': str(target.with_name('gone.md'))}).replace('gone.md', 'film.md'),
+            'search': (found := reg.execute('search_code', {'root': root, 'path': str(target.parent), 'query': body})),
+            'list': '\n'.join(json.loads(reg.execute('list_files', {'root': root, 'path': str(target.parent)}))),
+            'tree': '\n'.join(json.loads(reg.execute('list_files', {'root': root, 'path': str(target.parent), 'depth': 2}))['entries']),
+        }
+        for verb, answer in answers.items():
+            word = next(word for word in answer.split() if 'film.md' in word)
+            path = word[:word.index('film.md') + len('film.md')].removeprefix(f'{root}:')
+            assert body in reg.execute('read_file', {'root': root, 'path': path}), (verb, word)
+        folder = found.splitlines()[0].split(' in ')[1].split(' (')[0].partition(':')[2]
+        assert body in reg.execute('search_code', {'root': root, 'path': folder, 'query': body}), found
+
+
 def test_external_absolute_does_not_read_or_create_a_repo_mirror(environment):
     reg, ctx, home, work, _data = environment
     outside = home / 'elsewhere' / 'target.txt'

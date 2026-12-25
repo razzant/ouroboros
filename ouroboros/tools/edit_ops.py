@@ -844,7 +844,7 @@ def _commit_edits(
 
     previous, refused = keep(ctx, [(bindings[rel], text) for rel, text in contents.items()])
     if refused:
-        return refuse(f"{refused} Nothing was written.")
+        return refuse(refused)
     # Every explicit deletion first stores the file's exact current bytes as an
     # immutable task artifact. A failed capture refuses the whole patch.
     recovery: List[str] = []

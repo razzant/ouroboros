@@ -6,10 +6,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
 import { composerMarkup, createPlusMenu, NEW_WORK_CHANGED, SETTINGS_NOT_SAVED } from '../modules/composer.js';
-import { applyPayload } from '../modules/i18n.js';
+import { applyPayload, pendingMisses, setMissTransport } from '../modules/i18n.js';
 import { fluentIcon } from '../modules/page_icons.js';
 import { ElementStub, installDom, memoryStorage, PREVIEW_SCOPE, restoreDom, roomKey, toastMessages } from './chat_dom_fixture.js';
 import { installDomDouble } from './dom_double.js';
+import { ENGLISH, RUSSIAN, speak } from './helpers/overlay_page.js';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const SUFFIXES = ['input-area', 'attachment-preview', 'model-mode', 'subagents-mode', 'context-mode', 'plus', 'file-input',
@@ -1097,4 +1098,39 @@ test('storage refusal leaves the new words in the field and does not replace the
         instance = mount(env, PROJECT);
         assert.equal(instance.composer.getDraft(), 'kept');
     } finally { instance.destroy(); restoreDom(env.prior); }
+});
+
+test('a refused upload is said around the server\'s own words, which the translator is never asked for; the page\'s own reason translates', async (t) => {
+    let refusal = async () => ({ ok: false, status: 413, json: async () => ({ error: 'quill plan.pdf is too large' }) });
+    const fallback = fetchStub();
+    const env = installDom(async (url) => (String(url) === '/api/chat/upload' ? refusal() : fallback(url)));
+    setMissTransport(() => Promise.resolve(null));
+    speak({ ...RUSSIAN, entries: { 'Upload error: {reason}': { text: 'Файл не отправлен: {reason}' }, 'The line dropped.': { text: 'Связь прервалась.' } } });
+    t.after(() => speak(ENGLISH));
+    const instance = mount(env, { ...PROJECT, transport: { ws: { readyState: WebSocket.OPEN }, send: () => ({ status: 'sent' }) } });
+    try {
+        const file = node(instance, 'pchat-p7-file-input'), line = node(instance, 'pchat-p7-send-failure');
+        file.files = [new File(['note'], 'quill plan.pdf', { type: 'application/pdf' })];
+        for (const fn of file.listeners.get('change')) fn({ target: file });
+        const send = async () => { node(instance, 'pchat-p7-send').click(); await tick(); await tick(); };
+        await send();
+        assert.equal(line.textContent, 'Файл не отправлен: quill plan.pdf is too large');
+        refusal = async () => { throw new Error('The line dropped.'); };
+        await send();
+        assert.equal(line.textContent, 'Файл не отправлен: Связь прервалась.');
+        assert.deepEqual(pendingMisses().filter((said) => /quill/i.test(said)), []);
+    } finally { instance.destroy(); restoreDom(env.prior); }
+});
+
+test('in "+" a skill\'s name over its items and a chip\'s description are left as written; what the items do translates', () => {
+    const f = plusFixture();
+    try {
+        f.menu.setSections([{ key: 'skill:quill', label: 'Settings', items: [{ key: 'chip:quill:mail', label: 'Mail 3', title: 'Letter from Quill' },
+            { key: 'quill:note', label: 'Make a note', title: 'Writes it down' }] }, { key: 'host', label: 'Add to composer', items: [{ key: 'make-button', label: 'Make a button…' }] }]);
+        f.button.click();
+        const [skill, host] = f.sheet().querySelectorAll('[role="group"]'), named = (node) => node.hasAttribute('data-i18n-skip-attrs');
+        assert.deepEqual([named(skill), skill.children[0].hasAttribute('data-i18n-authored'), named(host), host.children[0].hasAttribute('data-i18n-authored')],
+            [true, true, false, false]);
+        assert.deepEqual(f.items().map(named), [false, true, false, false], 'only the chip is described by its skill\'s answer');
+    } finally { f.close(); }
 });

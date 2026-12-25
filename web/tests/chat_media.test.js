@@ -5,6 +5,7 @@ import test from 'node:test';
 import { documentMessageKey } from '../modules/chat_activity.js';
 import { bindComposerFileTargets, decorateContactSource, fileNames, linksMessageHtml, safeHttpUrl, signInPlace } from '../modules/chat_media.js';
 import { createComposerAttachments } from '../modules/chat_attachments.js';
+import { applyPayload, pendingMisses, setMissTransport, tx } from '../modules/i18n.js';
 import { SHELL_ICONS, fluentIcon } from '../modules/page_icons.js';
 import { uploadView } from './helpers/attachment_views.js';
 import { NodeStub, fixture } from './helpers/media_dom.js';
@@ -1086,6 +1087,9 @@ test('a late HEAD answer for a retired message wires nothing: the fallback ends 
     }
 });
 
+// A language is applied while no page is mounted: this fixture's document is no page the overlay could walk.
+const withoutPage = (apply) => { const page = globalThis.document; globalThis.document = undefined; try { apply(); } finally { globalThis.document = page; } };
+
 // A staged file's remove control as the markup draws it: the shared round button (ui.css .ui-icon-button) holding the
 // shared × glyph, with the accessible name it has always had for its file.
 const removeControls = (html) => [...html.matchAll(/<button\b([^>]*\bdata-attachment-remove="[^"]*"[^>]*)>([\s\S]*?)<\/button>/g)]
@@ -1109,8 +1113,15 @@ test('a staged file is removed by the shared × in the shared round button, name
             { round: true, glyph: true, name: 'Remove attachment plan &quot;draft&quot;.md' },
             { round: true, glyph: true, name: 'Remove attachment b.pdf' }]);
         assert.doesNotMatch(parts.preview.innerHTML, />\s*×\s*</, 'no typed × beside a staged file');
+        // On another interface language the control's words are asked for, never the file's name in them.
+        setMissTransport(() => Promise.resolve(null));
+        withoutPage(() => applyPayload({ language: 'ru', english: false, revision: 1, entries: {} }));
+        composer.stage([new File(['x'], 'Quill 3.md', { type: 'text/markdown' })]);
+        assert.equal(tx(removeControls(parts.preview.innerHTML).at(-1).name), 'Remove attachment Quill 3.md');
+        assert.deepEqual(pendingMisses(), ['Remove attachment {name}']);
         composer.destroy();
     } finally {
+        withoutPage(() => applyPayload({ language: '', english: true, entries: {} }));
         fx.controller.destroy();
         fx.restore();
     }

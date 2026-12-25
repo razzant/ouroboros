@@ -4,6 +4,7 @@
 // Accounts' existing visible status tick drives poll(); there is no second timer.
 import { apiClient } from './api_client.js';
 import { absoluteTime, escapeHtmlAttr as escapeHtml } from './utils.js';
+import { fmt, tx } from './i18n.js';
 import { errorWords } from './ui_primitives.js';
 import { routeExternalLink } from './skill_presentation.js';
 import { restoreFocusWithoutReveal } from './scroll_fade.js';
@@ -196,22 +197,23 @@ export function harnessMaintenanceMarkup(entry, view = {}) {
     const selected = entry?.selection || {};
     const planned = (action?.commands || []).map(commandText).join('\n');
     const ran = (operation?.commands || []).map(commandText).join('\n');
+    // A path, a command, a home: the third place marks such words, shown as they are and never translated.
     const facts = [
-        ['Program path', selected.path || 'Not installed'],
-        ...(selected.realPath && selected.realPath !== selected.path ? [['Resolved path', selected.realPath]] : []),
-        ...(selected.overrideValue ? [['Override', `${selected.overrideEnv}=${selected.overrideValue}`]] : []),
-        ...(planned ? [['Command', planned]] : []),
+        ['Program path', selected.path || 'Not installed', Boolean(selected.path)],
+        ...(selected.realPath && selected.realPath !== selected.path ? [['Resolved path', selected.realPath, true]] : []),
+        ...(selected.overrideValue ? [['Override', `${selected.overrideEnv}=${selected.overrideValue}`, true]] : []),
+        ...(planned ? [['Command', planned, true]] : []),
         ...(entry?.newest?.observedAt ? [['Latest read', absoluteTime(entry.newest.observedAt)]] : []),
         ...(operation ? [
             ['Last operation', absoluteTime(operation.finishedAt || operation.startedAt || operation.createdAt)],
-            ...(ran && ran !== planned ? [['Ran', ran]] : []),
+            ...(ran && ran !== planned ? [['Ran', ran, true]] : []),
             ['Result', `${operation.before?.version || 'Not installed'} → ${operation.after?.version || 'Unknown'}${operation.exitCode == null ? '' : ` · Exit ${operation.exitCode}`}`],
-            ...(operation.requester?.source ? [['Requested by', operation.requester.source]] : []),
+            ...(operation.requester?.source ? [['Requested by', operation.requester.source, true]] : []),
             ...(operation.activeRunsAtStart != null ? [['Running sessions at start', String(operation.activeRunsAtStart)]] : []),
-            ...(operation.installationHome ? [['Installation home', operation.installationHome]] : []),
+            ...(operation.installationHome ? [['Installation home', operation.installationHome, true]] : []),
         ] : []),
         ...(operation?.commands || []).filter((command) => command.script).map(({ script }) =>
-            ['Installer script', `${script.url} · ${script.size} bytes · SHA-256 ${script.sha256}`]),
+            ['Installer script', `${script.url} · ${script.size} bytes · SHA-256 ${script.sha256}`, true]),
     ];
     const panelId = `harness-maintenance-details-${String(entry?.harness || view.harness || 'program').replace(/[^A-Za-z0-9_-]/g, '-')}`;
     return `<div class="harness-maintenance-row">
@@ -222,14 +224,14 @@ export function harnessMaintenanceMarkup(entry, view = {}) {
             ${status ? `<span class="harness-maintenance-notice ui-status" data-tone="${tone}" role="status">${escapeHtml(status)}</span>` : ''}
             ${error ? `<span class="harness-maintenance-notice" data-tone="warn">${escapeHtml(error)}</span>` : ''}
             ${blocked ? `<span class="harness-maintenance-notice" data-tone="warn">${escapeHtml(blocked)}</span>` : ''}
-            ${action && !action.available ? `<span class="harness-maintenance-notice">${escapeHtml(action.reason)}</span>` : ''}
+            ${action && !action.available ? `<span class="harness-maintenance-notice" data-i18n-authored>${escapeHtml(action.reason)}</span>` : ''}
             ${byHand && !readError && byHandHtml(entry, operation) ? `<span class="harness-maintenance-notice">${byHandHtml(entry, operation)}</span>` : ''}
             <button type="button" class="settings-disclosure ui-hit-area" data-maintenance-details aria-expanded="${!!view.expanded}" aria-controls="${panelId}">Details${DETAILS_CARET}</button>
         </div>
         <div class="harness-maintenance-details" id="${panelId}"${view.expanded ? '' : ' hidden'}>
-            ${engineProblem ? `<p class="harness-maintenance-exact">Exact message: <code>${escapeHtml(engineProblem)}</code></p>` : ''}
-            <dl>${facts.map(([label, value]) => `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd></div>`).join('')}</dl>
-            ${(operation?.limitations || []).map((sentence) => `<p>${escapeHtml(sentence)}</p>`).join('')}
+            ${engineProblem ? `<p class="harness-maintenance-exact">Exact message: <code data-i18n-authored>${escapeHtml(engineProblem)}</code></p>` : ''}
+            <dl>${facts.map(([label, value, raw]) => `<div><dt>${escapeHtml(label)}</dt><dd${raw ? ' data-i18n-authored' : ''}>${escapeHtml(value)}</dd></div>`).join('')}</dl>
+            ${(operation?.limitations || []).map((sentence) => `<p data-i18n-authored>${escapeHtml(sentence)}</p>`).join('')}
             ${operation?.progress?.length ? `<pre>${escapeHtml(operation.progress.join('\n'))}</pre>` : ''}
             <div class="harness-maintenance-actions">${extraActions.join('')}
                 ${entry?.releaseNotesUrl ? `<a class="btn btn-default" href="${escapeHtml(entry.releaseNotesUrl)}" target="_blank" rel="noopener noreferrer" data-skill-external>Release notes</a>` : ''}</div>
@@ -555,8 +557,8 @@ export function createHarnessMaintenanceController({
                 if (current && claimEngine()) forgetMissingExecutable();
                 // A transport failure is said in owner words (a TypeError with no response: errorWords); an engine's own
                 // sentence stays on the row (an unclassified failure keeps its exact sentence).
-                const reason = error instanceof TypeError && error.response === undefined ? errorWords(error).text : error.message || error;
-                state.inspectionError = `Program inspection unavailable: ${reason}`;
+                const reason = error instanceof TypeError && error.response === undefined ? tx(errorWords(error).text) : error.message || error;
+                state.inspectionError = fmt('Program inspection unavailable: {reason}', { reason });
                 state.inspectionNeedsFresh = current;
                 state.inspectionProblem = missing;
                 if (inspectionProblem() !== before) onInspectionProblem();
@@ -579,7 +581,7 @@ export function createHarnessMaintenanceController({
         state.reading = Promise.resolve().then(() => api.harnessMaintenanceOperation(id))
             .then((operation) => state.operation?.id === id && state.revision === revision ? accept(harness, operation) : null)
             .catch((error) => {
-                if (state.revision === revision) state.operationError = `Operation status unconfirmed: ${error.message || error}. Check the same operation before starting another update.`;
+                if (state.revision === revision) state.operationError = fmt('Operation status unconfirmed: {error}. Check the same operation before starting another update.', { error: error.message || error });
                 return null;
             }).finally(() => { state.reading = null; render(); });
         render();
@@ -627,9 +629,8 @@ export function createHarnessMaintenanceController({
                 // What may be done with the retained request is the row's own control to say: a Retry where the
                 // absence still stands, a read-only Check again where it no longer does (`retryBlocked`). The saved
                 // reason names the gesture and its cause, never a second instruction that can contradict that control.
-                state.operationError = state.request
-                    ? `${request.verb} acceptance unconfirmed: ${error.message || error}`
-                    : `${request.verb} not started: ${error.message || error}`;
+                state.operationError = fmt(state.request ? `${request.verb} acceptance unconfirmed: {error}` : `${request.verb} not started: {error}`,
+                    { error: error.message || error });
                 return null;
             }).finally(() => { state.busy = null; render(); });
         render();
@@ -721,7 +722,7 @@ export function createHarnessMaintenanceController({
             .then((operation) => accept(harness, operation))
             .catch((error) => {
                 state.cancelling = false;
-                state.operationError = `Cancellation unconfirmed: ${error.message || error}. Check the operation for its result.`;
+                state.operationError = fmt('Cancellation unconfirmed: {error}. Check the operation for its result.', { error: error.message || error });
                 return null;
             }).finally(() => { state.busy = null; render(); });
         render();

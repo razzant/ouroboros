@@ -41,6 +41,7 @@ import {
     statusPayloadValid,
     statusUnavailableNote,
 } from '../modules/claudexor_status_store.js';
+import { overlaid, overlayPage } from './helpers/overlay_page.js';
 
 // A payload shaped like the producer's own: `_status_payload` sets
 // daemon/harnesses/profiles/quota unconditionally, before it reaches the
@@ -2124,4 +2125,20 @@ test('a passive GET that never answers settles at its lifetime and the next obse
     await store.observe();
     assert.equal(passiveN, 2, 'the single-flight slot freed: the next observation reads anew');
     off(); store.dispose();
+});
+
+test('an engine\'s error inside the note is never asked of the translator; the sentence is, and so is a reason of this page\'s own', async (t) => {
+    const { page, asked } = overlaid(() => [READ_TRANSPORT, READ_FAILED, READ_INDETERMINATE].map((state) => statusUnavailableNote(state, { error: 'quill@private.test refused' }))
+        .concat(statusUnavailableNote(READ_FAILED)).map(({ text }) => `<p>${text}</p>`).join(''));
+    assert.match(page.querySelector('p').textContent, /^Could not read your agent accounts \(quill@private\.test refused\), so nothing/);
+    const saved = 'Nothing below is missing or wrong — your saved choices are unchanged.';
+    assert.deepEqual(asked, ['Could not read your agent accounts ({error}), so nothing could be listed here. Your saved choices are unchanged — retry when the connection is back.',
+        `Your agent accounts could not be read ({error}). ${saved}`,
+        'The agent service did not finish answering ({error}), so some of what is shown may be out of date — which parts is not known. Your saved choices are unchanged.',
+        `Your agent accounts could not be read. ${saved}`], 'without an error the sentence is asked for as before');
+    overlayPage(t, { entries: { 'the status answer could not be understood': { text: 'ответ не понят' } } });
+    const store = createClaudexorStatusStore({ fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }), doc: fakeDoc() });
+    await store.refresh();
+    assert.match(store.unavailableNote(FACET_ACCOUNTS).text, /\(ответ не понят\)/);
+    store.dispose();
 });
