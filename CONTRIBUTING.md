@@ -135,7 +135,7 @@ or the words a mind is sent (`BIBLE.md`, the prompts, a chapter's opening, a too
 description) also runs the size lane against its contribution base:
 
 ```bash
-OURO_SIZE_RATCHET_BASE_REF=upstream/ouroboros python -m pytest -o addopts="" tests/ -m size_ratchet
+OURO_SIZE_RATCHET_BASE_REF=upstream/ouroboros python scripts/run_tests.py tests/ -m size_ratchet
 ```
 
 Use the exact target-base SHA when verifying a frozen range. Without a base,
