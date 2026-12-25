@@ -1450,11 +1450,11 @@ export function createChatMedia({
             return true;
         }
         // Media frames carry no activity identity: the authoritative active set stays intact, and sync derives the
-        // header and the dots from it.
+        // header and the dots from it, last, as for every row (a question ends the dots over it).
         const deliver = (append) => (msg) => {
             if (!isMyThread(msg)) return;
-            syncChatStatus();
             deliverContentMutation(() => append(msg));
+            syncChatStatus();
         };
         for (const type of ['photo', 'video']) onWs(type, deliver(appendMediaBubble));
         onWs('document', deliver(appendDocumentBubble));

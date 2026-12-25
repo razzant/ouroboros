@@ -3132,9 +3132,9 @@ export function createChatInstance({
         const apply = () => chatDecision.applyRoutingAck(messagesDiv, msg, { own });
         (own && msg.status === 'needs_manual_target' ? withRemoteActivity : withStableViewport)(apply);
 
-        if (own && routingSend(msg) && pendingSubmissions.delete(String(msg.client_message_id))) {
-            syncChatStatus();
-        }
+        if (!own) return;
+        if (routingSend(msg)) pendingSubmissions.delete(String(msg.client_message_id));
+        syncChatStatus();  // the receipt names the work that has his words, in a window that did not send them too
     });
 
     onWs('outbound_dropped', (msg) => {

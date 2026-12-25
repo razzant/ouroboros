@@ -86,8 +86,9 @@ export function createChatStatus({ statusBadge, ws, hostStart, workState, liveCa
     /**
      * What the typing bubble shows, '' for nothing. Under the owner's last message it stands for his words: while they
      * are sent, then while the work that answers them (it names the message, or the message's receipt names it) has put
-     * neither words nor its card below them. Another work's card never hides it, and it moves only while that work does;
-     * a question that waits for him stands alone. Work that answers no message here shows it only where no card runs.
+     * no words, question or card below them. Another work's card never hides it, and it moves only while that work does.
+     * Words whose own row doubts their delivery have none until a work names them. Work that answers no message here
+     * shows it only where no card runs.
      */
     function typingShape(moving) {
         const below = [];
@@ -101,19 +102,21 @@ export function createChatStatus({ statusBadge, ws, hostStart, workState, liveCa
         const receipt = message?.querySelector('.msg-routing-annotation')?.dataset;
         const reader = receipt?.annotationAction === 'mailbox_delivery'
             && ['delivered', 'read'].includes(receipt.annotationStatus) && receipt.annotationTask;
+        // The row offers to send his words again (chat_attachments.js): nobody is known to have them.
+        const doubted = message?.querySelector('[data-unconfirmed-action], [data-ingress-saved="unconfirmed"]');
         const works = workState().works || [];
         const own = works.filter((work) => work.episode?.live
             && (id && work.client_message_id === id || reader && work.episode.task_id === reader));
         const moves = (work) => work.mark === 'moving';
+        // A question's card names its work inside the row.
+        const speaker = (row) => row.dataset.taskId || row.querySelector('.chat-quiz-card')?.dataset.taskId;
         const answers = (row) => TEXT_TYPES.has(row.dataset.systemType || '')
-            && own.some((work) => work.episode.task_id === row.dataset.taskId)
+            && own.some((work) => work.episode.task_id === speaker(row))
             || address && row.querySelector('.chat-quote[data-derived="1"]')?.dataset.address === address;
-        const sent = id && pendingSubmissions.get(id);
-        const awaited = (sent ? !sent.queued : own.length) && !below.some(answers);
-        if (awaited && moving && (sent || own.some(moves))) return 'moving';
-        if (awaited && !own.some((work) => work.turn?.some(({ kind }) => kind !== 'action'))) return 'still';
-        // A work that has answered needs no bubble under its own words.
-        const others = !own.length || works.some((work) => moves(work) && !own.includes(work));
+        const sent = id && !doubted && pendingSubmissions.get(id)?.queued === false;
+        if ((sent || own.length) && !below.some(answers)) return moving && (sent || own.some(moves)) ? 'moving' : 'still';
+        // A work that has answered needs no bubble under its own words, and a send in doubt is no work.
+        const others = !(own.length || doubted) || works.some((work) => moves(work) && !own.includes(work));
         return moving && others && !hasForegroundCard() ? 'moving' : '';
     }
 

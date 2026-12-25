@@ -823,6 +823,9 @@ const ASKED = { role: 'user', source: 'web', text: 'Check the restart', history_
 const words = (task, extra = {}) => ({ role: 'assistant', task_id: task, text: `Words of ${task}`, history_id: `chat:${task}`,
     ts: '2026-12-16T08:19:30Z', ...extra });
 const note = (task, ts) => words(task, { is_progress: true, history_id: `progress:${task}`, ts });
+const question = (task) => words(task, { text: 'Which server?', msg_type: 'quiz', history_id: `chat:q-${task}`, row_address: 'row:1@a#9',
+    quiz: { quiz_id: `q-${task}`, state: 'open', options: [{ label: 'The test one' }, { label: 'Both' }] } });
+const askedFor = (kind) => ({ turn: [{ kind, task_id: 'mine', quiz_id: 'q-mine' }] });
 const receipt = (action, status, target) => ({ ...ASKED, chat_annotation: { action, status, target } });
 const atRest = (activity) => ({ activity, live: false });
 
@@ -835,7 +838,10 @@ for (const [chatId, asPanel] of [[1, false], [7, true]]) {
         ['its answer came from a turn that has left its task queued', '', atRest('queued'), ASKED,
             [words('gone', { reply_to: { address: ASKED.row_address, role: 'user', kind: 'message', snippet: 'Check the restart' } })]],
         ['its work has a card under it', '', {}, ASKED, [note('mine', '2026-12-16T08:19:30Z')]],
-        ['its turn asks him', '', { ...atRest('waiting'), turn: [{ kind: 'question', task_id: 'mine', quiz_id: 'q' }] }],
+        ['its turn asks him', '', { ...atRest('waiting'), ...askedFor('question') }, ASKED, [question('mine')]],
+        ['its turn asked him and goes on', '', askedFor('open_question'), ASKED, [question('mine')]],
+        ['another work asked him under it', 'moving', {}, ASKED, [question('other')]],
+        ['its work still waits for the answer to an earlier question', 'still', { ...atRest('waiting'), ...askedFor('question') }],
         ['a program wrote under it', 'moving', {}, ASKED, [{ ...ASKED, text: 'Night report', history_id: 'chat:3', client_message_id: 'cm-note',
             row_address: 'row:1@a#2', ts: '2026-12-16T08:19:20Z', declared_author: { kind: 'agent', label: 'Night report' } }]],
         ['a running work took the words', 'moving', null, receipt('mailbox_delivery', 'delivered', 'other')],
@@ -899,6 +905,54 @@ for (const [chatId, asPanel] of [[1, false], [7, true]]) {
             fx.state.sendStatus = 'queued';
             await send('cm-offline');
             assert.equal(dots(), '', 'a message that has not left shows no dots');
+        } finally { fx.instance.destroy(); restoreDom(fx.prior); }
+    });
+
+    for (const other of [true, false]) {
+        test(`a send cut off by a lost connection has no dots until a work names it (${other ? 'a card' : 'nothing else'} runs, chat ${chatId})`, async () => {
+            const fx = makeInstance({ chatId, asPanel });
+            const works = (...rows) => fx.census([...(other ? [OTHER] : []), ...rows].map((row) => ({ ...row, chat_id: chatId })), true, Infinity,
+                room(other || rows.length ? 'working' : 'idle'));
+            try {
+                if (other) fx.handlers.get('chat')({ ...words('other'), content: 'Words of other', chat_id: chatId, is_progress: true });
+                works();
+                globalThis.document.byId.get('chat-input').value = 'Check the restart';
+                globalThis.document.byId.get('chat-send').listeners.get('click')[0]();
+                await fx.settle();
+                assert.equal(dots(), 'moving');
+                fx.close();
+                const mine = globalThis.document.byId.get('chat-messages').children.find((node) => node.dataset.clientMessageId === 'cm-send');
+                assert.ok(mine.querySelector('[data-unconfirmed-action]'), 'its row offers to send it again');
+                assert.equal(dots(), '', 'nobody is known to have the words');
+                fx.open();
+                works();
+                assert.equal(dots(), '', 'the connection alone proves nothing');
+                works(MINE);
+                assert.equal(dots(), 'moving', 'a work that names it does');
+            } finally { fx.instance.destroy(); restoreDom(fx.prior); }
+        });
+    }
+
+    test(`a receipt or a question that arrives alone repaints the dots at once, in a window that sent nothing too (chat ${chatId})`, async () => {
+        const fx = makeInstance({ chatId, asPanel });
+        const said = (row) => fx.handlers.get('chat')({ ...row, content: row.text, chat_id: chatId });
+        const receive = (row, status) => fx.handlers.get('message_annotation')({ type: 'message_annotation', annotation_type: 'routing_ack',
+            chat_id: chatId, client_message_id: row.client_message_id, source_row_address: row.row_address, action: 'mailbox_delivery', status, target: 'other' });
+        const later = { ...ASKED, text: 'And the test server', history_id: 'chat:5', client_message_id: 'cm-later', row_address: 'row:1@a#5', ts: '2026-12-16T08:20:00Z' };
+        try {
+            said(note('other', '2026-12-16T08:16:00Z'));
+            fx.census([{ ...OTHER, chat_id: chatId }], true, Infinity, room('working'));
+            said(ASKED);
+            assert.equal(dots(), '', 'nothing yet says who has the words');
+            receive(ASKED, 'delivered');
+            assert.equal(dots(), 'moving');
+            fx.handlers.get('quiz')({ ...question('other'), type: 'quiz', content: 'Which server?', chat_id: chatId });
+            assert.equal(dots(), '', 'its question takes the place of the dots');
+            said(later);
+            receive(later, 'delivered');
+            assert.equal(dots(), 'moving', 'an earlier question answers no later message');
+            receive(later, 'unanswered');
+            assert.equal(dots(), '');
         } finally { fx.instance.destroy(); restoreDom(fx.prior); }
     });
 }
