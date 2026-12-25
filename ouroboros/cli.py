@@ -381,8 +381,8 @@ def _run_command(args: argparse.Namespace) -> int:
         """One delivery: a failure is named at the end and hides neither the answer nor the other files."""
         try:
             return step(*given, **options)
-        except (CLIError, OSError, ValueError) as exc:
-            undelivered.append(str(exc))
+        except (CLIError, OSError, ValueError) as exc:  # a path one can copy: Python's text doubles its backslashes
+            undelivered.append(f"{exc.strerror}: {exc.filename}" if getattr(exc, "filename", None) else str(exc))
 
     patch = None
     if patch_out or (args.patch and not args.jsonl):
