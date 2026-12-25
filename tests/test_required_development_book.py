@@ -1726,7 +1726,7 @@ def test_cold_return_without_held_heads_retains_the_updated_map_behind_a_fresh_r
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
     registry._ctx.task_id = "t"
     read_out = registry.execute("read_file", {"root": "artifact_store", "path": current["source_ref"]["path"]})
-    assert "`docs/development/<name>.md`:\nchange: Rework" in read_out and "Mechanism 164: its facts." in read_out
+    assert "\tchange: Rework" in read_out and "Mechanism 164: its facts." in read_out  # behind the reader's line number
     assert read_actor_source_bytes(core.section_root, core.section_task_id, original["source_ref"]).decode() == old_bytes
 
 

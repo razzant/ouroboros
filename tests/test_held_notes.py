@@ -1250,7 +1250,7 @@ def test_a_cold_return_replays_the_body_map_parts_it_sent_beside_whole_heads_and
         assert ("Mechanism 611: its facts" in current_map) is (mismatch == "changed_chapter")
         tool_registry = ToolRegistry(repo_dir=world[0].repo_dir, drive_root=world[0].drive_root)
         tool_registry._ctx.task_id = TASK["id"]
-        assert "`docs/development/<name>.md`:\nchange: Rework" in tool_registry.execute(
+        assert "\tchange: Rework" in tool_registry.execute(  # behind the reader's line number
             "read_file", {"root": "artifact_store", "path": updated["source_ref"]["path"]})
         assert read_actor_source_bytes(core.section_root, core.section_task_id, original["source_ref"]).decode() == source
     else:
