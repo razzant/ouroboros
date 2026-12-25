@@ -264,16 +264,16 @@ test('of files dropped together the others land, and one line says how many, whi
         return [status(), at('#files-preview-status').dataset.tone, at('#files-preview-meta').textContent];
     };
     assert.deepEqual(await drop('a.txt', 'clients.csv', 'b.txt', 'january.csv'),
-        ['Uploaded 2 of 4. Not uploaded: clients.csv, january.csv. File already exists: clients.csv', 'danger', ''], 'all of it over the list: a narrow page shows no other line');
+        ['Uploaded 2 of 4. File already exists: clients.csv, january.csv', 'danger', ''], 'all of it over the list: a narrow page shows no other line');
     assert.ok(row('b.txt').classList.contains('selected'), 'the last one that landed is the one chosen');
     assert.deepEqual([disk['a.txt'], disk['b.txt'], disk['clients.csv'], Boolean(row('b.txt'))], ['new', 'new', 'saved in Excel', true]);
     assert.equal((await drop('c.txt', 'd.txt'))[0], 'Upload complete: c.txt, d.txt in ..');
-    assert.equal((await drop('a.txt', 'b.txt'))[0], 'Not uploaded: a.txt, b.txt. File already exists: a.txt');
+    assert.equal((await drop('a.txt', 'b.txt'))[0], 'File already exists: a.txt, b.txt');
     assert.equal((await drop('a.txt'))[0], 'File already exists: a.txt', 'one alone fails as it always did');
     assert.equal((await drop('a.txt', 'big one.txt', 'f.txt', 'b.txt', 'big two.txt'))[0],
-        'Uploaded 1 of 5. Not uploaded: a.txt, big one.txt, b.txt, big two.txt. Request failed: The file is larger than 100 MB. File already exists: a.txt', 'every kind of reason, once');
+        'Uploaded 1 of 5. Not uploaded: big one.txt, big two.txt. Request failed: The file is larger than 100 MB. File already exists: a.txt, b.txt', 'every reason beside its own names');
     gone = 'list';  // landed, but the folder cannot be read again: what did not land is still said
-    assert.match((await drop('e.txt', 'a.txt'))[0], /^Uploaded 1 of 2\. Not uploaded: a\.txt\. File already exists: a\.txt.*The disk is gone/);
+    assert.match((await drop('e.txt', 'a.txt'))[0], /^Uploaded 1 of 2\. File already exists: a\.txt.*The disk is gone/);
     gone = '';
 });
 

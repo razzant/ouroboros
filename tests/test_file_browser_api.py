@@ -10,7 +10,7 @@ import pathlib
 import shutil
 import stat
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from io import BytesIO
 
 import pytest
@@ -246,7 +246,7 @@ def test_upload_limit_returns_413(monkeypatch: pytest.MonkeyPatch, tmp_path: pat
     root = tmp_path / "root"
     root.mkdir()
     monkeypatch.setenv("OUROBOROS_FILE_BROWSER_DEFAULT", str(root))
-    monkeypatch.setattr(file_browser_api, "_FILE_BROWSER_MAX_UPLOAD_BYTES", 4)
+    monkeypatch.setattr(file_browser_api, "_FILE_BROWSER_MAX_UPLOAD_BYTES", 1 << 20)
 
     class _Client:
         host = "testclient"
@@ -257,14 +257,14 @@ def test_upload_limit_returns_413(monkeypatch: pytest.MonkeyPatch, tmp_path: pat
         async def form(self):
             return {
                 "path": ".",
-                "file": UploadFile(filename="big.txt", file=BytesIO(b"12345")),
+                "file": UploadFile(filename="big.txt", file=BytesIO(b"1" * (1 << 20) + b"2")),
             }
 
     response = asyncio.run(file_browser_api.api_files_upload(_Request()))
 
     assert response.status_code == 413
     payload = json.loads(response.body.decode("utf-8"))
-    assert "larger than" in payload["error"].lower()
+    assert payload["error"] == "The file is larger than 1 MB." and not list(root.iterdir())
 
 
 # --- The target exists: one 409 for mkdir, transfer and upload (CLIENT_CONTRACT §10) ----------------------------------
@@ -317,16 +317,16 @@ def test_an_existing_target_answers_409_with_its_code_and_name_beside_the_legacy
 
 
 def test_an_upload_takes_only_a_name_still_free_when_its_bytes_have_arrived(monkeypatch, tmp_path):
-    """Two uploads of one name overlap, and a neighbour is called what the staging file was once called: the first to
-    land keeps its own bytes whole, the second is refused like any taken name, and nothing else in the folder moves."""
+    """Another program takes the name while the bytes arrive, and a neighbour is called what the staging file was once
+    called: the first to land keeps its own bytes whole, the upload is refused like any taken name, nothing else moves."""
     (tmp_path / ".x.bin.uploading").write_bytes(b"a neighbour's")
-    client = _make_client(tmp_path, monkeypatch)
+    monkeypatch.setenv("OUROBOROS_FILE_BROWSER_DEFAULT", str(tmp_path))
 
     class _Overtaken(BytesIO):
         def read(self, size: int = -1) -> bytes:
             chunk = super().read(size)
-            if not chunk:  # every byte is in, nothing published yet: the other upload lands now
-                assert client.post("/api/files/upload", data={"path": "."}, files={"file": ("x.bin", b"first" * 9)}).status_code == 200
+            if not chunk:  # every byte is in, nothing published yet
+                (tmp_path / "x.bin").write_bytes(b"first" * 9)
             return chunk
 
     class _Request:
@@ -590,32 +590,24 @@ def test_no_files_route_touches_the_disk_on_the_servers_loop(monkeypatch, tmp_pa
     assert looked and not any(looked)
 
 
-def test_while_a_big_folder_is_deleted_everybody_else_is_answered(monkeypatch, tmp_path):
-    """And two presses of Delete are one deletion: an entry the other took first is no failure, any other trouble is."""
+def test_while_a_big_folder_is_deleted_reads_go_on_and_a_change_waits_its_turn(monkeypatch, tmp_path):
+    """As on the one loop, where nothing overlapped: a save beside a deletion, or two moves to one name, would lose a file."""
     project, began, answered = tmp_path / "old project", threading.Event(), threading.Event()
-    remove, unlink = shutil.rmtree, os.unlink
+    project.mkdir()
+    (project / "a.js").write_text("a", encoding="utf-8")
+    remove = shutil.rmtree
 
-    def many_files(path, **how):
+    def many_files(path):
         began.set()
         assert answered.wait(20), "the server stood still until the folder was gone"
-        remove(path, **how)
-
-    def taken_first(name, **how):
-        unlink(name, **how)
-        unlink(name, **how)
-
-    def refused(name, **how):
-        raise PermissionError(errno.EACCES, "in use", str(name))
+        remove(path)
 
     monkeypatch.setattr(shutil, "rmtree", many_files)
-    with _make_client(tmp_path, monkeypatch) as client, ThreadPoolExecutor(1) as other:
-        for trouble, status in ((refused, 500), (taken_first, 200)):
-            project.mkdir(exist_ok=True)
-            (project / "a.js").write_text("a", encoding="utf-8")
-            began.clear(), answered.clear()
-            monkeypatch.setattr(os, "unlink", trouble)
-            deleting = other.submit(client.post, "/api/files/delete", json={"path": "old project", "type": "dir"})
-            assert began.wait(20)
-            assert [entry["name"] for entry in client.get("/api/files/list").json()["entries"]] == ["old project"]
-            answered.set()
-            assert (deleting.result(20).status_code, project.exists()) == (status, status == 500)
+    with _make_client(tmp_path, monkeypatch) as client, ThreadPoolExecutor(2) as others:
+        deleting = others.submit(client.post, "/api/files/delete", json={"path": "old project", "type": "dir"})
+        assert began.wait(20)
+        saving = others.submit(client.post, "/api/files/write", json={"path": "old project/a.js", "content": "b"})
+        assert wait([saving], timeout=0.5).not_done
+        assert client.get("/api/files/read", params={"path": "old project/a.js"}).json()["content"] == "a"
+        answered.set()
+        assert (deleting.result(20).status_code, saving.result(20).status_code, project.exists()) == (200, 404, False)

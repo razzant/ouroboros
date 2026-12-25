@@ -333,7 +333,7 @@ The Files page and its routes work inside one chosen folder, the root. A symboli
 
 A file sent into a chat is different: it is stored in `data/uploads` and opened by its stored name (`?upload=<id>`, `chat_uploads.open_upload`), even if the root changes or disappears.
 
-The handlers are in `ouroboros/gateway/files.py`. They do their disk work in threads: a big folder that is being deleted or copied, or a drive that does not answer, holds up nobody else. `tests/test_gateway_parity.py` keeps these routes (`file_browser_routes()`) equal to their entries in `endpoint_index.py`.
+The handlers are in `ouroboros/gateway/files.py`. They do their disk work in threads, so the rest of the program goes on while a big folder is being deleted or copied or a drive does not answer. Changes to files still go one after another. `tests/test_gateway_parity.py` keeps these routes (`file_browser_routes()`) equal to their entries in `endpoint_index.py`.
 
 | Method | Path | What it does |
 |---|---|---|
