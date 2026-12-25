@@ -193,6 +193,20 @@ def test_a_registry_query_strips_the_exact_local_id_prefix_and_keeps_the_namespa
     assert asked == ["weather"], "a plain word is asked as it is"
 
 
+def test_a_name_several_authors_publish_is_answered_with_an_id_for_each(ctx, monkeypatch):
+    from tests._clawhub_registry import ROW, Registry
+
+    context, _drive, _reviews, _hub = ctx
+    monkeypatch.setenv("OUROBOROS_SKILL_SOURCES", json.dumps([ROW]))
+    Registry("steipete/weather", "lfengwa2/weather").attach(monkeypatch)
+    asked = json.loads(_call("skill_search", context, id="clawhub/weather"))
+    assert (asked["found"], asked["choices"]) == (False, ["clawhub/steipete/weather", "clawhub/lfengwa2/weather"])
+    assert [json.loads(_call("skill_search", context, id=each))["item"]["id"] for each in asked["choices"]] == asked["choices"]
+    refused = _call("skill_install", context, id="clawhub/weather", reason="r")
+    assert "author_needed" in refused and ", ".join(asked["choices"]) in refused, "in the form an install takes"
+    assert json.loads(_call("skill_install", context, id=asked["choices"][1], reason="r"))["name"] == "weather"
+
+
 def test_skill_search_says_when_a_named_registry_cannot_be_listed(ctx, monkeypatch):
     context, _drive, _reviews, hub = ctx
     asked = []
