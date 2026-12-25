@@ -554,7 +554,8 @@ def test_a_claim_of_an_earlier_server_under_this_very_pid_is_taken_over(tmp_path
         if claimed_by != "this server":
             earlier.setattr(process_custody, "_SESSION_ID", "the-generation-before")
         ci.request_cancel(tmp_path, "samepid")
-        assert ci.claim_intent(tmp_path, "samepid", owner="custody-1")["claim_pid"] == os.getpid()
+        claim = ci.claim_intent(tmp_path, "samepid", owner="custody-1")
+        assert claim["claim_pid"] == os.getpid()
     if claimed_by == "a server of an older release":  # its rows name no generation; this one always does
         store = tmp_path / "state" / "cancel_intents.json"
         data = json.loads(store.read_text(encoding="utf-8"))
@@ -562,6 +563,7 @@ def test_a_claim_of_an_earlier_server_under_this_very_pid_is_taken_over(tmp_path
         store.write_text(json.dumps(data), encoding="utf-8")
     gone = claimed_by != "this server"
     assert ci.claim_is_abandoned(ci.active_intent(tmp_path, "samepid")) is gone
+    assert ci.claim_still_owned(tmp_path, "samepid", claim) is not gone, "never both abandoned and ours"
     taken = ci.claim_intent(tmp_path, "samepid", owner="custody-2")
     assert (taken["generation"], bool(taken.get("claim_refused"))) == ((2, False) if gone else (1, True))
     if gone:

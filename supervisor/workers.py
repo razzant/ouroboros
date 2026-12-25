@@ -935,12 +935,11 @@ def _retry_claim_matches(task: Any, intent: Any) -> bool:
     """Prove that a refused claim is this process's exact marker claim."""
     if not _retry_claim_identity(task, intent):
         return False
+    from ouroboros.cancel_intents import claim_is_ours
+
     raw = task.get(_TERMINALIZATION_RETRY_FIELD)
     try:
-        return (
-            int(raw.get("claim_generation")) == int(intent.get("generation"))
-            and int(raw.get("claim_pid")) == int(intent.get("claim_pid")) == os.getpid()
-        )
+        return int(raw.get("claim_generation")) == int(intent.get("generation")) and claim_is_ours(intent)
     except (TypeError, ValueError, OverflowError):
         return False
 
@@ -1905,6 +1904,8 @@ def _settle_cancelled_pending_row(
         """Allow publication only while an unresolved claim is still ours."""
         if not claim or not claim.get("request_id") or active_intents is None:
             return False
+        from ouroboros.cancel_intents import claim_is_ours
+
         current = _read_pending_cancel_intents(active_intents, assignment)
         if current is None:
             return False
@@ -1915,7 +1916,7 @@ def _settle_cancelled_pending_row(
                 and current.get("state") == "claimed"
                 and str(current.get("request_id") or "") == str(claim.get("request_id") or "")
                 and int(current.get("generation") or 0) == int(claim.get("generation") or 0)
-                and int(current.get("claim_pid") or 0) == os.getpid()
+                and claim_is_ours(current)
                 and str(current.get("claim_owner") or "") == "pending_drop"
             )
         except (TypeError, ValueError, OverflowError):

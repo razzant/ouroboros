@@ -1203,16 +1203,19 @@ def claim_is_stale(intent: Dict[str, Any], *, now: Optional[float] = None) -> bo
     return (current - claimed_ts) > CLAIM_STALE_SEC
 
 
+def claim_is_ours(intent: Dict[str, Any]) -> bool:
+    """This very server made the claim. Its PID alone does not say so: a container's next server is PID 1 again."""
+    return (intent.get("claim_pid"), intent.get("claim_session")) == (os.getpid(), current_custody_session_id())
+
+
 def claim_is_abandoned(intent: Dict[str, Any], *, now: Optional[float] = None) -> bool:
     """Whether a claimed intent has no live owner left.
 
-    ABANDONED (GR3-2) means the claimant pid is provably DEAD, or is this process's own on
-    a claim this server generation did not make (a container's next server is PID 1
-    again), or the claim is age-stale while liveness is UNKNOWN (pid missing/unparseable,
-    or the probe raised). A claimant the probe just proved ALIVE is otherwise NEVER
-    abandoned: age alone must not let a second custody steal a live claim and
-    double-settle; a wedged live claimant is the fenced write's problem. A dead one is taken
-    over at once, or its worker slot stays ``reaping``, given no work, for ``CLAIM_STALE_SEC``.
+    ABANDONED (GR3-2) means the claimant pid is provably DEAD, or is this process's own on another
+    server's claim, or the claim is age-stale while liveness is UNKNOWN (pid missing/unparseable, or
+    the probe raised). A claimant proved ALIVE is otherwise NEVER abandoned: age alone must not let a
+    second custody steal a live claim and double-settle. A dead one is taken over at once, or its
+    worker slot stays ``reaping``, given no work, for ``CLAIM_STALE_SEC``.
     """
     if not isinstance(intent, dict) or intent.get("state") != INTENT_CLAIMED:
         return False
@@ -1220,8 +1223,8 @@ def claim_is_abandoned(intent: Dict[str, Any], *, now: Optional[float] = None) -
         pid = int(intent.get("claim_pid") or 0)
     except (TypeError, ValueError):
         pid = 0
-    if pid == os.getpid() and intent.get("claim_session") != current_custody_session_id():
-        return True  # this process names itself in every claim it makes, so it never made this one
+    if pid == os.getpid() and not claim_is_ours(intent):
+        return True
     if pid > 0:
         try:
             from ouroboros.platform_layer import pid_is_alive
@@ -1230,22 +1233,18 @@ def claim_is_abandoned(intent: Dict[str, Any], *, now: Optional[float] = None) -
         except Exception:
             log.debug("claim owner liveness probe failed", exc_info=True)
         else:
-            if not alive:
-                return True
-            return False  # probed alive: never abandoned, regardless of age
+            return not alive  # probed alive: never abandoned, regardless of age
     return claim_is_stale(intent, now=now)
 
 
 def claim_still_owned(drive_root: Any, task_id: str, claim: Dict[str, Any]) -> bool:
-    """Whether OUR fenced claim (pid + request_id + generation) still owns the intent.
+    """Whether OUR fenced claim (``claim_is_ours`` + request_id + generation) still owns the intent.
 
-    The minimal write-fence (GR3-2): cancellation custody re-checks this
-    immediately BEFORE the durable terminal write — after the kill/join window,
-    where a stale-takeover could have re-claimed. A lost claim aborts the
-    publication (the caller restores custody and returns ``failed``); this is
-    deliberately NOT a renewable-lease subsystem. Fail-CLOSED: an unreadable
-    projection cannot prove ownership. A claim-less custody (legacy/no-intent
-    path) passes trivially — capture under the queue lock is its exclusion.
+    The minimal write-fence (GR3-2), deliberately no renewable lease: cancellation custody re-checks this
+    immediately BEFORE the durable terminal write, after the kill/join window, where a stale-takeover could
+    have re-claimed. A lost claim aborts the publication (the caller restores custody and returns ``failed``).
+    Fail-CLOSED: an unreadable projection cannot prove ownership. A claim-less custody (legacy/no-intent
+    path) passes trivially: capture under the queue lock is its exclusion.
     """
     if not isinstance(claim, dict) or not claim.get("request_id"):
         return True
@@ -1257,7 +1256,7 @@ def claim_still_owned(drive_root: Any, task_id: str, claim: Dict[str, Any]) -> b
             row.get("state") == INTENT_CLAIMED
             and str(row.get("request_id") or "") == str(claim.get("request_id") or "")
             and int(row.get("generation") or 0) == int(claim.get("generation") or 0)
-            and int(row.get("claim_pid") or 0) == int(os.getpid())
+            and claim_is_ours(row)
         )
     except Exception:
         log.debug("claim ownership re-check failed for %s", task_id, exc_info=True)
@@ -1337,7 +1336,7 @@ def claimed_cascade(root, txn, tid, claim):
     exact = intents.get(tid) or {}
     latch = claim["cascade_latch"]
     if (exact.get("cascade_latch") != latch or exact.get("scope") != SCOPE_SINGLE
-            or conditional_park_close(exact) or exact.get("claim_pid") != os.getpid()
+            or conditional_park_close(exact) or not claim_is_ours(exact)
             or exact.get("state") != INTENT_CLAIMED or exact.get("task_id") != tid
             or any(exact.get(k) != claim.get(k) for k in ("request_id", "generation"))):
         raise CancelIntentLineageIndeterminate(f"cascade retry lost its exact claim: {tid}")
