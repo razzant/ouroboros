@@ -705,7 +705,7 @@ def test_artifact_store_blocks_control_manifest_edits(tmp_path, monkeypatch):
 
 
 def test_write_file_batch_partial_failure_is_semantic_failure(tmp_path, monkeypatch):
-    from ouroboros.loop_tool_execution import _extract_result_metadata, _is_tool_execution_failure
+    from ouroboros.loop_tool_execution import _typed_execution_failure, _typed_result_metadata
 
     monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "light")
@@ -713,21 +713,21 @@ def test_write_file_batch_partial_failure_is_semantic_failure(tmp_path, monkeypa
     shelf = data / "task_results" / "artifacts" / "task1"
 
     def batch(*files):
-        return registry.execute("write_file", {"root": "artifact_store", "files": [
+        return registry.execute_result("write_file", {"root": "artifact_store", "files": [
             {"path": path, "content": content} for path, content in files]})
 
     # A target no tool may write refuses the call before its first write, as in a repository.
-    refused = batch(("ok.html", "<p>ok</p>"), (".artifact_manifest.json", "{}"))
+    refused = batch(("ok.html", "<p>ok</p>"), (".artifact_manifest.json", "{}")).text
     assert refused.startswith("⚠️ WRITE_FILE_BLOCKED: artifact_store path blocked: "), refused
     assert refused.endswith("(.artifact_manifest.json). Nothing was written.") and not (shelf / "ok.html").exists()
 
     # What only the landing can tell stays per item: the others stand, and the call fails as that item failed.
-    assert batch(("long.txt", "x" * 200)).startswith("OK:")
+    assert batch(("long.txt", "x" * 200)).text.startswith("OK:")
     result = batch(("ok.html", "<p>ok</p>"), ("long.txt", "x"))
-    assert result.startswith("⚠️ WRITE_BLOCKED: new content for 'long.txt'"), result
-    assert "OK: wrote artifact_store:ok.html" in result and "accidental truncation" in result
-    assert _is_tool_execution_failure(True, result)
-    assert _extract_result_metadata("write_file", result, True)["status"] == "blocked"
+    assert result.text.startswith("⚠️ WRITE_BLOCKED: new content for 'long.txt'"), result.text
+    assert "OK: wrote artifact_store:ok.html" in result.text and "accidental truncation" in result.text
+    assert _typed_execution_failure(True, result)
+    assert _typed_result_metadata("write_file", result.text, True, result)["status"] == "blocked"
     assert (shelf / "ok.html").exists() and (shelf / "long.txt").read_text(encoding="utf-8") == "x" * 200
 
 
@@ -1888,9 +1888,9 @@ def test_artifact_output_note_is_no_failure_and_registration_failure_is():
     """The undeclared-outputs note rides a finished command: no error, its own bucket kept for
     the journal and the trace. The real 'declared output registration failed' case stays a
     genuine blocking error. A retired marker-first text reads the same way."""
-    from ouroboros.loop_tool_execution import _extract_result_metadata, _is_tool_execution_failure
+    from ouroboros.loop_tool_execution import _extract_result_metadata, _typed_execution_failure
     from ouroboros.outcomes import _BLOCKING_TOOL_STATUSES, _POLICY_DENIAL_STATUSES
-    from ouroboros.tools.tool_result import TOOL_CODE_SPECS
+    from ouroboros.tools.tool_result import TOOL_CODE_SPECS, LegacyTextResultAdapter
 
     spec = TOOL_CODE_SPECS["ARTIFACT_OUTPUT_UNDECLARED"]
     assert (spec.status, spec.outcome_bucket) == ("ok", "artifact_output_undeclared")
@@ -1898,12 +1898,12 @@ def test_artifact_output_note_is_no_failure_and_registration_failure_is():
         "⚠️ ARTIFACT_OUTPUT_UNDECLARED: command appears to write user_files outputs "
         "without declaring outputs=[...]. Paths: /x/y.txt.\n\nexit_code=0\n"
     )
-    assert _is_tool_execution_failure(True, note) is False
+    assert _typed_execution_failure(True, LegacyTextResultAdapter.from_text("run_command", note)) is False
     note_meta = _extract_result_metadata("run_command", note, False)
     assert note_meta["status"] == "artifact_output_undeclared"
 
     real = "⚠️ ARTIFACT_OUTPUT_ERROR: command succeeded but declared output registration failed.\nexit_code=0\n"
-    assert _is_tool_execution_failure(True, real) is True
+    assert _typed_execution_failure(True, LegacyTextResultAdapter.from_text("run_command", real)) is True
     real_meta = _extract_result_metadata("run_command", real, True)
     assert real_meta["status"] == "artifact_output_error"
     assert real_meta["status"] in _BLOCKING_TOOL_STATUSES

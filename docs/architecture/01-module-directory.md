@@ -370,7 +370,7 @@ ouroboros/ — agent core and shared runtime (§6)
   argv_budget.py — ARG_MAX byte admission (argv + env; checked by `skill_exec`)
   workspace_executor.py, workspace_executor_paths.py, docker_process_observer.py — executor backends/output paths; docker_process_observer.py needs `sh`, `cat`, `/proc` (§9)
   deliverables_paths.py — lexical/case-folded Deliverables views
-  tool_capabilities.py — SSOT for core, inert-read, untruncated, browser, Presence-memory tool sets
+  tool_capabilities.py — SSOT for core, child, inert-read and browser tool sets
   tool_access.py — ToolProfile × ResourceRoot × Operation matrix, closed-enum `required_capabilities`
   tool_access_types.py, tool_access_roots.py, tool_access_paths.py, tool_access_user_files.py, tool_access_reads.py — matrix types/roots; inherited reads, separate action authority (§6 Resource roots and physical file identity)
   tool_policy.py — round-one visibility, Nano standing set (others: tool_capabilities.py)
