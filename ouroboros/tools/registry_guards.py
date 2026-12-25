@@ -149,9 +149,7 @@ def _subagent_and_update_guard_result(
             "external tools and may write knowledge notes, memory marks and "
             "chronicle page drafts in its own name, but may not call first-party "
             f"local tool {name!r}. Parent tasks must perform other writes, commits, "
-            "review gates, tool grants, runtime control, shell, and skills. "
-            "Nested readonly delegation is allowed only through schedule_subagent "
-            "within configured depth/cap limits."
+            "review gates, tool grants, runtime control, shell, and skills."
         ))
     from ouroboros.tool_capabilities import acting_tool_names_for_context
 

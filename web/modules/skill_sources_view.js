@@ -93,7 +93,7 @@ export function renderSourceRow(source, { items = null, health = null, installed
 /** A saved source this version cannot use, with its reason: it is kept, used for nothing, and Remove takes it out. */
 const unusableRowHtml = (source) => `<div class="skills-source-row" data-source-row="${escapeHtml(source.id)}">
         <div class="skills-source-main"><strong>${escapeHtml(source.name)}</strong></div>
-        <div class="skills-source-actions">${buttonHtml('Remove…', { attrs: `data-source-action="remove" data-source-id="${escapeHtml(source.id)}"` })}</div>
+        <div class="skills-source-actions">${buttonHtml(source.id === '#list' ? 'Use defaults…' : 'Remove…', { attrs: `data-source-action="remove" data-source-id="${escapeHtml(source.id)}"` })}</div>
         <div class="skills-source-meta"><div class="skills-source-about">${escapeHtml(source.error)}</div></div>
     </div>`;
 
@@ -262,7 +262,7 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
         } else if (action === 'remove') {
             if (await openRemoveSourceDialog(source, installedFrom(source.id)) === true) {
                 await api.remove(source.id);
-                await afterChange(`${source.name} removed.`);
+                await afterChange(source.id === '#list' ? 'The default sources are back.' : `${source.name} removed.`);
             }
         } else if (action === 'trust') {
             const trust = await openTrustDialog(source, { installedCount: installedFrom(source.id).length });
