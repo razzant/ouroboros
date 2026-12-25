@@ -159,7 +159,7 @@ def test_an_unconfirmed_write_is_the_same_503(tmp_path: pathlib.Path, chat, monk
 
 
 def test_the_next_turn_reads_a_notice_as_a_host_fact(tmp_path: pathlib.Path, chat) -> None:
-    from ouroboros.chat_chain import resolve_row
+    from ouroboros.chat_chain import full_address, resolve_row
     from tests._memory_view_context import room_text
 
     client, _app = _client(tmp_path)
@@ -167,8 +167,10 @@ def test_the_next_turn_reads_a_notice_as_a_host_fact(tmp_path: pathlib.Path, cha
     rendered = room_text(tmp_path)  # the room of Main's next turn: a notice shows by its words
     [line] = [line for line in rendered.splitlines() if "Notice · cal" in line]
     header, title = line.split("] ", 1)
-    assert header.startswith("[host; row:1@") and title == "Notice · cal", line
-    row, _ = resolve_row(tmp_path, header.removeprefix("[host; "))
+    when, author, ident = header.removeprefix("[").split("; ")
+    assert author == "host" and title == "Notice · cal", line
+    row, _ = resolve_row(tmp_path, full_address(tmp_path, ident))
+    assert when == row["ts"][5:16].replace("T", " ")
     assert row is not None and (row["direction"], row["type"], row["source"]) == ("system", "skill_notice", "cal")
     assert row["text"] == "Notice · cal\nMeeting in 15 min" and "Meeting in 15 min" in rendered
 
