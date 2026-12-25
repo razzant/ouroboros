@@ -472,14 +472,12 @@ def read_book_section(book: ReferenceBook, title: str) -> BookView:
 # code: a comparison of sources.
 
 SIZE_RULE = (
-    "Two totals end no larger than at a change's base. One is the first request a mind is sent (messages and tools[] of a "
-    "small task), in Low, Max and Nano each. The other is the prompts it does not carry (every prompts/*.md but SYSTEM.md), "
-    "taken together; it may still grow by what SYSTEM.md lost in the same change. BIBLE.md, SYSTEM.md, the Body Map and the "
-    "design bible and headings of DESIGN.md stand in all three modes, so a sentence added there is paid in each mode by "
-    "itself, by obsolete or repeated text anywhere in that mode's request: a tool whose schema Nano does not load pays "
-    "nothing in Nano. Never pay with a fact (DEVELOPMENT \"Paying down a size cap\"). Only the size lane measures the first "
-    "request (CONTRIBUTING \"Verify the Change\"). The owner's book-growth label can allow a growth; local commits are not "
-    "blocked."
+    "Two totals may not grow over a change's base: the first request of a task (messages and tools[]), in Low, Max and "
+    "Nano each, and the prompts it does not carry, together, which may grow by what SYSTEM.md lost. BIBLE.md, SYSTEM.md, "
+    "the Body Map and the design bible and headings of DESIGN.md stand in all three modes: a sentence there is paid in "
+    "each mode with obsolete or repeated text that mode carries (Nano loads few tool schemas), never with a fact "
+    "(DEVELOPMENT \"Paying down a size cap\"). Only the size lane measures the first request (CONTRIBUTING \"Verify the "
+    "Change\"). The owner's book-growth label allows a growth; local commits are not blocked."
 )
 # One default ``read_file``: its line window (the tool's ``max_lines`` default) and its result limit in characters
 # (``tool_capabilities.TOOL_RESULT_LIMITS``), both pinned to their owners by ``tests/test_reference_book_readers.py``.
