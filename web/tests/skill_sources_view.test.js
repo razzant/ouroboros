@@ -64,10 +64,12 @@ test('a saved source this version cannot use stands in the list with its reason,
             'the list is named by the program; the reason quotes what was saved');
         const [remove, ...others] = row.querySelectorAll('button');
         assert.equal(others.length, 0, 'nothing else can be done with it');
+        assert.equal(remove.textContent, 'Use defaults…', 'the whole list goes back, no one source is removed');
         const pending = mount.fire('click', { target: remove });
         await new Promise((resolve) => setTimeout(resolve, 0));
         const ok = document.body.querySelector('[data-confirm-ok]');
         assert.match(ok.closest('[role="dialog"]').textContent, /default sources come back, and what the saved list says now is deleted/);
+        assert.match(ok.closest('[role="dialog"]').textContent, /Go back to the default sources\?/);
         await ok.closest('[role="dialog"]').parentElement.fire('click', { target: ok });
         await pending;
         assert.deepEqual(removed, ['#list']);

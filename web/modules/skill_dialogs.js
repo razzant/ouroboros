@@ -347,16 +347,17 @@ export function openRenameSourceDialog(source) {
 
 export function openRemoveSourceDialog(source, installedNames = []) {
     const some = installedNames.length;
+    const whole = source.id === '#list';
     return openConfirmDialog({
+        title: whole ? 'Go back to the default sources?' : fmt('Remove {source}?', { source: sourceWords(source.name) }),
         // A saved list nobody can read, or one source of it this version cannot use: nothing of it is in Browse now.
-        title: fmt('Remove {source}?', { source: source.id === '#list' ? { own: source.name } : sourceWords(source.name) }),
-        body: source.id === '#list'
+        body: whole
             ? 'The default sources come back, and what the saved list says now is deleted. If you still need it, copy it from settings.json first.'
             : source.unusable ? 'It is not in use now. What your settings say about it is deleted.' : some
             ? fmt(`You have {n} ${some === 1 ? 'skill' : 'skills'} from it: {names}. They keep working without updates; uninstall any of them from Installed.${source.kind === 'hub' ? ' You can add this source back any time with Add source.' : ''}`,
                 { n: some, names: installedNames.join(', ') })
             : `Its skills disappear from Browse.${source.kind === 'hub' ? ' You can add this source back any time with Add source.' : ''}`,
-        confirmLabel: 'Remove source', danger: true,
+        confirmLabel: whole ? 'Use the default sources' : 'Remove source', danger: true,
     });
 }
 

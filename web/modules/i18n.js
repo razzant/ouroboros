@@ -946,7 +946,7 @@ export function storedLanguage() {
 
 async function fetchPayload(fallbackTag) {
     try {
-        return await apiClient.uiI18n();
+        return await apiClient.uiI18n(fallbackTag);
     } catch {
         // Offline or pre-gateway: paint nothing new, remember the tag so the next read wins.
         return { language: fallbackTag || '', english: englishTag(fallbackTag), entries: {}, revision: 0 };
