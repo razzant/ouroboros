@@ -171,6 +171,15 @@ def _sidecar_names(root: Any) -> set[str]:
         return set()
 
 
+def _exists(path: pathlib.Path) -> bool:
+    """Whether something is at ``path``; a refused look raises (from Python 3.14 ``Path.exists`` calls it absence)."""
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
 def _own_sidecar(name: str, task_id: str) -> bool:
     """A name one of this task's generations may carry: the exact spelling, including task IDs
     containing dots/digits (``a.2`` is ``a`` generation 2 or ``a.2`` generation 1; the sidecar's
@@ -188,9 +197,9 @@ def _task_sidecar_names(root: Any, task_id: str) -> Iterator[str]:
     directory, generation = packs_dir(root), 1
     while True:
         name = sidecar_name(task_id, generation)
-        if (directory / name).exists():
+        if _exists(directory / name):
             yield name
-        elif not (directory / pack_name(task_id, generation)).exists():
+        elif not _exists(directory / pack_name(task_id, generation)):
             return
         generation += 1
 
@@ -542,6 +551,11 @@ _HANDLES_SQL = ("SELECT p.path AS pack, p.raw_total, p.packed_total, m.sha256, m
                 "h.rel_path AS path, m.task_id, m.generation FROM handles h "
                 "JOIN members m ON m.sha256=h.sha256 AND m.task_id=h.task_id AND m.generation=h.generation "
                 "JOIN packs p ON p.task_id=h.task_id AND p.generation=h.generation WHERE h.task_id=? AND m.kind=?")
+_LOST_SQL = ("SELECT p.path AS pack, p.raw_total, p.packed_total, p.task_id, p.generation, h.rel_path AS path, "
+             "m.sha256, m.offset, m.size FROM packs p "
+             "LEFT JOIN handles h ON h.task_id=p.task_id AND h.generation=p.generation "
+             "LEFT JOIN members m ON m.sha256=h.sha256 AND m.kind=? AND m.task_id=h.task_id AND m.generation=h.generation "
+             "WHERE p.path IN (SELECT value FROM json_each(?)) ORDER BY p.task_id, p.generation, m.offset")  # by pack names
 _FRAME_SQL = ("SELECT raw_start, packed_start FROM xz_frames WHERE task_id=? AND generation=? "
               "AND raw_start<=? ORDER BY raw_start DESC LIMIT 1")
 
@@ -1293,6 +1307,52 @@ def handle_info(root: Any, task_id: str, rel_path: str, *, anchor: Any = None) -
     return None
 
 
+def packed_checkpoints(root: Any, unread: set, task_id: str = "", *, indexed: bool = False, whole: bool = False,
+                       deadline: Optional[float] = None) -> Iterator[Tuple[pathlib.Path, str, Dict[str, Any]]]:
+    """``(pack, task, member)`` of each packed checkpoint handle (``task_id``: that task's own), every sidecar read once
+    and ``deadline`` before each. A search cut at its limit answers in this order: tasks as their first sidecars are
+    listed, whether or not those hold a handle, and a task's handles by name over all its generations (a name packed
+    twice: the earlier copy first). So a task is held until its last sidecar is read, and those met meanwhile with it.
+    ``unread`` gains the path of each sidecar that does not read; a folder that refuses the look raises. This walk takes
+    no lock and writes nothing, so any tree of this layout may be asked.
+    ``indexed``, only for a data root of this installation (``open_index`` locks it and may mark it for repair): one read
+    of the shared index then lists, after all the others, the handles of the packs whose sidecars did not read (a search
+    of one task sorts them in by ``path`` and ``generation``), and each pack it holds, whoever's it is (``a.2``), leaves
+    ``unread``. ``whole``: an index that recorded an unreadable sidecar answers for none."""
+    directory = packs_dir(root)
+    names = list(_task_sidecar_names(root, task_id)) if task_id else sorted(_sidecar_names(root))
+    held: Dict[str, list] = {}  # by task, the handles of its sidecars read so far
+    for name, later in zip(names, [*names[1:], ""]):
+        if deadline is not None and time.monotonic() > deadline:
+            return
+        try:
+            owner, generation, _, handles, frames = (
+                _own_members(directory / name, task_id) if task_id else _brief(directory / name))
+        except SidecarCorrupt:  # not kept: its traceback holds the whole document
+            unread.add(directory / name)
+        else:
+            if task_id in ("", owner):
+                held.setdefault(owner, []).extend((path, generation, *place, frames) for path, place in handles.items())
+        for task in list(held):
+            if later and later <= sidecar_name(task, 1):
+                break  # another generation may still come: none sorts after the first, a digit being before "members"
+            for path, generation, sha, offset, size, frames in sorted(held.pop(task)):
+                yield (directory / pack_name(task, generation), task, _with_frame(
+                    {"path": path, "generation": generation, "sha256": sha, "offset": offset, "size": size}, frames))
+    lost = {path.with_name(path.name.removesuffix(".members.json") + ".xz"): path
+            for path in unread if path.parent == directory}
+    if not (indexed and lost) or deadline is not None and time.monotonic() > deadline:
+        return
+    rows: list = []
+    with contextlib.suppress(EvidenceUnavailable, SidecarCorrupt):  # then every one of them stays unread
+        rows = _indexed_placements(pathlib.Path(root), _LOST_SQL, (CHECKPOINT, json.dumps([pack.name for pack in lost])),
+                                   whole=whole, seek=True)
+    unread.difference_update(lost[pack] for pack, _ in rows)
+    for pack, row in rows:
+        if row["path"] and task_id in ("", row["task_id"]):  # a pack of blobs alone has one row without a handle
+            yield pack, row["task_id"], row
+
+
 def packed_handle_names(root: Any, task_id: str) -> List[str]:
     """Names of this task's packed checkpoint handles (for directory listings)."""
     return sorted(packed_handle_packs(root, task_id))
@@ -1300,26 +1360,22 @@ def packed_handle_names(root: Any, task_id: str) -> List[str]:
 
 def packed_handle_packs(root: Any, task_id: str, *, complete: bool = False, include_container: bool = True) -> Optional[Dict[str, str]]:
     """Each packed or container checkpoint handle's name, with the data-root address of the archive that holds it.
-    ``complete``: ``None`` unless the listing is whole: the task's own sidecars all read, or else the index holds this
-    task's rows and recorded no unreadable sidecar (a name such a listing misses may still be packed: unknown, not
-    absent)."""
+    ``complete``: ``None`` unless the listing is whole: each of the task's own sidecars reads, or else one read of the
+    index, which recorded no unreadable sidecar, holds the pack of every one that does not (a name such a listing misses
+    may still be packed: unknown, not absent)."""
     from ouroboros import task_source_views as tsv
     container = tsv.container_packed_handle_packs(root, str(task_id)) if include_container else {}
-    if not packs_dir(root).is_dir():
-        return container
-    if not complete:
-        return {**container, **{pathlib.PurePosixPath(m["path"]).name: f"observability/packs/{p.name}"
-                for p, m in _task_handles(pathlib.Path(root), str(task_id))}}
-    pairs, errors = _own_placements(pathlib.Path(root), str(task_id))
-    if errors:
+    if complete:
+        unread: set = set()
         try:
-            rows = _indexed_placements(pathlib.Path(root), _HANDLES_SQL, (str(task_id), CHECKPOINT), whole=True)
-        except (EvidenceUnavailable, SidecarCorrupt):
+            pairs = [(pack, member) for pack, _, member in
+                     packed_checkpoints(root, unread, str(task_id), indexed=True, whole=True)]
+        except OSError:  # the archive folder refused the look
             return None
-        if not rows:
-            return None  # an index without this task's rows proves no absence
-        known = {(pack, member.get("path")) for pack, member in pairs}
-        pairs += [row for row in rows if (row[0], row[1].get("path")) not in known]
+        if unread:
+            return None
+    else:
+        pairs = _task_handles(pathlib.Path(root), str(task_id))
     return {**container, **{pathlib.PurePosixPath(m["path"]).name: f"observability/packs/{p.name}" for p, m in pairs}}
 
 

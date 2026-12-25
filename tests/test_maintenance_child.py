@@ -419,6 +419,12 @@ def _setup_job(name, data, monkeypatch):
             pytest.skip("the postings job rests on a SQLite without FTS5: it has no work to show")
 
         dialogue_store.append(data, "chat", {"chat_id": 1, "direction": "in", "text": "words to post"})
+    elif name == "dialogue_conversations":
+        from ouroboros import dialogue_conversation_index, dialogue_store
+
+        monkeypatch.setattr(dialogue_conversation_index, "CHUNK_ROWS", 1)  # one uncovered row is a chunk
+        dialogue_store.append(data, "chat", {"chat_id": 1, "direction": "in", "text": "a place's message",
+                                             "transport": {"conversation_id": "C1"}})
     elif name == "wal_checkpoint":
         from ouroboros import store, store_checkpoint
 

@@ -562,8 +562,9 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     const showPathError = (err) => showError(err, 'Path already exists: {name}');
     const showUploadError = (err) => showError(err, 'File already exists: {name}');
 
+    // `aside` reads the folder on screen again and leaves alone what is being opened meanwhile: that still opens.
     async function loadDirectory(path = '.', options = {}) {
-        const request = ++viewRequest;
+        const { aside } = options, request = aside ? viewRequest : ++viewRequest;
         const preserveEditor = options.skipEditorReset || (!options.useBackendDefault && path === state.path);
         if (!preserveEditor && !options.skipLeaveCheck && !(await canLeaveEditor())) return;
         if (request !== viewRequest) return;
@@ -573,7 +574,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         const query = String(new URLSearchParams({ ...(options.useBackendDefault === true ? {} : { path }), ...(filter ? { filter } : {}) }));
         reading = request;
         const data = await fetchJson(`/api/files/list${query && `?${query}`}`).finally(() => { if (reading === request) reading = 0; });
-        if (request !== viewRequest) return;
+        if (aside ? path !== state.path : request !== viewRequest) return;
         if (!preserveEditor && revision !== draftRevision) {
             showStatus('New edits kept. Choose the folder again when ready to leave.');
             return;
@@ -691,11 +692,10 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             showPane('list');
         }
         showStatus(said, tone);
-        // A completed write remains real, but it cannot take over newer work.
-        // Refreshing the original folder must not cancel a newer navigation.
-        if (!currentView || (!replacePreview && directory !== state.path)) return;
+        // A completed write remains real, but it cannot take over newer work: what was opened meanwhile stays.
+        if (!replacePreview && directory !== state.path) return;
         try {
-            await loadDirectory(directory, { skipLeaveCheck: true, skipEditorReset: true, keepStatus: true });
+            await loadDirectory(directory, { skipLeaveCheck: true, skipEditorReset: true, keepStatus: true, aside: !replacePreview });
             showStatus(said, tone);
         } catch (err) {
             showStatus(refreshFailed(said, err), 'error');

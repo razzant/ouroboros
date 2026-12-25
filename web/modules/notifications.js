@@ -6,8 +6,8 @@
    DOM, a socket or a provider. The SHELL half owns the browser surfaces
    (permission, banner, tone, click) and holds no rules of its own.
 
-   The subscription is CLIENT-level, not per chat instance. A chat instance dies
-   with its room — closing a Project panel destroys it — so wiring notifications
+   The subscription is CLIENT-level, not per chat instance. A room that the
+   owner left is hidden and quiet, and some are destroyed, so wiring notifications
    inside one would go silent in the very case they exist for: the owner left
    the window and the room is closed. `attach()` therefore subscribes once, on
    the shared socket, and decides from the frame plus the client's own room set.
