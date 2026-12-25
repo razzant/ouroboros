@@ -334,7 +334,9 @@ def test_finish_schema_offers_optional_summary():
     assert parameters["properties"]["summary"]["type"] == "string"
     assert parameters["properties"]["summary"]["default"] == ""
     assert "summary" not in parameters["required"]
-    assert "Where nobody is owed words, silent=true sends nothing" in entry.schema["description"]
+    # A host notice of an unclean end may still go out, and a changed answer over findings comes back once without a reason.
+    assert "Where nobody is owed words, silent=true sends no reply" in entry.schema["description"]
+    assert "over their findings, why I deliver" in parameters["properties"]["rationale"]["description"]
     assert "any answer stays my internal note" in parameters["properties"]["silent"]["description"]
     assert "no owner-facing line" not in entry.schema["description"]
     send = next(entry for entry in get_tools() if entry.name == "send_user_message")

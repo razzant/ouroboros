@@ -298,7 +298,7 @@ def _finish_lead(root: bool) -> str:
         f"A {'visible ' if root else ''}finish or stop carries exactly one of answer, the complete reply, or "
         "answer_sha256, a reply the host keeps; a stop also needs rationale. "
         + ("Neither summary nor words beside the call are the answer. Where nobody is owed words, silent=true sends "
-           "nothing: my own wake, or my live message already answered and a second reply would repeat it."
+           "no reply: my own wake, or my live message already answered and a second reply would repeat it."
            if root else "Words beside the call are not the answer."),
         GIST_RULE if root else "",
         "finish: nothing of this work is left for me. stop: a step is still open and a deadline, the budget or the round "
@@ -328,7 +328,7 @@ def _finish_task_entry() -> ToolEntry:
                 "The hash the host named for a whole reply of mine it keeps.")},
             "rationale": {"type": "string", "description": (
                 "Required for a stop (what remains, whose step it is, why I end now) and when I finish before running "
-                "reviewers answer; optional over their findings. My human sees it on the task row.")},
+                "reviewers answer; over their findings, why I deliver. My human sees it on the task row.")},
             "pending_review": {"type": "string", "enum": ["wait", "finish"], "description": (
                 "While a review of this result still runs: wait (the default) holds the finish for its verdict; "
                 "finish, where offered, delivers now, shown as Done with warnings, and the late verdict is kept for "
