@@ -826,7 +826,7 @@ def test_a_stop_during_the_presend_read_releases_exactly_the_unsent_attempt(root
         elif closed == "unresolved":
             ua.mark_unresolved(held[0], "independent observation")
         elif closed == "released":
-            ua.release_attempt(held[0], "independent proof", proven_unsent=True)
+            ua.release_attempt(held[0], "before_dispatch_failed:their own proof", proven_unsent=True)
         left.append(attempt_rows_in_start_order(root)[-1])
 
     def read(*_):
@@ -861,7 +861,7 @@ def test_a_stop_during_the_presend_read_releases_exactly_the_unsent_attempt(root
     if closed in ("unresolved", "settled"):
         assert [row] == left
     else:
-        assert row["reason"] == ("independent proof" if closed else "before_dispatch_failed:_PhysicalSendNotStarted")
+        assert row["reason"] == "before_dispatch_failed:" + ("their own proof" if closed else "_PhysicalSendNotStarted")
         assert row["physical_failure"]["exception_type"] == "_PhysicalSendNotStarted"
     assert not [record for record in caplog.records if record.levelname == "ERROR"]
 
