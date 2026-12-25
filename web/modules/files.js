@@ -6,7 +6,7 @@ import { fetchJson, jsonPost } from './api_client.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { downloadViaHostBridge, openListedFile, shellBridgeApi } from './ui_helpers.js';
 import { bindMenu } from './ui_interactions.js';
-import { bindFilesWords, markField, markNote, refreshFailed, requestFailed, say, sizeLine } from './files_say.js';
+import { FILE_CHANGED, bindFilesWords, markField, markNote, refreshFailed, requestFailed, say, sizeLine } from './files_say.js';
 
 // A row is its folder or file glyph in the secondary ink (the folder is the Files page's own icon, the file the one
 // every attachment wears), the name, a file's size, and a folder's quiet chevron: what a row does is the row itself.
@@ -543,17 +543,16 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     // externally hands over the file itself). Its new text takes the old one's place, unless another view was asked for
     // meanwhile; a draft kept (owner 2026-11-03) stays, and the page says that the file changed under it.
     async function noticeChangedElsewhere() {
-        const { editorPath: path, editorOriginal: original } = state, request = viewRequest;
-        if (state.editorIsNew || state.editorSaving || !path || !(await changedElsewhere(state))) return;
-        if (state.editorPath !== path || state.editorOriginal !== original) return;
-        if (!state.editorDirty && request === viewRequest) await loadFile(state.selectedPath, true).catch(showError);
-        if (state.editorDirty && state.editorPath === path) showStatus('This file was changed elsewhere; Save will ask before replacing it.', 'warn');
-    }
-
-    /** Whether the file no longer holds the text the page read from it: another program, or Ouroboros, saved it since. */
-    async function changedElsewhere({ editorPath: path, editorOriginal: original, editorWritable: writable }) {
+        const { editorPath: path, editorOriginal: original, editorWritable: writable } = state, request = viewRequest;
+        if (state.editorIsNew || state.editorSaving || !path) return;
         const data = await fetchJson(`/api/files/read?${new URLSearchParams({ path })}`).catch(() => null);
-        return Boolean(data) && (!data.is_text || (data.content || '') !== original || writable !== !readOnlyWhy(data).length);
+        if (!data || state.editorPath !== path || state.editorOriginal !== original) return;
+        const content = data.content || '', why = readOnlyWhy(data);
+        // A text that grew here past what the host returns: only its beginning is compared, the rest when it is saved.
+        const grown = writable && why.includes('size') && content !== original && original.startsWith(content);
+        if (data.is_text && (grown || (content === original && writable === !why.length))) return;
+        if (!state.editorDirty && request === viewRequest) await loadFile(state.selectedPath, true).catch(showError);
+        if (state.editorDirty && state.editorPath === path) showStatus('{name} was changed elsewhere; Save will ask before replacing it.', 'warn', { name: state.editorFilename });
     }
 
     // `text` is an English template (or a fact, or several) and `params` its values: names, paths and diagnostics stay as given.
@@ -795,7 +794,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (!(state.editorIsNew ? relName : state.editorPath)) return;
         const editor = previewContentEl.querySelector('.files-editor');
         const nameInput = previewContentEl.querySelector('.files-editor-name');
-        const { editorPath: path, editorValue: content } = state;
+        const content = state.editorValue;
         state.editorSaving = true;
         if (nameInput) nameInput.disabled = true;
         updateEditorActions();
@@ -806,13 +805,16 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
                 const steps = `${state.path || '.'}/${relName.replace(/\\/g, '/')}`.split('/');
                 const name = steps.pop();
                 data = await putNew(steps.join('/'), new File([content], name));
-            } else {  // what another program saved meanwhile is never replaced unasked
-                const replace = !(await changedElsewhere(state)) || (await showModal({
-                    title: 'Replace what was saved elsewhere?', confirmLabel: 'Replace', danger: true, messageParams: { name: relName },
-                    message: '{name} was changed after it was read here. Your text will take the place of those changes.',
-                })).confirmed;
-                if (!replace) return showStatus('Not saved: {name} was changed elsewhere.', 'warn', { name: relName });
-                data = await jsonPost('/api/files/write', { path, content });
+            } else {
+                const text = { path: state.editorPath, content };
+                data = await jsonPost('/api/files/write', { ...text, expected: state.editorOriginal }).catch(async (err) => {
+                    if (err?.body?.code !== FILE_CHANGED) throw err;
+                    // Another program, or Ouroboros, saved the file since. Cancel holds the focus: the next space of whoever types on presses it.
+                    const { confirmed } = await showModal({ title: 'Replace what was saved elsewhere?', confirmLabel: 'Replace', danger: true, focusCancel: true, returnFocus: editor,
+                        message: '{name} was changed after it was read here. Your text will take the place of those changes.', messageParams: { name: relName } });
+                    return confirmed && jsonPost('/api/files/write', text);
+                });
+                if (!data) return showStatus('Not saved: {name} was changed elsewhere.', 'warn', { name: relName });
             }
             if (editor !== previewContentEl.querySelector('.files-editor')) return;
             state.editorPath = data.path || state.editorPath;
@@ -881,15 +883,9 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     });
 
     pasteBtn.addEventListener('click', () => pasteClipboard().catch(showPathError));
-    saveBtn.addEventListener('click', () => {
-        saveCurrentFile().catch(showUploadError);
-    });
-    downloadBtn.addEventListener('click', () => {
-        downloadFile(state.selectedPath).catch(showError);
-    });
-    openExternalBtn.addEventListener('click', () => {
-        downloadFile(state.selectedPath, { openExternal: true }).catch(showError);
-    });
+    saveBtn.addEventListener('click', () => saveCurrentFile().catch(showUploadError));
+    downloadBtn.addEventListener('click', () => downloadFile(state.selectedPath).catch(showError));
+    openExternalBtn.addEventListener('click', () => downloadFile(state.selectedPath, { openExternal: true }).catch(showError));
 
     // A drag that carries files uploads here, the band's filter and location included, the overlay on the layout; any
     // other drag (words, a link) stays the browser's, so words dropped on the filter edit it as in any field.
@@ -957,7 +953,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     });
 
     refreshBtn.addEventListener('click', () => {
-        loadDirectory(state.path || '.').catch(showError);
+        loadDirectory(state.path || '.').then(noticeChangedElsewhere).catch(showError);
     });
 
     listen(window, 'beforeunload', (event) => {

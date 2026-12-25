@@ -1021,11 +1021,13 @@ class FileMkdirRequest(TypedDict):
 
 class FileWriteRequest(TypedDict):
     """Writes ``content`` as sent, in UTF-8 with its own line breaks, over whatever is there: repeating it is safe, and
-    the file keeps its mode. ``create: true`` allows a new file but claims no free name; ``upload`` does."""
+    the file keeps its mode. ``create: true`` allows a new file but claims no free name; ``upload`` does. ``expected``
+    is the text the edit began from: a file that holds neither it nor ``content`` by now stays as it is (409)."""
 
     path: str
     content: str
     create: NotRequired[bool]
+    expected: NotRequired[str]
 
 
 class FilePathRequest(TypedDict):
@@ -1061,10 +1063,11 @@ class FileChangeResponse(TypedDict, total=False):
 
 
 class FilePathExistsResponse(TypedDict):
-    """A 409 from mkdir, transfer or upload; the original error stays available to legacy readers."""
+    """A 409 from mkdir, transfer or upload, or of a write whose ``expected`` text is no longer there (``file_changed``);
+    the original error stays available to legacy readers."""
 
     error: str
-    code: Literal["path_already_exists"]
+    code: Literal["path_already_exists", "file_changed"]
     name: str  # literal destination leaf
 
 

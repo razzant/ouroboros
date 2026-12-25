@@ -403,7 +403,7 @@ test('Save of a new file uploads it under its name, which a taken one refuses; o
         const context = vm.createContext({
             state: { editorWritable: true, editorDirty: true, editorSaving: false, ...state }, say, sizeLine, refreshFailed, FormData, File,
             document: { activeElement: null }, previewContentEl: { querySelector: () => null }, words: { path() {}, meta() {} },
-            updateEditorActions() {}, showStatus() {}, loadDirectory: async () => {}, changedElsewhere: async () => false,
+            updateEditorActions() {}, showStatus() {}, loadDirectory: async () => {},
             fetchJson: async (url, { body }) => { sent.push([url, Object.fromEntries(body)]); return {}; },
             jsonPost: async (url, body) => { sent.push([url, { ...body }]); return {}; },
         });
@@ -416,8 +416,8 @@ test('Save of a new file uploads it under its name, which a taken one refuses; o
     const [url, { path, name, file }] = await save({ editorIsNew: true, path: 'Reports', editorFilename: ' q1\\plan "a".txt ', editorValue: 'row\r\n' });
     assert.deepEqual([url, path, name, await file.text()], ['/api/files/upload', 'Reports/q1', 'plan "a".txt', 'row\r\n']);
     // A link was pressed and leads elsewhere by now: the text goes back to the file it was read from, the row stays pressed.
-    const link = { editorIsNew: false, selectedPath: 'latest.csv', editorPath: 'january.csv', editorFilename: 'january.csv', editorValue: 'x' };
-    assert.deepEqual(await save(link), ['/api/files/write', { path: 'january.csv', content: 'x' }]);
+    const link = { editorIsNew: false, selectedPath: 'latest.csv', editorPath: 'january.csv', editorFilename: 'january.csv', editorOriginal: 'as read', editorValue: 'x' };
+    assert.deepEqual(await save(link), ['/api/files/write', { path: 'january.csv', content: 'x', expected: 'as read' }]);
 });
 
 test('Delete names the row pressed, letter for letter, and the kind its question named', async () => {

@@ -233,6 +233,7 @@ def _managed_extension_error(*targets: Any) -> "JSONResponse | None":
 # The one 409 of the writers whose target exists (mkdir, transfer, upload). ``error`` keeps each route's own sentence
 # for clients that read only it; ``code`` and ``name`` let a client say its own words around the name (CLIENT_CONTRACT §10).
 PATH_ALREADY_EXISTS = "path_already_exists"
+FILE_CHANGED = "file_changed"
 
 
 def _path_exists_error(message: str, name: str) -> JSONResponse:
@@ -579,6 +580,12 @@ async def api_files_content(request: Request) -> FileResponse | JSONResponse:
         return json_error(str(exc), status=500)
 
 
+def _holds(path: pathlib.Path, *texts: str) -> bool:
+    """Whether the file is one of these texts, byte for byte and whole."""
+    wanted = {text.encode("utf-8") for text in texts}
+    return _read_prefix(path, max(map(len, wanted)) + 1) in wanted
+
+
 async def api_files_write(request: Request) -> JSONResponse:
     try:
         payload = await request.json()
@@ -611,10 +618,15 @@ async def api_files_write(request: Request) -> JSONResponse:
             return JSONResponse({"error": f"Not a file: {rel_path}"}, status_code=400)
         elif target.suffix.lower() in _IMAGE_PREVIEW_EXTENSIONS or not _guess_text_file(target):
             return json_error("Only text files can be edited in the browser.", status=400)
+        content, expected = str(payload.get("content")), payload.get("expected")
+        # Someone else saved the file since its text was read. The new text there already is this save, its answer lost.
+        if not created and expected is not None and not _holds(resolved, str(expected), content):
+            return JSONResponse({"error": f"File was changed since it was read: {target.name}", "code": FILE_CHANGED,
+                                 "name": target.name}, status_code=409)
 
         # The text as sent, its line endings included; the file a link names, so the link and the file's mode stay. A link
         # that names no file gives its place to the new one.
-        write_text_atomic(target if created else resolved, str(payload.get("content")))
+        write_text_atomic(target if created else resolved, content)
         rel = _relative_path(root_dir, target)
         return JSONResponse({
             "ok": True,

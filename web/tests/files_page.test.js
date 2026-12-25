@@ -7,7 +7,7 @@ import { domDouble } from './dom_double.js';
 const { doc } = domDouble({ parseHtml: true });
 const disk = { 'clients.csv': 'name;phone\nAnna;1\nBoris;2\n', 'january.csv': 'January' };
 const links = { 'latest.csv': 'january.csv' };
-let reading = null, writing = null, why = [], gone = '';
+let reading = null, writing = null, why = [], most = Infinity, gone = '';
 const opened = [], storage = { getItem: () => null, setItem() {}, removeItem() {} };
 const win = Object.assign(doc.defaultView, {
     document: doc, window: doc.defaultView, localStorage: storage, sessionStorage: storage,
@@ -24,13 +24,18 @@ const win = Object.assign(doc.defaultView, {
             return Response.json({ path: name, name });
         }
         const sent = body ? JSON.parse(body) : {}, asked = sent.path ?? url.searchParams.get('path') ?? '.', path = links[asked] ?? asked;
-        if (what === 'write') disk[path] = sent.content;
-        if (what === 'write') await writing?.();
         if (what === 'read') await reading?.();
         if (what === gone) return Response.json({ error: 'The disk is gone' }, { status: 500 });
+        if (what === 'write') {
+            const other = 'expected' in sent && ![sent.expected, sent.content].includes(disk[path]);
+            if (!other) disk[path] = sent.content;
+            await writing?.();
+            if (other) return Response.json({ error: 'File was changed', code: 'file_changed', name: path }, { status: 409 });
+        }
+        const cut = disk[path]?.length > most ? ['size'] : why;
         return Response.json(what === 'list'
             ? { root_path: '/me', path: '.', parent_path: '.', breadcrumb: [], entries: [...Object.keys(disk), ...Object.keys(links)].map((name) => ({ name, path: name, type: 'file', size: 9, is_symlink: name in links })) }
-            : { path, name: path, display_path: `/me/${path}`, size: disk[path].length, is_text: true, truncated: why.includes('size'), read_only: why, content: disk[path] });
+            : { path, name: path, display_path: `/me/${path}`, size: disk[path].length, is_text: true, truncated: cut.includes('size'), read_only: cut, content: disk[path].slice(0, most) });
     },
 });
 Object.assign(globalThis, { document: doc, window: win, fetch: win.fetch, localStorage: storage, sessionStorage: storage, matchMedia: win.matchMedia,
@@ -58,6 +63,7 @@ const back = async () => { win.emit('focus', {}); await settle(); };
 const save = async (answer = 'ok') => {
     await press(at('#files-save'));
     const button = doc.body.querySelector(`[data-confirm-${answer}]`), asked = doc.body.querySelector('[data-confirm-body]')?.textContent ?? false;
+    if (asked) assert.equal(doc.activeElement, doc.body.querySelector('[data-confirm-cancel]'), 'whoever types on after Cmd+S presses Cancel with the next space');
     if (button) await press(button);
     return asked;
 };
@@ -109,7 +115,7 @@ test('Open externally hands over the file itself, so back in front the page show
     assert.equal(disk['clients.csv'], 'name;phone\nAnna;111\nBoris;777\n', 'both corrections');
 });
 
-const CHANGED = 'This file was changed elsewhere; Save will ask before replacing it.';
+const CHANGED = 'clients.csv was changed elsewhere; Save will ask before replacing it.';
 const ASKED = 'clients.csv was changed after it was read here. Your text will take the place of those changes.';
 const EXCEL = 'saved in Excel', DRAFT = 'name;phone\nAnna;5\nBoris;777\n';
 
@@ -118,14 +124,22 @@ test('a draft over a file saved elsewhere stays, and Save asks before it replace
     disk['clients.csv'] = EXCEL;
     await back();
     assert.deepEqual([status(), at('.files-editor').value, disk['clients.csv']], [CHANGED, DRAFT, EXCEL]);
-    // Refresh reads the folder and clears the line; Save looks at the file itself, whatever was said and wiped before it.
     await press(at('#files-refresh'));
-    assert.deepEqual([status(), await save('cancel')], ['', ASKED]);
+    assert.deepEqual([status(), at('.files-editor').value], [CHANGED, DRAFT], 'Refresh looks at the open file too');
+    type('Anna;5', 'Anna;55');
+    type('Anna;55', 'Anna;5');
+    assert.deepEqual([status(), await save('cancel')], ['', ASKED], 'whatever was said and wiped before it');
     assert.deepEqual([status(), at('.files-editor').value, disk['clients.csv'], at('#files-save').disabled],
         ['Not saved: clients.csv was changed elsewhere.', DRAFT, EXCEL, false]);
-    assert.deepEqual([await save(), status(), disk['clients.csv']], [ASKED, 'Saved.', DRAFT], 'the person\'s own choice');
+    let more = null;
+    writing = () => { more ??= type('Anna;5', 'Anna;6') ?? true; };  // typed on while the answer is on its way
+    assert.deepEqual([await save(), status(), disk['clients.csv']], [ASKED, 'Saved. Newer edits are still unsaved.', DRAFT], 'the text of the press, by the person\'s own choice');
+    writing = null;
+    gone = 'write';
+    assert.deepEqual([await save(), status(), disk['clients.csv'], at('.files-editor').value],
+        [false, 'Request failed: The disk is gone', DRAFT, DRAFT.replace('Anna;5', 'Anna;6')], 'a Save that failed asks nothing and replaced nothing');
+    gone = '';
     // Put back by the other program as it was read here, there is nothing to replace.
-    type('Anna;5', 'Anna;6');
     disk['clients.csv'] = EXCEL;
     await back();
     disk['clients.csv'] = DRAFT;
@@ -168,6 +182,13 @@ test('what the person does while the page reads the file again comes first', asy
     await far();
     reading = null;
     assert.equal(at('.files-editor').value, 'January, corrected');
+    await press(row('clients.csv'));
+    disk['clients.csv'] = `${EXCEL} again`;
+    reading = () => { reading = null; at('#files-refresh').click(); };
+    await far();
+    assert.equal(at('.files-editor').value, `${EXCEL} again`, 'Refresh pressed meanwhile brings the open file along');
+    disk['clients.csv'] = EXCEL;
+    await press(row('january.csv'));
     // Saved here meanwhile: the page's own words are no change of another program's.
     reading = async () => {
         reading = null;
@@ -178,6 +199,24 @@ test('what the person does while the page reads the file again comes first', asy
     await far();
     assert.deepEqual([at('.files-editor').value, disk['january.csv'], status()], ['March, corrected', 'February, corrected', '']);
     type('March', 'February');
+});
+
+test('a text that grew here past what the page is shown is still the page\'s own; Save compares all of it', async () => {
+    await press(row('january.csv'));
+    most = 30;
+    type('February', 'February with many more rows');
+    assert.deepEqual([await save(), status()], [false, 'Saved.']);
+    await back();
+    type('many', 'several');
+    assert.deepEqual([status(), await save(), status()], ['', false, 'Saved.']);
+    disk['january.csv'] = disk['january.csv'].replace('corrected', 'correct');  // past the beginning the page is shown
+    await back();
+    type('several', 'ten');
+    assert.match(await save('cancel'), /^january\.csv was changed after it was read here\./);
+    most = Infinity;
+    await press(at('#files-refresh'));
+    assert.equal(status(), 'january.csv was changed elsewhere; Save will ask before replacing it.');
+    await save();
 });
 
 test('a text only shown is read again when it changed, never at every return', async () => {

@@ -532,3 +532,25 @@ def test_a_save_writes_the_text_as_sent_and_keeps_the_files_mode_owner_and_link(
         name: (text.encode("utf-8"), mode) for name, mode in modes.items()}
     assert (tmp_path / ".private.txt.editing").read_text(encoding="utf-8") == "a neighbour's"
     assert sorted(os.listdir(tmp_path)) == sorted([".private.txt.editing", "link.sh", *modes]), "nothing left, nothing taken"
+
+
+def test_a_save_replaces_only_the_text_it_began_from(monkeypatch, tmp_path):
+    """``expected`` is the text a client read. A file that someone else saved meanwhile stays as it is, however long it is
+    and wherever the change stands in it; the same save sent again, its answer lost, finds its own text and is done."""
+    client, path = _make_client(tmp_path, monkeypatch), tmp_path / "january.csv"
+    table, long = '\ufeffid;note\r\n1;"two\nlines"\r\n', "a row\n" * 100_000
+
+    def save(content, **sent):
+        return client.post("/api/files/write", json={"path": "january.csv", "content": content, **sent})
+
+    for began in (table, long, ""):
+        path.write_bytes(began.encode("utf-8"))
+        assert [save("mine", expected=began).status_code for _ in range(2)] == [200, 200] and path.read_bytes() == b"mine"
+    for began, stands in ((table, "saved in Excel"), (table, table.replace("\r\n", "\n")), (long, long[:-4] + "cow\n"), (long, long + "x"), ("", "x")):
+        path.write_bytes(stands.encode("utf-8"))
+        refused = save("mine", expected=began)
+        assert (refused.status_code, refused.json()["code"], refused.json()["name"]) == (409, "file_changed", "january.csv")
+        assert path.read_bytes() == stands.encode("utf-8")
+    assert save("mine").status_code == 200 and path.read_bytes() == b"mine", "without it a write replaces what is there"
+    path.unlink()
+    assert save("mine", expected="mine").status_code == 404 and not path.exists(), "a file gone meanwhile is not made anew"

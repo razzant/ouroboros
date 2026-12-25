@@ -42,6 +42,9 @@ def _capture(page, name):
         page.screenshot(path=str(destination / f"{name}.png"))
 
 
+ORIGINAL = "Original file contents\nSecond line\n"
+
+
 def _files_gateway(page, extra=()):
     page.on("pageerror", lambda error: print(f"Files browser error: {error}"))
     fixture = {
@@ -92,7 +95,7 @@ def _files_gateway(page, extra=()):
                 return
             payload = {"path": path, "name": path, "size": fixture["sizes"].get(path, 31), "root_path": root,
                        "display_path": f"{root}/{path}", "is_text": True,
-                       "content": fixture["content"].get(path, "Original file contents\nSecond line\n")}
+                       "content": fixture["content"].get(path, ORIGINAL)}
             if path in {"picture.png", "paper.pdf", "archive.bin"}:
                 payload.update(is_text=False, content="")
             if path == "picture.png":
@@ -107,6 +110,10 @@ def _files_gateway(page, extra=()):
                 route.fulfill(json=payload)
         elif url.path.endswith("/write"):
             payload = route.request.post_data_json
+            stands = fixture["content"].get(payload["path"], ORIGINAL)
+            if payload.pop("expected", stands) != stands != payload["content"]:
+                route.fulfill(status=409, json={"error": "File was changed", "code": "file_changed", "name": payload["path"]})
+                return
             fixture["writes"].append(payload)
             if fixture["hold_write"]:
                 fixture["pending"].append(route)
@@ -3206,7 +3213,7 @@ def test_a_files_draft_kept_across_pages_says_when_its_file_changed_meanwhile(di
             expect(editor).to_have_value("Draft kept across pages")
             fixture["content"]["sample.txt"] = "Saved meanwhile by another client\n"
             away_and_back()
-            expect(status).to_have_text("This file was changed elsewhere; Save will ask before replacing it.")
+            expect(status).to_have_text("sample.txt was changed elsewhere; Save will ask before replacing it.")
             expect(editor).to_have_value("Draft kept across pages")
             _capture(page, f"files-{engine}-changed-elsewhere")
             save = page.locator("#files-save")
@@ -3214,7 +3221,7 @@ def test_a_files_draft_kept_across_pages_says_when_its_file_changed_meanwhile(di
             expect(page.locator(".confirm-dialog")).to_contain_text(
                 "sample.txt was changed after it was read here. Your text will take the place of those changes.")
             _capture(page, f"files-{engine}-replace-question")
-            page.get_by_role("button", name="Cancel", exact=True).click()
+            page.keyboard.press("Space")  # whoever types on after Cmd+S presses Cancel, never Replace
             expect(status).to_have_text("Not saved: sample.txt was changed elsewhere.")
             expect(editor).to_have_value("Draft kept across pages")
             assert fixture["writes"] == [], "asked, nothing written"
