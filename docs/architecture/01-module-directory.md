@@ -358,7 +358,7 @@ ouroboros/cli_attachments.py — uploads the files of a message from the termina
 ouroboros/cli_receipts.py — says in the terminal whether a message was saved and where it went (§1 "CLI / Headless Boundary")
 ouroboros/cli_peer.py — runs `ouroboros link`: makes, shows and revokes links with other installations (§12.1 "Linked Ouroboros")
 ouroboros/cli_local_http.py — connects a command to the recorded server on `127.0.0.1`, without proxy or redirect (§1 "CLI / Headless Boundary")
-ouroboros/loopback_http.py — opens an address of this computer without asking any proxy (§1 "Runtime topology")
+ouroboros/loopback_http.py — opens an address of this computer without asking any proxy and corrects a SOCKS proxy set without a version (§1 "Runtime topology", §6.16 "Proxies and certificates")
 ouroboros/win_hosting.py — reads what a Windows computer still needs to be reached over SSH (`state/win_hosting.json`, §12.1 "A Windows computer that accepts connections")
 ouroboros/win_hosting_consent.py — lets my human approve one exact change of Windows hosting, once and within five minutes (§12.1 "A Windows computer that accepts connections")
 ouroboros/win_hosting_setup.py — carries out Setup, Undo and an added key under one administrator prompt (§12.1 "A Windows computer that accepts connections")

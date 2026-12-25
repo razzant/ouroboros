@@ -44,6 +44,8 @@ import urllib.request
 from collections.abc import Mapping
 from typing import Any, Dict, Optional, Tuple
 
+from ouroboros.loopback_http import is_loopback_base_url
+
 
 class ExtraCaBundleError(RuntimeError):
     """``OUROBOROS_EXTRA_CA_BUNDLE`` names a file that cannot serve as a trust anchor."""
@@ -456,8 +458,6 @@ def reaches_directly(target: Mapping[str, Any]) -> bool:
     httpx itself reads whole.
     Only such a client of the person's own server records its connections, so only there can a send be
     cut, and only there does a blank limit queue it (``model_concurrency``)."""
-    from ouroboros.loopback_http import is_loopback_base_url
-
     url = target.get("base_url")
     if is_loopback_base_url(url) or not env_proxies_configured():
         return True
@@ -504,27 +504,6 @@ def sdk_http_client(target: Mapping[str, Any], *, follow_redirects: bool = True)
     if local_server_route(target) and reaches_directly(target):
         return local_http_client(follow_redirects=follow_redirects)
     return keepalive_http_client(follow_redirects=follow_redirects, target=target)
-
-
-_SOCKS_OF_NO_VERSION = re.compile("^socks(4a?)?://", re.I)
-
-
-def _read_socks_as_socks5(module: Any) -> None:
-    """A SOCKS proxy set with no version is used as SOCKS5. Python writes ``socks4://`` for one in Windows' settings,
-    GNOME's terminal writes ``socks://`` into the environment, and httpx, which asks Python for the proxies in
-    every client it builds, ours and a library's, knows neither and fails right there. The programs behind such a
-    setting speak SOCKS5; the names are looked up by them. The environment itself is corrected, because its readers
-    hold Python's own function by now, and because pip and git, which this process starts, read it too."""
-    for name, url in list(os.environ.items()):
-        if name.lower().endswith("_proxy") and _SOCKS_OF_NO_VERSION.match(url):
-            os.environ[name] = _SOCKS_OF_NO_VERSION.sub("socks5h://", url)
-    read = getattr(module, "getproxies_registry", None)  # Windows alone; asked anew for every client
-    if read is not None:
-        module.getproxies_registry = lambda: {
-            scheme: _SOCKS_OF_NO_VERSION.sub("socks5h://", url) for scheme, url in read().items()}
-
-
-_read_socks_as_socks5(urllib.request)
 
 
 def configured_proxies() -> Dict[str, str]:

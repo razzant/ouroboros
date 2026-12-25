@@ -17,7 +17,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from ouroboros import net_transport, platform_layer
+from ouroboros import loopback_http, net_transport, platform_layer
 from ouroboros.config import (
     TCP_KEEPALIVE_IDLE_SEC,
     TCP_KEEPALIVE_INTERVAL_SEC,
@@ -456,14 +456,16 @@ def test_a_socks_proxy_of_windows_carries_every_client(monkeypatch, server, http
             assert (proxy.scheme.decode(), proxy.port) == way, (client, url)
 
 
-@pytest.mark.parametrize(("address", "read"), [("socks://127.0.0.1:7890/", "socks5h://127.0.0.1:7890/"),
-                                              ("SOCKS4://127.0.0.1:7890", "socks5h://127.0.0.1:7890")])
-def test_a_socks_proxy_of_the_environment_carries_every_client(monkeypatch, address, read):
-    """GNOME's terminal sets ``ALL_PROXY=socks://127.0.0.1:7890/``: no client could be built, so every
-    call to a model failed. It is SOCKS5 now for every client and for the programs this process starts."""
-    behind_a_proxy(monkeypatch, address, schemes=("all",))
-    net_transport._read_socks_as_socks5(types.SimpleNamespace())
-    assert os.environ["ALL_PROXY"] == read
+def test_a_socks_proxy_of_the_environment_carries_every_client(monkeypatch):
+    """GNOME's terminal sets ``ALL_PROXY=socks://127.0.0.1:7890/``: no client could be built, so every call to a model
+    failed. It is SOCKS5 now for every client and for the programs this process starts. An address that names its
+    version is the person's own word: a real SOCKS4 proxy still serves the programs that speak it."""
+    behind_a_proxy(monkeypatch, "socks4://127.0.0.1:1080", schemes=("all",))
+    loopback_http._read_socks_as_socks5(types.SimpleNamespace())
+    assert os.environ["ALL_PROXY"] == "socks4://127.0.0.1:1080"
+    behind_a_proxy(monkeypatch, "socks://127.0.0.1:7890/", schemes=("all",))
+    loopback_http._read_socks_as_socks5(types.SimpleNamespace())
+    assert os.environ["ALL_PROXY"] == "socks5h://127.0.0.1:7890/"
     main, (_sdk, one_call) = LLMClient._new_remote_client(_target()), net_transport.make_no_proxy_client(_target(), 5)
     for client in (main._client, one_call, httpx.Client()):
         proxy = client._transport_for_url(httpx.URL("https://openrouter.ai/api/v1"))._pool._proxy_url
