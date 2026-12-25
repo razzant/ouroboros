@@ -12,7 +12,7 @@ I read my boot path before I change launch, onboarding or first settings, becaus
 - An **update** is Smart, which joins the official version with my own commits, or Replace, which puts it in their place. A Smart update with conflicts is **assisted**: a task of mine, the **resolver**, solves them. **Restore** goes back to an earlier version (§8).
 - **Reset** empties the profile of an installation (PERSISTENCE §2), but to reset the tree is to put the files of my checkout back to a commit.
 - The task store is **published** when it is whole and every part of the server may use it.
-- In **Evolution** I change my own code in repeated cycles (§6.1). The **adoption** of a body candidate puts it in place of the running code.
+- In **Evolution** I change my own code in repeated cycles (§6.13). The **adoption** of a body candidate puts it in place of the running code.
 
 **A start belongs to my human** unless it says otherwise: `--launch-intent automatic` for the launcher, `OUROBOROS_LAUNCH_INTENT=automatic` for a server without one; a launcher ignores the variable. Whatever starts me at sign-in or as a service has to say that it is automatic, or it counts as my human and may wake me after a Panic.
 

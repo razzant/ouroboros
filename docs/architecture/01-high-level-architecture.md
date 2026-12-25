@@ -10,7 +10,7 @@ My launcher can recover a broken start only while it can be loaded itself (§2),
 
 The shared engine, Claudexor, runs apart from all of these. A restart of my server ends other programs' runs only when my new code asks for a newer build of the engine, and `kill_worker_tree`, the cleanup of a server or a worker, spares it and what runs under it (§6.9, §9).
 
-**A message** of my human goes from the page over the WebSocket to the gateway. The supervisor saves it in the chat (`state/dialog.sqlite`) and gives the turn to a worker. There I think, call models and tools, and start tasks, which the supervisor queues for other workers. The server saves my answer and sends it to every open page (§5, §6.1).
+**A message** of my human goes from the page over the WebSocket to the gateway. The supervisor saves it in the chat (`state/dialog.sqlite`) and gives the turn to a worker. There I think, call models and tools, and start tasks, which the supervisor queues for other workers. The server saves my answer and sends it to every open page (§5, §5.1, §6.1).
 
 **Before each attempt to start a server again** the launcher first looks whether a Panic, my human's emergency stop, has been pressed, and ends itself if so; then it makes sure that the previous server has ended. The very first start differs: it ends a previous server first, and then a start by my human lifts a standing Panic and goes on, an automatic one does not (§2, §9).
 
@@ -116,7 +116,7 @@ The server reserves the id under the queue's lock, away from the thread that ser
 
 **Relative names.** In `--prompt-file`, `--patch-out` and `--result-json-out` they always count from the folder the command was called from, although the packaged command itself works inside my checkout. In `--workspace` and `--attach` they do so only from source, once `run` has proved that the server is the one on this computer. For that `cli_local_http` talks straight to 127.0.0.1 on the recorded port, without a proxy or a redirect, also when the address says `localhost`. Without that proof they are paths on the server, and a command that has just started the server from source refuses them and sends no task. The packaged command never resolves relative names in these two, so give absolute paths there.
 
-`--patch` and `--patch-out` read `workspace_patch.json`, which tells apart a patch, whole files delivered instead, no change, a missing patch and a failure (§6.1). Both give the exact bytes of the patch. The file also lists what the patch leaves out, such as an environment file (`.env`), a new file over 5 MiB or a tool's own folder (`node_modules`). After the answer the command names on stderr the files of this task that its result does not hold, the first eight and the number of the rest (`left_out_line`), but not with `--jsonl` and not what tools made for themselves.
+`--patch` and `--patch-out` read `workspace_patch.json`, which tells apart a patch, whole files delivered instead, no change, a missing patch and a failure (§6.7). Both give the exact bytes of the patch. The file also lists what the patch leaves out, such as an environment file (`.env`), a new file over 5 MiB or a tool's own folder (`node_modules`). After the answer the command names on stderr the files of this task that its result does not hold, the first eight and the number of the rest (`left_out_line`), but not with `--jsonl` and not what tools made for themselves.
 
 **How it ends.** With `--detach` the command returns 0 as soon as the task is admitted. Otherwise it follows the stream, or with `--no-stream` asks at intervals. It returns 0 only when the task is completed, its run ended neither in an error nor at a limit, no review found the goal missed or ended without a clear verdict, and its files were delivered (`_is_terminal_success`). A goal that nobody judged (`not_evaluated`), or that was reached only as far as possible (`best_effort`), counts as success. It returns 1 for any other end, a wait that ran out, a failed output, and a `--patch` or `--patch-out` without a patch, because nothing changed or whole files were delivered. It returns 2 when it was refused or lost the server, and 130 after Ctrl+C. After 1, 2 or 130 the task may still be running. A command that stops while it waits, or whose start the server could not confirm, therefore names the task and how to look at it and stop it (`ouroboros tasks show <id>`, `ouroboros tasks cancel <id>`): another `run` is another task, paid for again.
 
@@ -170,13 +170,13 @@ The launcher uses this folder unless a setting names another one (§7). So does 
 ├── data/ ← my memory, state, records and installed skills
 │   ├── settings.json ← my human's settings (§7)
 │   ├── task_results/ ← delivered files, and `<id>.json` for import and export; the results themselves are in current.sqlite
-│   │   ├── artifacts/<task_id>/ ← delivered files, their .artifact_manifest.json, inputs of delegated runs in source_handles/delegated_readonly_inputs/ (§6.9), and in source_handles/previous_versions/ my human's files as they were before a tool changed them (§6.1)
+│   │   ├── artifacts/<task_id>/ ← delivered files, their .artifact_manifest.json, inputs of delegated runs in source_handles/delegated_readonly_inputs/ (§6.9), and in source_handles/previous_versions/ my human's files as they were before a tool changed them (§6.14)
 │   │   └── artifact_versions/<task_id>/ ← the last five earlier versions of each delivered file, for recovery
 │   ├── task_drives/<task_id>/ ← a task's working files and input lists
 │   ├── task_trees/<root>/blackboard.jsonl ← notes a tree of tasks shares; once the root has ended, maintenance removes old ones unless a Keep or a recovery holds them
 │   ├── state/
 │   │   ├── state.json ← server state, and a copy of the costs that decides nothing
-│   │   ├── queue_snapshot.json ← waiting and running tasks, and why the pool is off (`worker_pool_disabled_reason`, §5)
+│   │   ├── queue_snapshot.json ← waiting and running tasks, and why the pool is off (`worker_pool_disabled_reason`, §5.1)
 │   │   ├── peer_links.json ← links to other installations; secret and receipts of each in peer_links/<id>/, sockets in peer/ (long paths: `/tmp/ouroboros-peer-<uid>/`), on Windows endpoint files there
 │   │   ├── current.sqlite ← what is true now of tasks, rooms and what is owed; a copy `.exported-<UTC>` is no longer used
 │   │   ├── dialog.sqlite ← chat and progress lines of all rooms
