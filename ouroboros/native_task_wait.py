@@ -36,6 +36,7 @@ owed. Settled is not success.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import time
@@ -489,8 +490,10 @@ def deliver_owed(limit_ctx: Any) -> bool:
     root, owner, usage = results._status_root(ctx), task_id_for_artifacts(ctx), limit_ctx.accumulated_usage
     source_id = ("run-wait-" if descriptor.get("tool") == "delegate_wait" else "task-wait-") + str(
         descriptor.get("sleep_id") or "owed")
-    # The request about to go out still adds its own facts and clock rows after this result (``send_tail``).
-    fit = functools.partial(loop._measure_tool_result_batch, ctx, next_send=limit_ctx, trial_money={}, round_id=(
+    # The request about to go out still adds its own rows after this result (``send_tail`` prices the round after its caller's).
+    before = copy.copy(limit_ctx)
+    before.round_idx -= 1
+    fit = functools.partial(loop._measure_tool_result_batch, ctx, next_send=before, trial_money={}, round_id=(
         f"{usage.setdefault('execution_id', new_execution_id())}:round:{limit_ctx.round_idx}"))
 
     run_wait = descriptor.get("tool") == "delegate_wait"

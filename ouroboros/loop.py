@@ -731,14 +731,17 @@ def _measure_tool_result_batch(ctx, messages, schemas, *, round_id, next_send=No
 def _next_send_tail(limit: _RoundLimitContext, messages: list, measured: int, trial_money=None,
                     pending_calls: int = 0) -> Optional[tuple[int, float]]:
     """Tokens the next round's send adds after ``messages`` (``measured`` here): their seal and that round's facts row
-    from its one producer, measured as that round measures (``loop_round_limits._measure_trial_candidate``), and the
-    clock line the send stamps. An anchor already includes that line in its accepted input; without one the send
-    prices the entire stamped candidate at its density. None when these rows cannot be priced: unknown is not zero.
+    from its one producer, measured as that round measures (``loop_round_limits._measure_trial_candidate``), the row of
+    running works that changed meanwhile, and the clock line the send stamps. An anchor already includes that line in
+    its accepted input; without one the send prices the entire stamped candidate at its density. None when these rows
+    cannot be priced: unknown is not zero.
     Return the increment and the density used to price the batch beside it. The final send check still decides."""
+    import copy
     import math
     from types import SimpleNamespace
 
     from ouroboros.loop_round_limits import _measure_trial_candidate
+    from ouroboros.peer_roster import maybe_append_roster_note
     from ouroboros.send_clock import pending_clock_row_tokens
 
     try:
@@ -751,7 +754,9 @@ def _next_send_tail(limit: _RoundLimitContext, messages: list, measured: int, tr
                                    "round_idx": limit.round_idx + 1, "refused_density": None,
                                    "fallback_trial": None, "unsent_max": None, "_pending_trace_calls": pending_calls,
                                    "_batch_money_usage": trial_money if trial_money is not None else {}})
-        sent = _measure_trial_candidate(trial, messages)
+        rows = list(messages)
+        maybe_append_roster_note(copy.copy(slot), rows, limit.drive_root)  # on a copy: a priced change is not a told one
+        sent = _measure_trial_candidate(trial, rows)
         if sent is None:
             return None
         cost = sent.measurement
