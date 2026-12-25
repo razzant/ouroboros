@@ -75,10 +75,10 @@ def _retry_return_read(waiting, task_id, until, operation, /, *args, **kwargs):
 
 def unread_work_words(exc: Exception) -> str:
     """What a start that one named work's unread record ended says; ``""`` for any other failure. The queue is whole
-    then: whoever put a backup in its place would lose the newer work in it."""
-    work = getattr(exc, "saved_work", "")
-    return work and (f"What Ouroboros saved about one work ({work}) could not be read ({exc}). The saved task queue is whole, "
-                     "so do not replace it. Make sure Ouroboros can read its data folder, then restart Ouroboros.")
+    then: whoever put a backup in its place would lose the newer work in it. No path: ``/api/health`` tells it to anybody."""
+    work, cause = getattr(exc, "saved_work", ""), getattr(exc, "strerror", "") or type(exc).__name__
+    return work and (f"What Ouroboros saved about one work ({work}) could not be read ({cause}). The saved task queue is whole, "
+                     "so do not replace it. Make sure Ouroboros can read its data folder (the log names the file), then restart Ouroboros.")
 
 
 def return_reader(waiting, task_id, until=0.0):
