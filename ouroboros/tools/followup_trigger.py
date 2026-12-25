@@ -31,12 +31,12 @@ WATCH_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "description": (
         "A read repeated without a model between checks, on my human's request cited in owner_words; a change in its "
-        "answer starts the task. The host "
-        "takes only a tool that declares itself a read; what each read costs it does not know, and it asks nobody "
-        "again: my human has seen the setup only if I showed it. The first answer is the baseline; an already due window fires. The task sees counts/times or window "
-        "keys in schedule_occurrence.watch, never the value or the arguments: its text needs a private pointer to them. An "
-        "update gives the changed fields only. A different read, faster checks, more runs or reopening needs a request "
-        "covering the change; a spent press cannot authorize it again."),
+        "answer starts the task. Every check costs what that tool costs, day and night; the host knows no price and asks "
+        "nobody again, so my human hears the price and the interval only from me. It takes only a tool that declares "
+        "itself a read. The first answer is the baseline; an already due window fires. The task sees counts/times or "
+        "window keys in schedule_occurrence.watch, never the value or the arguments: its text needs a private pointer to "
+        "them. An update gives the changed fields only. A different read, faster checks, more runs or reopening needs a "
+        "request covering the change; a spent press cannot authorize it again."),
     "properties": {
         "tool": {"type": "string", "description": (
             "Exact name, as list_available_tools shows it, of a read published by an installed skill or of an MCP "
