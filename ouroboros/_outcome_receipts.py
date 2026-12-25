@@ -420,11 +420,13 @@ def receipt_check_scope(receipt: Dict[str, Any]) -> tuple[str, ...]:
     and the path under the root) and the two files a byte comparison read. Two receipts written before the pair was
     recorded agree as they did, and neither agrees with a receipt that names its pair."""
     binding = receipt.get("resource_binding") if isinstance(receipt.get("resource_binding"), dict) else {}
+    root = str(binding.get("root") or "")
     base, folder = (str(binding.get(key) or "").replace("\\", "/") for key in ("base_path", "target_path"))
-    if base and f"{folder}/".startswith(f"{base}/"):  # a copy of the work moved elsewhere keeps its checks
+    # A copy of the work moved elsewhere keeps its checks. A folder outside the home is its own base: it keeps its path.
+    if base and (folder.startswith(f"{base}/") or folder == base and root != "user_files"):
         folder = folder[len(base):].strip("/")
     pair = receipt.get("compared_paths") if isinstance(receipt.get("compared_paths"), list) else []
-    scope = (str(binding.get("root") or ""), str(binding.get("skill_name") or ""), folder, *(str(path) for path in pair))
+    scope = (root, str(binding.get("skill_name") or ""), folder, *(str(path) for path in pair))
     return scope if any(scope) else ()
 
 

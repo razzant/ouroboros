@@ -532,7 +532,9 @@ def test_a_pass_on_something_else_leaves_the_red_check_red(tmp_path):
         (work / name).parent.mkdir(exist_ok=True)
         (work / name).write_text(text, encoding="utf-8")
 
-    for name, text in {"a": "1", "b": "2", "c": "3", "d": "3", "one/kind": "red", "two/kind": "green"}.items():
+    away = [f"{tmp_path}/away-{name}" for name in ("one", "two")]  # outside the home, as on another drive
+    for name, text in {"a": "1", "b": "2", "c": "3", "d": "3", "one/kind": "red", "two/kind": "green",
+                       f"{away[0]}/kind": "red", f"{away[1]}/kind": "green"}.items():
         save(name, text)
 
     def reds(task_id, *steps):
@@ -556,6 +558,8 @@ def test_a_pass_on_something_else_leaves_the_red_check_red(tmp_path):
     longer = {**named, "cwd": "one", "criterion_id": "the page " * 20 + "loads"}
     assert reds("two-long-claims", longer, {**longer, "criterion_id": longer["criterion_id"] + " fast", "expected": "red"})[0] == 1
     assert reds("again", {**shows, "cwd": "one"}, ("one/kind", "green"), {**shows, "cwd": "one"})[0] == 0
+    assert reds("folders-away", {**shows, "cwd": away[0]}, {**shows, "cwd": away[1]})[0] == 1
+    assert reds("again-away", {**shows, "cwd": away[0]}, (f"{away[0]}/kind", "green"), {**shows, "cwd": away[0]})[0] == 0
     assert reds("other-order", {**pair, "artifact_paths": ["a", "b"]}, ("b", "1"), {**pair, "artifact_paths": ["b", "a"]})[0] == 0
     slow = [sys.executable, "-c", "import os, time; time.sleep(0 if os.path.exists('ready') else 30)"]
     cut = {**pair, "check": slow, "artifact_paths": ["c", "d"], "timeout_sec": 1}
