@@ -111,6 +111,10 @@ def known_models() -> list[dict]:
     return list(rows.values())
 
 
+UNLISTED = ("Model id not verified: used as typed. Local configuration and available host-cached catalogues only; "
+            "no live catalog check.")
+
+
 def resolve_model(model: str, *, model_as_typed: bool = False) -> tuple[dict, str]:
     """Known ids pass; suggestions ask for a choice or explicit use of the typed id.
 
@@ -158,7 +162,7 @@ def resolve_model(model: str, *, model_as_typed: bool = False) -> tuple[dict, st
             return choice, "Model id not verified: used as typed. " + suggestions + "\nNo live catalog check."
         raise ValueError("Model id is not verified. " + suggestions
                          + "\nPass an exact known route or model_as_typed=true to use this id as typed. No live catalog check.")
-    return choice, "Model id not verified: used as typed. Local configuration and available host-cached catalogues only; no live catalog check."
+    return choice, UNLISTED
 
 
 def _cited_choice(basis):
@@ -180,6 +184,29 @@ def own_choice_refusal(ctx) -> str:
               or (getattr(ctx, "primary_route", None) or {}).get("role") in picked  # one for the primary, or one acting now
               or (getattr(ctx, "route_choice", None) or {}).get("source") == "wait_card")
     return BINDING_REFUSAL.format(where="this work") if theirs else ""
+
+
+def beyond_main_and_light(asked: str = "") -> str:
+    """``switch_model``'s answer to a call that names no model, or one (``asked``) that is neither Main's nor Light's:
+    those two are what a bare name reaches, never the whole list. It names the roads to every other model and grants
+    none: whether this very work may take one is answered by the call that takes it."""
+    from ouroboros.route_choice import following_route
+
+    near = ", ".join(dict.fromkeys(local_lane_label(*following_route(role)) for role in ("main", "light")))
+    roads = ("Any other model needs your human's choice, cited in owner_words (the address of their row, their exact words or the "
+             "label they pressed): scope='work' for this work, 'room' for its room, 'new' or 'main'. In Cyber Pro primary='set' "
+             "takes one for this work by your own decision. That call checks whether this work may.")
+    if not asked:
+        return (f"The models of Main and Light need nobody's word: {near}. Pass model and/or effort, or primary='return'/'wait' "
+                f"for this turn's primary route. {roads} Part of a name lists the known routes that match it.")
+    try:
+        found = resolve_model(asked)[1]
+    except ValueError as exc:  # a role's name, or words that known routes match
+        found = str(exc)
+    if found == UNLISTED:
+        found = ("Neither the settings nor the cached catalogue of this host list that id, which says nothing against it; "
+                 "Settings → Accounts and keys connects its provider.")
+    return f"⚠️ Nothing was switched: {asked} is not the model of Main or Light ({near}). {found} {roads}"
 
 
 def _new_room_choice(ctx, choice: dict, scope: str, cited: bool) -> tuple[dict, str]:

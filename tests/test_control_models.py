@@ -991,3 +991,32 @@ def test_route_options_check_the_lane_the_switch_resolves_and_say_an_unconfirmed
     text = _switch_model(ctx, model="vendor/fast-two", **ask)
     assert "route_options not saved: whether the model choice was saved is not confirmed" in text
     assert "did not apply" not in text and work_route_state(ctx).choice("openrouter::vendor/fast-two") is None
+
+
+@pytest.fixture
+def two_near(model_start, monkeypatch):
+    """Main and Light, one more configured route and a name of the cached catalogue."""
+    from ouroboros.tools import control_models
+
+    monkeypatch.setenv("OUROBOROS_MODEL", "vendor/main-a")
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "vendor/light-b")
+    monkeypatch.setattr(control_models, "known_models", lambda: [
+        {"model": "vendor/main-a", "use_local": False, "source": "local configuration"},
+        {"model": "vendor/helper-c", "use_local": False, "source": "configured subagent row"},
+        {"model": "openrouter::public/x", "use_local": False, "source": "host's cached OpenRouter catalogue (observed 2026-12-24)"}])
+    return model_start[0]
+
+
+@pytest.mark.parametrize("asked", ["", "vendor/helper-c", "helper", "Main", "nowhere/none"])
+def test_the_models_of_main_and_light_are_never_told_as_the_whole_list(two_near, asked):
+    """A mind once read the two names as a ban and told its human that it could not change the model at all."""
+    from ouroboros.tools.control_runtime import _switch_model
+
+    told = _switch_model(two_near, model=asked)
+    assert "vendor/main-a, vendor/light-b" in told and "Available" not in told and "Unknown" not in told
+    for road in ("owner_words", "'room' for its room", "primary='set'", "That call checks whether this work may"):
+        assert road in told
+    assert told.startswith("⚠️ Nothing was switched") is bool(asked) and two_near.active_model_override is None
+    assert {"vendor/helper-c": "Route found in configured subagent row", "helper": "- vendor/helper-c [configured subagent row]",
+            "Main": "Main and Light are roles", "nowhere/none": "says nothing against it; Settings → Accounts and keys",
+            "": "primary='return'/'wait'"}[asked] in told
