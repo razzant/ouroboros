@@ -332,21 +332,22 @@ def _copy_bytes(source: pathlib.Path, destination: pathlib.Path) -> None:
 
 
 def _discard(copy: pathlib.Path) -> None:
-    with suppress(OSError, AttributeError):  # what is locked on a Mac is copied locked, and neither renamed nor removed so
-        os.chflags(copy, 0, follow_symlinks=False)
-    if copy.is_dir():
-        force_rmtree(copy)
+    """A copy takes over what keeps its source from being removed: the lock of a Mac, the read-only mark of Windows."""
+    with suppress(OSError):
+        for path in (copy, *copy.rglob("*")) if hasattr(os, "chflags") else ():
+            os.chflags(path, 0, follow_symlinks=False)
+    force_rmtree(copy)  # of a file it takes the mark alone
     with suppress(OSError):
         copy.unlink()
 
 
 # The hidden name a copy grows under (``atomic_temp_path`` with this tag), and in it the pid of the program that makes it.
-_COPYING = re.compile(r"\..*\.copy\.tmp\.([0-9]+)\.[0-9]+\.[0-9a-f]{8}")
+_COPYING = re.compile(r"\..*\.copy\.tmp\.([0-9]+)\.[0-9]+\.[0-9a-f]{8}", re.DOTALL)
 
 
 def _copy_path(source: pathlib.Path, destination: pathlib.Path) -> None:
     """The copy takes its name when it is whole: a program closed in the middle leaves no half that looks like all of it.
-    What it does leave no list shows, so the next copy into that folder removes it."""
+    What it leaves instead, under the hidden name, the next copy into that folder removes."""
     if source.is_symlink():
         destination.symlink_to(os.readlink(source), target_is_directory=source.is_dir())
         return
@@ -356,18 +357,19 @@ def _copy_path(source: pathlib.Path, destination: pathlib.Path) -> None:
             if made and (int(made[1]) == os.getpid() or not pid_is_alive(int(made[1]))):  # changes go one at a time
                 _discard(left)
     staged = atomic_temp_path(destination, tag="copy")
-    try:
-        _copy_bytes(source, staged)
-        replace_atomic(staged, destination, publication=lambda _replace, *ends: publish_new(*ends, link=False))
-    except FileExistsError:
-        raise
-    except OSError:
-        # A file that cannot be read, a path too long for Windows, a locked folder, or one whose name Windows keeps while a
-        # program reads in it: straight under the name, as ever. What can be copied stands, and the error tells the rest.
-        _discard(staged)
-        _copy_bytes(source, destination)
-    finally:
-        _discard(staged)
+    with suppress(OSError):
+        try:
+            _copy_bytes(source, staged)
+            replace_atomic(staged, destination, publication=lambda _replace, *ends: publish_new(*ends, link=False))
+            return
+        finally:
+            _discard(staged)
+    # Its name was taken meanwhile; or a file cannot be read, a path is too long for Windows, the folder is locked, or
+    # Windows keeps its name while a program reads in it. Then straight under the name, as ever: what can be copied stands,
+    # and the error tells the rest.
+    if os.path.lexists(destination):
+        raise FileExistsError(errno.EEXIST, "taken", str(destination))
+    _copy_bytes(source, destination)
 
 
 def _relative_path(root_dir: pathlib.Path, path: pathlib.Path) -> str:
