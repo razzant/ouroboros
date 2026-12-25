@@ -72,7 +72,7 @@ Pending shows `cancel_state` and `cancel_reason` (§3), refuses steering, and ga
 
 Work that finished by itself keeps its status and its answer (§10). A Stop changes its published result in two ways only. Files still owed by a split helper, one that worked in a drive of its own, are taken over first. A fast Stop of a task that has already ended may refresh the record of its delegated runs.
 
-`terminal_delivery.py` owes the exact ID before enqueue and replays at boot/tick (`put_unless_outstanding`). Stop keeps the canonical English row stable across generations. Web replay reads its clauses and literal excerpt from the matching receipt (CLIENT_CONTRACT §5). [PERSISTENCE](../PERSISTENCE.md) owns retained payloads, bindings and Stop supersession. The initial frame can read the committed result; addressed `log/task_outcome_updated` repairs the open card before history. Older frames cannot replace the ending. `dialog.sqlite` dedupes cards (§3).
+`terminal_delivery.py` owes the exact ID before enqueue and replays at boot/tick (`put_unless_outstanding`). Stop keeps one canonical English row across generations; Web replay reads its lines from the matching receipt (CLIENT_CONTRACT §5). [PERSISTENCE](../PERSISTENCE.md) owns retained payloads, bindings and Stop supersession. The initial frame can read the committed result; addressed `log/task_outcome_updated` repairs the open card before history. Older frames cannot replace the ending. `dialog.sqlite` dedupes cards (§3).
 
 The first receipt of a delivery stands. If the sent bytes could not be kept, there is only the id of the delivery and no receipt.
 
@@ -80,15 +80,15 @@ The first receipt of a delivery stands. If the sent bytes could not be kept, the
 
 `progress_delivery.py`: eligible named sends and companions wait at a cut duplicates cannot extend. Originals resume between retries without replay charge. Pre-effect refusal preserves first send; registered post-storage transport failure uses replay. Ambiguous first sends close; retry missing storage only. Save exact `emitted` before receipts/companions. Holds keep owner coverage and unregistered bytes. Unnamed speech bypasses the cut.
 
-`events_task_done` logs lifecycle and frees the slot. Child Project summary and live Done follow the optional notice attempt; all wait on that child’s held answer, ahead of ancestor replies (Restart locator, §9). Projection rechecks attempt/status/answer, can retry append/receipt and marks live Done once.
+`events_task_done` logs lifecycle and frees the slot. A child's notice and task detail name its own final when they repeat it (`subagent_messages.copied_final_delivery_id`). Its Project summary and live Done follow the optional notice attempt; all wait on its held answer, ahead of ancestor replies (Restart locator, §9). Projection rechecks attempt/status/answer, can retry append/receipt, marks live Done once.
 
-Each step has an offer ID. Log follows chat to avoid double paint. A held save confirms separately (§4); workers relay only the receipt on the bus, subject to a store identity check. `card_delivery` pins publication for recovery on press, outside drain locks.
+Each step has an offer ID. Log follows chat: no double paint. A held save confirms separately (§4); workers relay only its receipt on the bus, store identity checked. `card_delivery` pins publication for recovery on press, outside drain locks.
 
 ### Stop policy and hurry
 
 Stop policy is separate from scope (omission = immediate; CLIENT_CONTRACT §8). `finalize_then_cancel` answers 202, settles descendants without a final turn, then gives the running root at most one tool-less `finalize_now` turn for the owner's Stop; pending gets none. `owner_stop_receipt` keeps child/run material on any exit, not sessions. Outer cap, deadline and ceiling bound grace. Stop now hardens the same cascade through either retry ID; the leaf publishes its current policy. Panic bypasses both.
 
-Owner "hurry" is a typed task-local `kind=hurry` mailbox control (`ouroboros/owner_hurry.py`, `gateway/task_hurry.py`): wakes a waiting task, lets delivery skip just-arrived review answers and gives one line asking to finish sooner; attempt-scoped (`retry_reset` strips it on requeue), never a chat message, settings change or P3-gate weakening.
+Owner "hurry" is a typed task-local `kind=hurry` mailbox control (`ouroboros/owner_hurry.py`, `gateway/task_hurry.py`): wakes a waiting task, lets delivery skip just-arrived review answers and asks in one line to finish sooner; attempt-scoped (`retry_reset` strips it on requeue), never a chat message, settings change or P3-gate weakening.
 
 ### Event bus, timeouts and worker readiness
 
