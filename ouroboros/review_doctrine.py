@@ -65,7 +65,7 @@ AUTHOR_DISPOSITION_SCHEMA: Dict[str, Any] = {
     },
     "required": ["disposition", "rationale"],
     "description": (
-        "Your explicit decision, after reading the referenced outcome, to commit the candidate this call stages."
+        "My explicit decision, after reading the referenced outcome, to commit the candidate this call stages."
     ),
 }
 

@@ -1489,21 +1489,21 @@ def _review_change_tool_timeout_sec() -> Optional[float]:
 
 _DESCRIPTION = (
     "Ask reviewers, other minds, to judge this task's result, a change or the whole system. "
-    "subject=result: does this task's result do what was asked? They read the reply (by default your latest), the files "
-    "and effects the task produced, and what was asked. With Task review on Auto nobody does this for you: ask when "
-    "another mind's check could change what you deliver or your human asks for one. "
+    "subject=result: does this task's result do what was asked? They read the reply (by default my latest), the files "
+    "and effects the task produced, and what was asked. With Task review on Auto nobody does this for me: I ask when "
+    "another mind's check could change what I deliver or my human asks for one. "
     "subject=worktree (the live files), index (what is staged) or base..head (commits, with base and head): a change in a "
     "repository. It commits nothing: changes of Ouroboros's own body land only through commit_reviewed, which asks its own "
-    "panel; in any other repository a review happens only when you call this. "
+    "panel; in any other repository a review happens only when I call this. "
     "subject=system with surface=system is /review: one row reads the whole system against BIBLE.md, the call waits for "
     "the report, and every call pays anew. "
     "goal, scope and author_questions tell the reviewers what it is for and what to look at. No tests are run "
     "(tests.policy=NOT_RUN). A new review freezes its subject and is one paid wave, recorded in the ledger; one about code "
     "counts in this work's single paid allowance, shared with commit_reviewed (code_review_allowance). The same subject, "
     "surface, panel and ask return the settled verdict for free (reused=true), even after a guide change; if that wave "
-    "settled without one, they buy a new wave. A message that reaches you while the reviewers read returns the call as "
+    "settled without one, they buy a new wave. A message that reaches me while the reviewers read returns the call as "
     "pending: they go on, and a saved wait can notify this task. A verdict never locks anything. surface=preflight is an "
-    "early look by the one row you name in reviewers."
+    "early look by the one row I name in reviewers."
 )
 
 
@@ -1522,7 +1522,7 @@ def get_tools() -> List[ToolEntry]:
     properties = {
         "wake_on": wake_on_schema(),
         "review_reference": {"type": "object", "description": (
-            "The exact reference a review returned. With read=true, read that review without sending, also after you "
+            "The exact reference a review returned. With read=true, read that review without sending, also after I "
             "have edited its subject. Alone, it collects the answers of the same wave, and may pay for a chosen or "
             "carried start or a Light reading. With continue_seats, record and send a new choice.")},
         "read": {"type": "boolean", "description": "With review_reference alone: a pure $0 read, never a send."},
@@ -1541,20 +1541,20 @@ def get_tools() -> List[ToolEntry]:
         "workspace_root": _string("A registered folder to review instead (schedule_subagent's workspace_root policy)."),
         "subject": {"type": "string", "enum": list(PUBLIC_SUBJECT_KINDS),
                     "description": ("What the reviewers read. result: the reply and the files and effects the task produced, "
-                                    "frozen by digest, so a view of the result you looked at (a page, a slide, a frame) "
+                                    "frozen by digest, so a view of the result I looked at (a page, a slide, a frame) "
                                     "reaches them only as a produced file. They judge the result, and the method only where "
-                                    "the owner's words or explicit choice fixed it. A result you revise after its review is "
-                                    "reviewed again only if you ask: delivering it is your own acceptance. When a Required "
+                                    "the owner's words or explicit choice fixed it. A result I revise after its review is "
+                                    "reviewed again only if I ask: delivering it is my own acceptance. When a Required "
                                     "root delivers unreviewed, the host asks the whole pool. Result reviews count their own "
                                     "paid cycles.")},
         "base": _string("Base revision (required for base..head; index/worktree default HEAD)."),
         "head": _string("Head revision (base..head only)."),
         "surface": _string("change = the panel review; preflight = an optional early look, never the commit panel; result is "
                            "implied by its subject.", enum=list(PUBLIC_SURFACES), default=SURFACE),
-        "answer": _string("subject=result only: the reply under review. Omitted = your latest reply in this task."),
+        "answer": _string("subject=result only: the reply under review. Omitted = my latest reply in this task."),
         "goal": _string("What the change is meant to achieve."),
         "scope": _string("What the change deliberately covers."),
-        "author_questions": _names("Your own questions to the reviewers, passed verbatim."),
+        "author_questions": _names("My own questions to the reviewers, passed verbatim."),
         "reviewers": _names("Ticked rows of the review pool (counted) or other enabled catalog rows (added critics: "
                             "heard, not counted), by id or handle. Omitted = the whole pool. Outside Cyber Pro a panel "
                             "needs at least one ticked reviewer, and for Ouroboros's own body or a result on a Required "
@@ -1562,13 +1562,13 @@ def get_tools() -> List[ToolEntry]:
                             "composes freely; added critics alone, which only it seats, give no verdict (NOT_PERFORMED, "
                             "reused for free once all have answered) and no Required review. surface=preflight takes "
                             "exactly one enabled row, ticked or not; subject=system one, or Main when omitted."),
-        "reason": _string("Why this panel, recorded with it. Required outside Cyber Pro when you name fewer than all ticked "
+        "reason": _string("Why this panel, recorded with it. Required outside Cyber Pro when I name fewer than all ticked "
                           "reviewers for Ouroboros's own body or a result on a Required root."),
         "coupling_only": _names("Extra critics for the coupling question only; outside the quorum."),
         "reviewer_effort": {"type": "string", "enum": list(EFFORT_SCALE), "description": (
             "Panel strength for THIS wave; outranks each seat's effort (a compound route keeps its own). "
             "Omitted = the owner's settings.")},
-        "review_rebuttal": _string("Your answer to earlier waves' findings; buys a new wave. Every later code "
+        "review_rebuttal": _string("My answer to earlier waves' findings; buys a new wave. Every later code "
                                    "review of this task (this tool, the commit gate) reads it, whichever copy or "
                                    "checkout it reviews; a result review takes its own."),
         "treat_as_body": {"type": "boolean", "default": False, "description": (

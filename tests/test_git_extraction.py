@@ -152,7 +152,7 @@ def test_git_catalog_schema_bytes_and_handler_owners_are_stable():
     # to reviewers and reason; preflight_reviewer, author_disposition and continue_seats say their own facts once. Words
     # only, the structure is unchanged from b43f96b9….
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "982b7de76a79d3331678792a8099b875dd200a322fb43c5763cb2c1ceeeaeca4"
+        "e6f4bd3fc84f0509ee3a2d5e8ba54d58659f45783876ed354a4da2261e7aab21"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)
