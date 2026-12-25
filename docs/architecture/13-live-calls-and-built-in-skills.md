@@ -2,7 +2,7 @@
 
 Through built-in skills my human reaches me in Telegram or by voice, and I operate a desktop or write to coding agents.
 
-`skills/builtin.json` lists all built-in skills; this chapter covers these four. The conditions of each are in its `SKILL.md`.
+`skills/builtin.json` lists all built-in skills; this chapter covers these four. The conditions of each are in its `SKILL.md`. One dependency does not show there: `skills/ui_look/`, with which I look at my own interface, runs a script of the skill `ui_design` (`references/live_stand.py`).
 
 ### Telegram built-in
 
