@@ -852,11 +852,17 @@ async def _handle_owner_message(
         user_id = int(sender.get("id") or chat_id)
         try:
             sender_label = f"Telegram ({_extract_sender_label(sender, chat_id)})"
-            await asyncio.wait_for(_inject(api, {
+            asked = asyncio.ensure_future(_inject(api, {
                 "client_message_id": telegram_inbound.owner_client_id(client.bot_id, chat_id, int(message.get("message_id") or update_id)),
                 "text": "/panic", "chat_id": chat_id,
                 "sender_label": sender_label, "transport": {"kind": "telegram", "conversation_id": str(chat_id), "sender_label": sender_label},
-                "user_id": user_id, "source": "telegram"}), timeout=2)
+                "user_id": user_id, "source": "telegram"}))
+            try:  # not wait_for: Python 3.10's loses a stop that lands with the answer, and this reader lived on
+                if not (await asyncio.wait({asked}, timeout=2))[0]:
+                    raise asyncio.TimeoutError
+            finally:
+                asked.cancel()
+            asked.result()
             return True
         except Exception as exc:
             # A closed or silent service asked nobody. Its own answer stands: a refusal, or a stop that runs unsaved.

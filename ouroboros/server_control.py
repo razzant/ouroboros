@@ -194,10 +194,9 @@ async def panic_input_confirmed(timeout: float | None = None, data_dir=None) -> 
 
     publication.notify(wake)
     try:
-        if not publication.done.is_set():
-            await asyncio.wait_for(landed, max(0.0, timeout))
-    except asyncio.TimeoutError:
-        return False
+        # Not wait_for: Python 3.10's loses a stop that lands with this word.
+        if not publication.done.is_set() and not (await asyncio.wait({landed}, timeout=max(0.0, timeout)))[0]:
+            return False
     finally:
         publication.answer()  # counted from the first look: the exit's drain knows a reply is being written
     return publication.written
