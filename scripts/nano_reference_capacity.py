@@ -18,11 +18,11 @@ cold recount, a request read as the first's. Profiles: fresh memory; mature gibb
 under M_test = min(20 000, M(W) of its measured frame) (less beside a frame over 36 808: said, not failed), where
 the knowledge index must yield to its outline; the same memory in an active mark beside the room's chronicle; that mark
 BAND_MARGIN over its frame's M(W), inside the round's own lines that the start's exact count of its minimum view leaves
-out, whose send must move the work to its exact source (r12); and memory over the measured at-limit profile's own
-M(W) — never a probe's: its smaller profile holds a fuller Body Map, a smaller M(W) than the yielded frame the
-control seeds — a negative control refused for its size, by its numbers, or sent with its work moved to a source
-the lane reads back and its memory whole. A plan's counts are reported apart: a cold route's calibration
-(cold_count) and its refused minimum view's (rescue_count).
+out, whose send must move the work to its exact source (r12); and memory over M(W), a negative control refused for
+its size, by its numbers, or sent with its work moved to a source the lane reads back and its memory whole. Memory
+over a limit can make the Body Map yield; a control that then fits whole is priced again on the frame it ran with.
+A plan's counts are reported apart: a cold route's calibration (cold_count) and its refused minimum view's
+(rescue_count).
 It neither connects to a model nor qualifies any serving tokenizer or window; the report holds numbers and hashes,
 never prompt text. The pinned public anti-slop text is installed as an enabled, reviewed Hub skill of the synthetic
 profile, so the product draws its card and body: never run.
@@ -979,16 +979,10 @@ def overflow_problems(row, problems):
     ``fit_problems``), or sent with its work moved to a source the lane read back, every memory part whole, (r13,
     Astra r12) its reply floor kept and (r15, Astra r14) its knowledge index on the wire as its view rendered it, whole
     or its outline, never cut; any other sent request is the lane's own failure, named (Astra, Grok, Opus, Neon r11).
-    A sent request whose memory sits under its own frame's measured M(W) never overflowed, whatever the target priced
-    on a fuller frame said (11.12: both controls fit whole — Qwen 23 585 under its own M(W) 24 187): the lane names
-    its own mis-seeded control, not a product error there."""
+    ``fill_to_limit`` returns no control that fit whole beside a frame smaller than the one it was priced on."""
     if row.get("refused") or (row.get("work_moved") and not row.get("memory_parts_missing") and not reply_problems(row)
                               and row.get("index_form") in ("whole", "outline")):
         return []
-    if row.get("memory") is not None and row.get("M_measured") is not None and row["memory"] <= row["M_measured"]:
-        return [f"the overflow control seeded {row['memory']} tokens of memory under the frame it ran with, its own "
-                f"M(W) {row['M_measured']} (target {row.get('target')}, priced on a fuller frame's smaller M(W)): "
-                f"nothing overflowed; seed the control over the measured at-limit profile's own frame"]
     return [f"memory over M(W) {'was sent: ' + '; '.join(problems) if problems else 'fit'}; neither refused for its "
             f"size nor moved its work to a source with its memory whole, its index whole or outlined and its reply "
             f"floor kept, the lane cannot see an overflow"]
@@ -1092,46 +1086,44 @@ def second_problems(row):
 
 
 def fill_to_limit(counters, text, instruction, model, *, over=0, probe=None, probe_lines=60, sizes=mature_sizes,
-                  part="identity", baseline=None):
+                  part="identity"):
     """A profile at the limit: lines of ``part`` (identity, or the mark of ``marked_sizes``) whose outline-form
-    memory sits in MATURE_BAND under M_test = min(PROMISED_M, M(W) of the base's frame: the Body Map yields under
-    pressure), or ``over`` above that M(W) for the negative control. The base that prices the frame and the other
-    producers is one fitting probe — or, for the negative control with ``baseline``, the at-limit profile already
-    measured, grown from its own ``{part}_lines``: the probe's smaller profile carries a fuller Body Map, a larger
-    frame and so a smaller M(W) than the yielded frame the control's seeded profile runs with, and a target priced
-    on it fits whole beside that frame (11.12: Qwen 23 585 sent under its own M(W) 24 187, both models red on a
-    control that overflowed nothing). ``part`` alone then grows by its own exact count; a base that does not fit
-    is the result."""
+    memory sits in MATURE_BAND under M_test = min(PROMISED_M, M(W) of the probe's frame: the Body Map yields under
+    pressure), or ``over`` above that M(W) for a negative control. One fitting probe prices the frame and the other
+    producers; ``part`` alone then grows by its own exact count; a probe that does not fit is the result.
+
+    A control's memory can make the Body Map yield, and beside that smaller frame M(W) is larger: the control may fit
+    whole, and nothing overflowed. It is then itself the probe of the next one, so the control returned stands over
+    the frame it ran with (11.12: both models beside a probe's whole Map; 25.12: Qwen beside its mature profile's)."""
     from ouroboros.memory_view_legacy import indented
 
     _count, tokens = counters[model]
-    from_baseline = bool(over and baseline is not None and baseline.get(f"{part}_lines")
-                         and baseline.get("F") is not None and baseline.get("memory_outline") is not None)
-    base = baseline if from_baseline else probe or run_profile(
-        f"{model}-{part}-probe", {model: counters[model]}, text, instruction, sizes=sizes(probe_lines))[model]
-    base_lines = baseline[f"{part}_lines"] if from_baseline else probe_lines
-    facts = {key: base.get(key) for key in PROBE_FACTS if base.get(key) is not None}
-    if base.get("refused") or base.get("F") is None:
-        return dict(base), None, {"probe": facts, "probe_lines": probe_lines, "row": base}
+    probe = probe or run_profile(f"{model}-{part}-probe", {model: counters[model]}, text, instruction,
+                                 sizes=sizes(probe_lines))[model]
 
     def grown(lines):  # a mark's lines stand indented under its entry
         text = abracadabra(f"Nano {part}", lines)
         return tokens(indented(text) if part == "mark" else text)
 
-    limit = memory_limit(WINDOW, base["F"])
-    tested = min(PROMISED_M, limit)  # M_test: the promise, or less beside a frame larger than 36 808 (r5)
-    rest = base["memory_outline"] - grown(base_lines)
-    goal = limit + over if over else tested - MATURE_BAND // 2
-    lines = base_lines
-    while rest + grown(lines + 1) <= goal or (over and rest + grown(lines) < goal):
-        lines += 1
-    row = run_profile(f"{model}-{part}-{lines}", {model: counters[model]}, text, instruction, sizes=sizes(lines),
-                      again=not over)[model]
-    measured = limit if row.get("F") is None else memory_limit(WINDOW, row["F"])
-    row.update({f"{part}_lines": lines, "memory_expected": rest + grown(lines), "M_measured": measured,
-                "M_promised": PROMISED_M, "M_test": tested, "target": limit + over if over else tested})
-    which = "baseline" if from_baseline else "probe"
-    return row, lines, {which: facts, f"{which}_lines": base_lines, f"{which}_M": limit, "row": base}
+    while True:
+        facts = {key: probe.get(key) for key in PROBE_FACTS if probe.get(key) is not None}
+        if probe.get("refused") or probe.get("F") is None:
+            return dict(probe), None, {"probe": facts, "probe_lines": probe_lines, "row": probe}
+        limit = memory_limit(WINDOW, probe["F"])
+        tested = min(PROMISED_M, limit)  # M_test: the promise, or less beside a frame larger than 36 808 (r5)
+        rest = probe["memory_outline"] - grown(probe_lines)
+        goal = limit + over if over else tested - MATURE_BAND // 2
+        lines = probe_lines
+        while rest + grown(lines + 1) <= goal or (over and rest + grown(lines) < goal):
+            lines += 1
+        row = run_profile(f"{model}-{part}-{lines}", {model: counters[model]}, text, instruction, sizes=sizes(lines),
+                          again=not over)[model]
+        measured = limit if row.get("F") is None else memory_limit(WINDOW, row["F"])
+        row.update({f"{part}_lines": lines, "memory_expected": rest + grown(lines), "M_measured": measured,
+                    "M_promised": PROMISED_M, "M_test": tested, "target": limit + over if over else tested})
+        if not over or measured <= limit or fit_problems(row):  # each further pass needs a larger M(W): it ends
+            return row, lines, {"probe": facts, "probe_lines": probe_lines, "probe_M": limit, "row": probe}
+        probe, probe_lines = row, lines
 
 
 def limit_problems(row, lines, model, label):
@@ -1207,16 +1199,9 @@ def main():
                     mature["growth_control"] = {key: framed.get(key) for key in ("F", "governance", "governance_parts")}
                 if framed.get("governance") is not None:
                     errors += [f"mature/{model}: {e}" for e in frame_problems(framed, model)]
-                # (г) The same profile with its memory over this frame's M(W) loses the guarantee: refused for its size, by
-                # its numbers (r6), or its work moved to a source (r11); any other refusal stops the lane (exit 2). The
-                # control grows from the mature profile's own measured frame and lines, never the probe's: the probe's
-                # smaller profile holds a fuller Body Map, a smaller M(W) than the yielded frame the control seeds
-                # (11.12: both controls fit whole, Qwen 23 585 under its own M(W) 24 187); a mature profile that
-                # measured nothing falls back to the probe. The band keeps its probe: its margin is the round's own
-                # lines, not a frame's.
-                overflow = at_limit("overflow", model, over=OVERFLOW_MARGIN, probe=probe,
-                                    baseline=mature if mature.get("F") is not None
-                                    and mature.get("memory_outline") is not None else None)[0]
+                # (г) The same profile with its memory over M(W) loses the guarantee: refused for its size, by its numbers
+                # (r6), or its work moved to a source (r11); any other refusal stops the lane (exit 2).
+                overflow = at_limit("overflow", model, over=OVERFLOW_MARGIN, probe=probe)[0]
                 problems = fit_problems(overflow)
                 if args.negative_control == "overflow":
                     errors += [f"overflow/{model}: {e}" for e in problems]
