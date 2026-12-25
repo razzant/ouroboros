@@ -14,6 +14,7 @@ import logging
 from dataclasses import asdict
 from typing import Any, Callable, List, Mapping, Optional
 
+from ouroboros.review_execution_projection import read_by_light
 from ouroboros.triad_review import (
     default_output_contract, parse_review_findings, parse_seat_answer, request_output_shape, uncounted_row,
 )
@@ -743,8 +744,10 @@ def retain_collected_outcome(root, request, slot, actor, *, transcript="", trans
 
 
 def unvoted_output(actor, message):
-    """#3813: the one owner of which masked words a seat that voted nothing carries to its room, from the message its
-    durable producer receipt kept and never written back into that receipt: a stopped run's partial output
+    """#3813: the one owner of which masked words of its own a seat carries to its room, from the message its
+    durable producer receipt kept and never written back into that receipt. A seat whose verdict the Light model read
+    from a story keeps that story as its answer, Light's reading (the receipt's ``content``) after it: the saved outcome
+    is what votes, and whoever opens the answer can compare the two. A seat that voted nothing carries a stopped run's partial output
     (``stopped_partial``), or both texts of a pair read without a combined verdict (``paired_output``: its final and
     its earlier answer, each masked whole or as its named gap, whatever method left it without one). While the
     earlier answer is still owed, the pair shows nothing yet; a final blocker's pair (``paired_final_blocker``) rides
@@ -754,6 +757,13 @@ def unvoted_output(actor, message):
     stopped_partial(actor, message)
     usage, earlier = actor.usage, message.get("earlier_assistant_output")
     attested = isinstance(earlier, dict) and bool({"text", "unavailable"} & set(earlier)) and earlier.get("retry") != "transient"
+    if usage.get("verdict_method") == "light_model_extraction" and actor.outcome:
+        from ouroboros.review_records import unvoted_words
+
+        story = str(message.get("session_transcript") or message.get("native_transcript") or "")
+        if told := unvoted_words({"paired_output": {"final": {"text": story}, "earlier": earlier if attested else {}}}):
+            actor.raw_text = redact_projection(
+                f"{told}\n\nThe Light model read it as:\n\n```json\n{message.get('content') or ''}\n```").value
     unvoted_pair = actor.status == "empty" or (usage.get("verdict_method") == "paired_final_blocker"
                                                and actor.status not in {"error", "not_dispatched"})
     if unvoted_pair and attested and not usage.get("earlier_answer_read_pending"):
@@ -833,9 +843,11 @@ def room_seat_words(seat: dict[str, Any], saved: Optional[dict] = None) -> str:
         answers = parse_seat_answer({**seat, "text": raw}, parts).answers if parts else None
     if not any(answer.get("status") == "responded" for answer in (answers or {}).values()):  # no paid reading forms one here
         return "answered without a verdict read here; its full answer is in the retained source"
+    read = "; read by the Light model from its story" if read_by_light(
+        saved or {"effective": usage, "status": "responded"}) else ""
     return "; ".join(f"{part} {answer.get('verdict') or answer.get('status')}"
                      + (f" ({answer['critical']} critical)" if answer.get("critical") else "")
-                     for part, answer in answers.items()) + (f"; {kept}" if paired and kept else "")  # a final blocker's pair
+                     for part, answer in answers.items()) + read + (f"; {kept}" if paired and kept else "")  # a final blocker's pair
 
 
 def uncounted_said(seat: Any, words: str) -> str:
