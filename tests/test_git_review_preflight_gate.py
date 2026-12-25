@@ -878,6 +878,7 @@ def test_a_clean_staged_version_passes_the_syntax_check_over_a_broken_file_on_di
     calls = []
     _suite(monkeypatch, calls)
     _stage_marker(_make_agent_repo(candidate.repo_dir))
+    subprocess.run(["git", "commit", "-qm", "the body"], cwd=candidate.repo_dir, check=True)  # its marker is no new module
     (candidate.repo_dir / "change.py").write_text("value = 1\n")
     subprocess.run(["git", "add", "change.py"], cwd=candidate.repo_dir, check=True)
     (candidate.repo_dir / "change.py").write_text("value = (\n")
