@@ -524,6 +524,42 @@ def test_a_local_server_is_the_built_in_model_or_the_persons_own_address(target,
     assert not private_host("http://100.100.10.20:8080/v1") and not private_host("https://gpu-box.tail1234.ts.net/v1")
 
 
+@pytest.mark.parametrize("address", ["http://litellm:4000/v1", "http://127.0.0.1:4000/v1", "http://100.101.2.3:4000/v1"])
+def test_claude_behind_the_persons_own_gateway_keeps_the_marks_it_caches_by(monkeypatch, data_root, address):
+    """LiteLLM at home passing on to Claude was taken for a model of this computer: the system text went as one string
+    and the newest tool result without its mark, so every round of a work paid for the whole conversation anew. A Claude
+    model gets there what it gets at a public address. Another model, and one that only carries the name on a server that
+    stated itself llama.cpp, keep the local copy: their templates may print the first part of a list alone."""
+    from ouroboros import llm_ollama_guard, llm_routing
+    from ouroboros.context_fit import seal_task_transcript
+
+    marked = {"cache_control": {"type": "ephemeral"}}
+    rows = [{"role": "system", "content": [{"type": "text", "text": "governance " * 3000, **marked},
+                                           {"type": "text", "text": "## This room\n\nrow"}], STABLE_PREFIX_BLOCKS_KEY: 1},
+            {"role": "user", "content": "task"}, {"role": "assistant", "content": "", "tool_calls": [CALL]},
+            {"role": "tool", "tool_call_id": CALL["id"], "name": "get_value", "content": "42 " * 9000}]
+    seal_task_transcript(rows)
+
+    def sent(model, base_url):
+        settings = {"OPENAI_COMPATIBLE_BASE_URL": base_url, "OPENAI_COMPATIBLE_API_KEY": "test-only"}
+        target = llm_routing.resolve_target(f"openai-compatible::{model}", settings=settings)
+        target["requested_reasoning_effort"] = "medium"
+        return target, LLMClient(api_key="unused")._build_remote_kwargs(
+            target, copy.deepcopy(rows), "medium", 1024, "auto", None, copy.deepcopy(TOOLS))["messages"]
+
+    def marks(messages):
+        return [row["role"] for row in messages if isinstance(row["content"], list) for part in row["content"]
+                if "cache_control" in part]
+
+    public = sent("claude-sonnet-5", "https://llm.example.com/v1")[1]
+    target, home = sent("claude-sonnet-5", address)
+    assert home == public and marks(home) == ["system", "tool"]
+    local = sent("qwen3.5-9b", address)[1]
+    assert isinstance(local[0]["content"], str) and "tool" not in marks(local)
+    llm_ollama_guard.note_check(target, "llama.cpp")
+    assert [row["content"] for row in sent("claude-sonnet-5", address)[1]] == [row["content"] for row in local]
+
+
 def test_the_persons_own_server_is_sent_one_string_when_nothing_moves():
     """A review or safety prompt declares no stable prefix (``review_helpers.cached_prompt_blocks``), so nothing moves
     into a notice; the person's own server is still sent its blocks as one string, with their ranges, the mark the
