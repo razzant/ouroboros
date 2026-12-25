@@ -17,6 +17,9 @@
  * Shift+Tab wrap inside it, never reaching what lies under the scrim. The page's notices wait behind it (toast.js), so
  * what a Pin or a tier answers while it stays open is said in it (`modalNotice(handle.el, page)`, named at the press) and
  * leaves with it; the desktop's floating sheet is not modal and its answers stay the page's.
+ *
+ * All of that is the sheet's own (`openSheet`), whatever it lists: what waits for the owner opens in one too
+ * (main_waiting.js).
  */
 import { routeKey, routeSource, settingsPlanSource } from './chat_model_routes.js';
 import { translateNow } from './i18n.js';
@@ -39,32 +42,12 @@ export function closeModelSheet({ within = null } = {}) {
  * `anchor` is what it stands by (the composer row, a card's fact), `label` its accessible name, `head` an optional
  * node above the field, `list` the options of createModelList (minus its field and element), `tier` the strip's
  * `{ onChoose(tier), view(), mainRoute() }` (`view()` returns the strip's paint; `mainRoute()` names the route using
- * Main's pin, if any, so this sheet can ask for that exact binding), null for a sheet without one.
- * `stack()` says whether the layout is the phone's, `coarse()` whether a finger opened it, `place(sheet, anchor)` binds
- * its position (bindPopoverPosition). `onClose()` follows its close. Returns `{ el, input, paint, reposition, close }`.
+ * Main's pin, if any, so this sheet can ask for that exact binding), null for a sheet without one. The rest are the
+ * sheet's own (`openSheet`), whose handle comes back with `{ input, paint }`.
  */
-export function openModelSheet({ anchor, label = 'Model', head = null, list, tier = null, stack = () => false,
-    coarse = () => false, place, onClose = () => {}, returnFocus = null, doc = globalThis.document }) {
-    current?.close({ focus: false });
+export function openModelSheet({ label = 'Model', head = null, list, tier = null, coarse = () => false,
+    onClose = () => {}, doc = globalThis.document, ...own }) {
     const id = `model-sheet-${++serial}`;
-    const sheet = doc.createElement('div');
-    sheet.className = 'ui-popup model-sheet';
-    sheet.setAttribute('role', 'dialog');
-    sheet.setAttribute('aria-label', label);
-    const bottom = Boolean(stack());
-    let scrim = null;
-    if (bottom) {
-        sheet.dataset.sheet = 'bottom';
-        sheet.setAttribute('aria-modal', 'true');
-        scrim = doc.createElement('div');
-        scrim.className = 'model-sheet-scrim';
-        scrim.setAttribute('aria-hidden', 'true');
-        const grab = doc.createElement('span');
-        grab.className = 'model-sheet-grab';
-        grab.setAttribute('aria-hidden', 'true');
-        sheet.append(grab);
-    }
-    if (head) sheet.append(head);
     const { label: field, input } = modelSearchField(doc, `${id}-list`);
     // Under the field, its help: any model ID the source supports can be typed (the chooser's one sentence).
     const help = doc.createElement('span');
@@ -75,15 +58,9 @@ export function openModelSheet({ anchor, label = 'Model', head = null, list, tie
     const grid = doc.createElement('div');
     grid.className = 'model-sheet-list';
     grid.id = `${id}-list`;
+    let sheet = null;
     const strip = tier ? createTierStrip({ doc, id: `${id}-tier`, onChoose: (choice) => tier.onChoose(choice),
-        onFocusLost: () => (bottom && coarse() ? sheet : input).focus({ preventScroll: true }) }) : null;
-    sheet.append(field, help, grid, ...(strip ? [strip.el] : []));
-    if (scrim) doc.body.append(scrim);
-    doc.body.append(sheet);
-
-    let closed = false;
-    let position = null;
-    let disposeFocus = null;
+        onFocusLost: () => (sheet.bottom && coarse() ? sheet.el : input).focus({ preventScroll: true }) }) : null;
     let askedPin = '';
     let askedSettings = false;
     let settingsRead = null;
@@ -97,7 +74,7 @@ export function openModelSheet({ anchor, label = 'Model', head = null, list, tie
         if (!reading || reading === settingsRead) return;
         settingsRead = reading;
         void reading.then(() => {
-            if (closed || settingsRead !== reading) return;
+            if (!sheet.isOpen() || settingsRead !== reading) return;
             settingsRead = null;
             const index = list.store.index();
             const missed = [...plansWhileReading].some((id) => visiblePlans.has(id) && omitsPlan(index, id));
@@ -137,14 +114,57 @@ export function openModelSheet({ anchor, label = 'Model', head = null, list, tie
         readSettings();
     }
     const rows = createModelList({ ...list, el: grid, input, id,
-        onLeave: ({ focus }) => close({ focus }), onPaint: () => position?.reposition() });
+        onLeave: ({ focus }) => sheet.close({ focus }), onPaint: () => sheet?.reposition() });
     const paint = () => {
-        if (closed) return;
+        if (sheet && !sheet.isOpen()) return;
         readBindings();
         rows.paint();
         strip?.paint(tier.view());
-        position?.reposition();
+        sheet?.reposition();
     };
+    sheet = openSheet({ ...own, label, coarse, doc, paint, start: () => input,
+        parts: [head, field, help, grid, strip?.el].filter(Boolean),
+        onClose: () => {
+            rows.destroy();
+            strip?.destroy();
+            onClose();
+        } });
+    return Object.assign(sheet, { input, paint });
+}
+
+/**
+ * The sheet itself. `anchor` is what it stands by, `label` its accessible name, `name` a class of its own, `parts` its
+ * nodes from the top; `paint()` writes their words before it is measured and `start()` names what a keyboard or a mouse
+ * starts on. `stack()` says whether the layout is the phone's, `coarse()` whether a finger opened it, `place(sheet,
+ * anchor)` binds its position (bindPopoverPosition). `onClose()` follows its close. Returns `{ el, anchor, bottom,
+ * reposition, isOpen, close }`.
+ */
+export function openSheet({ anchor, label, name = '', parts, paint = () => {}, start, stack = () => false,
+    coarse = () => false, place, onClose = () => {}, returnFocus = null, doc = globalThis.document }) {
+    current?.close({ focus: false });
+    const sheet = doc.createElement('div');
+    sheet.className = `ui-popup model-sheet ${name}`.trim();
+    sheet.setAttribute('role', 'dialog');
+    sheet.setAttribute('aria-label', label);
+    const bottom = Boolean(stack());
+    let scrim = null;
+    if (bottom) {
+        sheet.dataset.sheet = 'bottom';
+        sheet.setAttribute('aria-modal', 'true');
+        scrim = doc.createElement('div');
+        scrim.className = 'model-sheet-scrim';
+        scrim.setAttribute('aria-hidden', 'true');
+        const grab = doc.createElement('span');
+        grab.className = 'model-sheet-grab';
+        grab.setAttribute('aria-hidden', 'true');
+        sheet.append(grab);
+    }
+    sheet.append(...parts);
+    if (scrim) doc.body.append(scrim);
+    doc.body.append(sheet);
+    let closed = false;
+    let position = null;
+    let disposeFocus = null;
 
     // A press outside closes it (the anchor's own press is its caller's: it toggles); Escape from anywhere closes it
     // (inside, the field's Escape comes first); focus leaving for the page closes it. The scrim is the sheet's own:
@@ -174,8 +194,6 @@ export function openModelSheet({ anchor, label = 'Model', head = null, list, tie
         scrim?.removeEventListener('click', onScrim);
         position?.destroy?.();
         disposeFocus?.({ restoreFocus: false });  // the focus goes back below, once, as it does for the floating sheet
-        rows.destroy();
-        strip?.destroy();
         disposeNotices(sheet);
         sheet.remove();
         scrim?.remove();
@@ -184,7 +202,7 @@ export function openModelSheet({ anchor, label = 'Model', head = null, list, tie
         if (focus && returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
     }
     const handle = {
-        el: sheet, input, paint, close, anchor,
+        el: sheet, anchor, bottom, close,
         reposition: () => position?.reposition(),
         isOpen: () => !closed,
     };
@@ -196,10 +214,10 @@ export function openModelSheet({ anchor, label = 'Model', head = null, list, tie
     doc.addEventListener('keydown', onPageKey);
     sheet.addEventListener('focusout', onFocusOut);
     scrim?.addEventListener('click', onScrim);
-    // Under a finger opening raises no keyboard: the field takes focus on its own press. A keyboard or a mouse starts
-    // in the field. The bottom sheet traps Tab; a finger's sheet starts on itself, so the focus is already inside.
+    // Under a finger opening raises no keyboard: a field takes focus on its own press. A keyboard or a mouse starts
+    // in it. The bottom sheet traps Tab; a finger's sheet starts on itself, so the focus is already inside.
     const finger = Boolean(coarse());
-    if (bottom) disposeFocus = bindDialogFocus(sheet, { initialFocus: finger ? sheet : input, returnFocus: null });
-    else if (!finger) input.focus({ preventScroll: true });
+    if (bottom) disposeFocus = bindDialogFocus(sheet, { initialFocus: finger ? sheet : start(), returnFocus: null });
+    else if (!finger) start()?.focus({ preventScroll: true });
     return handle;
 }
