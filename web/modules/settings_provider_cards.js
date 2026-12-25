@@ -406,6 +406,7 @@ export function connectionRowHtml(card, row = {}) {
                 <div class="connection-note" data-connection-launch hidden></div>
                 <div class="connection-note" data-connection-fixed-fields hidden></div>
                 ${card.profile && card.note ? `<div class="connection-note" data-connection-profile-note>${card.note}</div>` : ''}
+                ${card.more ? `<div class="connection-note">${card.testNote}</div>${card.more}` : ''}
             </div>
         </div>`;
 }

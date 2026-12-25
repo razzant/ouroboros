@@ -162,6 +162,24 @@ def test_reposting_the_masked_rows_keeps_the_saved_key(settings_client):
     assert "connection_references" not in response.json()
 
 
+def test_renaming_a_compatible_key_keeps_the_pasted_key_not_its_mask(settings_client):
+    from ouroboros.hopscotch import BASE_URL, PROFILE
+
+    client, on_disk, _ = settings_client
+    row = {"kind": "openai-compatible", "base_url": BASE_URL}
+    rows = [{**row, "name": "team", "profile": PROFILE, "api_key": "  fixture-key-for-profile  "},
+            {**row, "name": "short", "api_key": "fixture8 "}, {**row, "name": "blank", "api_key": "   "},
+            {**row, "name": "unset", "profile": PROFILE, "api_key": "   "}]
+    assert client.post("/api/settings", json={CONNECTIONS_KEY: rows}).status_code == 200
+    editable = client.get("/api/settings").json()[CONNECTIONS_KEY]
+    # A blank-filled manual key keeps its old round trip; Hopscotch displays it as unset.
+    assert [key["api_key"] for key in editable] == ["fixture-...", "***", "***", ""]
+    editable[0]["label"] = "Studio"
+    assert client.post("/api/settings", json={CONNECTIONS_KEY: editable}).status_code == 200
+    *kept, unset = on_disk[CONNECTIONS_KEY]
+    assert kept == [{**rows[0], "label": "Studio"}, *rows[1:3]] and not unset["api_key"].strip()
+
+
 def test_a_malformed_row_is_refused_before_anything_is_saved(settings_client):
     client, on_disk, saved = settings_client
     response = client.post("/api/settings", json={CONNECTIONS_KEY: [{"kind": "openrouter", "name": "Bad Name"}]})
@@ -258,6 +276,80 @@ def test_provider_test_reaches_the_named_connection_with_its_draft(monkeypatch):
     assert saved[CONNECTIONS_KEY][0]["enabled"] is False  # nothing is saved
 
 
+@pytest.mark.parametrize("kind", ["openai-compatible", "openrouter"])
+def test_wizard_test_refuses_a_changed_connection_list_before_dispatch(tmp_path, monkeypatch, kind):
+    from ouroboros import config
+    from ouroboros.gateway import owner_settings
+    from ouroboros.gateway.onboarding_host import api_onboarding_bootstrap
+    from ouroboros.hopscotch import BASE_URL, PROFILE
+
+    row = {"kind": kind, "name": "team", "label": "Original team", "api_key": "fixture-first-key"}
+    model = "z-ai/glm-5.3"
+    if kind == "openai-compatible":
+        row.update(base_url=BASE_URL, profile=PROFILE)
+        model = f"{kind}@team::{model}"
+    settings = {CONNECTIONS_KEY: [row], "OUROBOROS_MODEL": model}
+    settings_path = tmp_path / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_PATH", settings_path)
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    path = "/api/providers/test"
+    app = Starlette(routes=[Route("/api/onboarding/bootstrap", api_onboarding_bootstrap),
+                            Route(path, models_api.api_provider_test, methods=["POST"])])
+    app.state.drive_root = tmp_path
+    sends = []
+
+    def probe(self, selected, *, settings):
+        target = self._resolve_remote_target(selected, settings=settings)
+        sends.append((target["connection"], target["api_key"]))
+        return {"ok": True}
+
+    monkeypatch.setattr(LLMClient, "probe_provider_readiness", probe)
+    monkeypatch.setattr(models_api, "_discover_provider_test_model", lambda *_: pytest.fail("unexpected provider discovery"))
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+    with TestClient(app) as client:
+        def bootstrap():
+            response = client.get("/api/onboarding/bootstrap")
+            assert response.status_code == 200
+            return response.json()["bootstrap"]["initialState"]
+
+        def test_key(view, **changes):
+            return client.post(path, json={"provider_id": kind, "connection": row["name"],
+                                           "connections_if_unchanged": view["connections_if_unchanged"], "overrides": changes})
+
+        def assert_sent(reply, key):
+            assert reply.status_code == 200 and reply.json() == {"ok": True}
+            assert sends == [(row["name"], key)]
+            sends.clear()
+
+        old = bootstrap()
+        assert old["connections"][0]["label"] == "Original team"
+        assert old["connections"][0]["api_key"] != row["api_key"]
+        assert_sent(test_key(old), row["api_key"])
+
+        changed = {**row, "label": "Different team", "api_key": "fixture-replaced-key"}
+        disk = json.dumps({**settings, CONNECTIONS_KEY: [changed]})
+        settings_path.write_text(disk, encoding="utf-8")
+        stale = test_key(old)
+        assert (stale.status_code, stale.json().get("code"), sends) == (409, "launch_rows_changed", [])
+        assert "Reload setup" in stale.json()["error"]
+        assert test_key(old, api_key="fixture-typed-replacement").status_code == 409 and not sends
+
+        fresh = bootstrap()
+        assert fresh["connections"][0]["label"] == changed["label"]
+        read = owner_settings.settings_read_view
+        reads = []
+
+        def counted_read(**kwargs):
+            reads.append(kwargs)
+            return read(**kwargs)
+
+        monkeypatch.setattr(owner_settings, "settings_read_view", counted_read)
+        assert_sent(test_key(fresh), changed["api_key"])
+        assert_sent(test_key(fresh, api_key="fixture-typed-replacement"), "fixture-typed-replacement")
+        assert reads == [{"strict": True}] * 2
+        assert settings_path.read_text(encoding="utf-8") == disk  # Test never saves the typed key
+
+
 @pytest.mark.parametrize("payload,fragment", [
     ({"provider_id": "openrouter", "connection": "Bad Name"}, "connection must be"),
     ({"provider_id": "openrouter", "connection": "byok", "overrides": {"OPENROUTER_API_KEY": "k"}},
@@ -288,7 +380,8 @@ def test_wizard_model_discovery_restores_only_the_selected_connection_secret(mon
     from types import SimpleNamespace
     from ouroboros.gateway.secret_rows import mask_connections
     rows = [{"kind": "openai-compatible", "name": name, "base_url": "http://localhost:41001/v1",
-             "api_key": f"fixture-{name}-key"} for name in ("alpha", "beta")]
+             "api_key": f" fixture-{name}-key "} for name in ("alpha", "beta")]
+    saved = copy.deepcopy(rows)
     monkeypatch.setattr(models_api, "load_settings", lambda: {CONNECTIONS_KEY: rows})
     sent = []
 
@@ -305,6 +398,7 @@ def test_wizard_model_discovery_restores_only_the_selected_connection_secret(mon
         assert json.loads(response.body) == {"models": ["same-model"]}
     assert sent == [("fixture-beta-key", "http://localhost:41001/v1"),
                     ("", "http://localhost:41001/v1"), ("x", "http://localhost:41001/v1"), ("", "http://localhost:41001/v1")]
+    assert rows == saved
 
 
 @pytest.mark.parametrize("saved, key, expected", [

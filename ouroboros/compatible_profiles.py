@@ -3,11 +3,17 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from ouroboros import kimi_code, kimi_payg, qwencloud
+from ouroboros import hopscotch, kimi_code, kimi_payg, qwencloud
 
 KIND = "openai-compatible"
 _ADDRESSES = {qwencloud.PROFILE: qwencloud.qwencloud_address, kimi_code.PROFILE: kimi_code.kimi_code_address,
-              kimi_payg.PROFILE: kimi_payg.kimi_payg_address}
+              kimi_payg.PROFILE: kimi_payg.kimi_payg_address, hopscotch.PROFILE: hopscotch.hopscotch_address}
+_ADDRESS_ERRORS = {
+    qwencloud.PROFILE: qwencloud.invalid_address_message(),
+    kimi_code.PROFILE: f"Kimi Code needs its membership Base URL, {kimi_code.BASE_URL}",
+    kimi_payg.PROFILE: f"Kimi Open Platform needs its pay-as-you-go Base URL, {kimi_payg.BASE_URL}",
+    hopscotch.PROFILE: f"Hopscotch needs its own Base URL, {hopscotch.BASE_URL}",
+}
 
 
 def profile_error(word: object) -> str:
@@ -35,9 +41,7 @@ def row_error(row: Mapping) -> str:
         return error
     profile = profile_of(row)
     if profile and not profile_address(profile, row.get("base_url")):
-        return (qwencloud.invalid_address_message() if profile == qwencloud.PROFILE
-                else f"Kimi Open Platform needs its pay-as-you-go Base URL, {kimi_payg.BASE_URL}" if profile == kimi_payg.PROFILE
-                else f"Kimi Code needs its membership Base URL, {kimi_code.BASE_URL}")
+        return _ADDRESS_ERRORS[profile]
     return ""
 
 
