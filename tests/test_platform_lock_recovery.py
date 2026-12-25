@@ -47,6 +47,24 @@ def test_unproven_or_unrequested_owner_recovery_keeps_age_grace(tmp_path, monkey
     platform.release_exclusive_file_lock(lock, fd)
 
 
+@pytest.mark.parametrize("stamped, taken", [("another", True), ("its own", False), ("", False)])
+def test_a_number_that_lives_again_frees_the_lock_of_the_dead_one(tmp_path, monkeypatch, stamped, taken):
+    """Where the kernel proves nothing (Windows' stamp, a volume without its locks) a settings lock left by a hard death
+    was never freed while its number belonged to another program. A living writer still keeps its own."""
+    monkeypatch.setattr(platform, "kernel_file_locks_enforced", lambda path: False)
+    path = tmp_path / "settings.lock"
+    held = platform.acquire_exclusive_file_lock(path, timeout_sec=0, owner_aware_stale=True)
+    stamp = path.read_bytes()
+    number, birth, _written = stamp.split()
+    assert number == b"pid=%d" % os.getpid() and birth.startswith(b"birth=") and len(birth) > 6
+    other = birth[:-1] + (b"1" if birth.endswith(b"0") else b"0")
+    path.write_bytes(stamp.replace(birth, {"another": other, "its own": birth, "": b"by=an-earlier-version"}[stamped]))
+    fd = platform.acquire_exclusive_file_lock(path, timeout_sec=0, stale_sec=0, owner_aware_stale=True)
+    assert (fd is not None) is taken
+    for owned in (held, fd):
+        platform.release_exclusive_file_lock(path, owned)
+
+
 def test_fresh_lock_of_reaped_process_is_recovered_within_caller_budget(tmp_path):
     child = subprocess.Popen([sys.executable, "-c", "pass"])
     child.wait(timeout=10)

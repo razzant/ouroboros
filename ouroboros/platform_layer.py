@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import logging
 import os
 import pathlib
@@ -284,6 +285,21 @@ def kernel_file_locks_enforced(lock_path: pathlib.Path, *, known: Optional[tuple
     return tier is not False
 
 
+@functools.lru_cache(maxsize=1)
+def _own_birth(pid: int) -> bytes:
+    from ouroboros.process_identity import process_kernel_birth
+
+    return (process_kernel_birth(pid) or "").encode("ascii")
+
+
+def _born_apart(pid: int, fields: List[bytes]) -> bool:
+    """Whether the living process of a stamp's number is proved another than the one that wrote it (``birth=``)."""
+    from ouroboros.process_identity import different_birth, process_kernel_birth
+
+    born = next((field[6:].decode("ascii", "replace") for field in fields if field.startswith(b"birth=")), "")
+    return bool(born) and different_birth(process_kernel_birth(pid) or "", born)
+
+
 def acquire_exclusive_file_lock(
     lock_path: pathlib.Path,
     *,
@@ -315,6 +331,8 @@ def acquire_exclusive_file_lock(
         try:
             fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o644)
             stamp = (metadata or f"pid={os.getpid()} ts={time.time()}\n").encode("utf-8")
+            if owner_aware_stale and not mark_owner:  # no marker here: a number that lives again is told by its birth
+                stamp = re.sub(rb"^pid=\d+", lambda own: own[0] + b" birth=" + _own_birth(os.getpid()), stamp)
             mark_slot = stamp.partition(b"\n")[0].find(b" ") + 1 if mark_owner and stamp.startswith(b"pid=") else 0
             if mark_slot:  # the marker rides as the stamp's second token (legacy readers skip it)
                 stamp = stamp[:mark_slot] + b"ouroboros_flock=... " + stamp[mark_slot:]  # placeholder, never won
@@ -375,8 +393,8 @@ def acquire_exclusive_file_lock(
                     owner_pid = ([int(f[4:]) for f in fields if f.startswith(b"pid=") and f[4:].isdigit()] or [0])[-1]
                     stale = (time.time() - judged[2] / 1e9) > stale_sec
                     if owner_aware_stale and owner_pid > 0:
-                        stale = (mark_owner and fields[1:2] == [_POSIX_LOCK_WON]
-                                 or not pid_is_alive(owner_pid))  # still needs the same-inode flock below
+                        stale = (mark_owner and fields[1:2] == [_POSIX_LOCK_WON] or not pid_is_alive(owner_pid)
+                                 or _born_apart(owner_pid, fields))  # still needs the same-inode flock below
                     if stale and enforced:
                         try:
                             file_lock_exclusive_nb(probe)
