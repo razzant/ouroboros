@@ -670,15 +670,16 @@ def _open_jsonl_append(path: pathlib.Path) -> int | io.FileIO:
 
 
 def _blank_half_row(path: pathlib.Path, fd: int, start: int, data: bytes) -> None:
-    """Overwrite with spaces the part of ``data`` a failed append left at ``start``: over half a row a strict reader refuses
+    """Make a blank line of the part of ``data`` a failed append left at ``start``: over half a row a strict reader refuses
     the whole file from then on, a blank line every reader skips. Nothing else changes, not even the file's length: no other
     writer's row and no reader's place is touched. A row that lacks only its line end is whole, and stays."""
-    with contextlib.suppress(OSError), path.open("r+b", buffering=0) as stream:
+    with contextlib.suppress(OSError), path.open("r+b") as stream:
         landed = os.lseek(fd, 0, os.SEEK_CUR) - start  # an append leaves the descriptor behind its own last byte
         stream.seek(start)
-        if 0 < landed < len(data) - 1 and stream.read(landed) == data[:landed]:
+        if (0 < landed < len(data) - 1 and os.path.samestat(os.fstat(fd), os.fstat(stream.fileno()))  # not replaced since
+                and stream.read(landed) == data[:landed]):
             stream.seek(start)
-            stream.write(_re.sub(rb"[^\n]", b" ", data[:landed]))
+            stream.write(_re.sub(rb"[^\n]", b" ", data[:landed - 1]) + b"\n")
 
 
 def append_jsonl(
