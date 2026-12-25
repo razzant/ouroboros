@@ -360,11 +360,20 @@ def test_a_look_reads_each_row_written_since_once(root, monkeypatch):
             task_results.write_task_result(root, name, "completed", result="answered")
         assert maintenance.due(root, lane=drive_pass.LANE) == []
     assert read == [["one", "two"], ["three"]]
-    (root / "task_drives" / "worked").mkdir()  # nobody published it: the moved folder asks for a pass by itself
+    (root / "task_drives" / "one").mkdir()
+    assert maintenance.due(root, lane=drive_pass.LANE) == ["drive_settlement"], "a folder of a work already looked at"
+    (root / "task_drives" / "worked").mkdir()
+    task_results.write_task_result(root, "worked", "running")
     drive_pass.run_pass(root)
     drive_pass.run_pass(root)
+    task_results.write_task_result(root, "four", "completed", result="answered")
+    assert maintenance.due(root, lane=drive_pass.LANE) == [], "one is young, the other works"
     task_results.write_task_result(root, "worked", "completed", result="done")
-    assert maintenance.due(root, lane=drive_pass.LANE) == ["drive_settlement"] == maintenance.due(root, lane=drive_pass.LANE)
+    for _look in range(2):
+        assert maintenance.due(root, lane=drive_pass.LANE) == ["drive_settlement"], "found again until a pass has been there"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("ouroboros.task_store.DRIVE_RETENTION_BATCH", 1)
+        assert maintenance.due(root, lane=drive_pass.LANE) == ["drive_settlement"], "counted from the pass on record"
 
 
 def test_every_job_run_by_hand_leaves_the_pass_to_the_process_that_can_prove_a_work_dead(root, monkeypatch):

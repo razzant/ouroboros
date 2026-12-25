@@ -75,7 +75,7 @@ def layout_at_rest(parent: pathlib.Path, base: pathlib.Path, rest: Dict[str, Any
     recorded, terminal = rest["basis"], int(basis["terminal"] or 0)
     known, looked = _LOOKED.get(str(base), (None, 0))
     since = looked if known == recorded else recorded["terminal"]
-    if (not 0 <= terminal - recorded["terminal"] <= DRIVE_RETENTION_BATCH
+    if (not since <= terminal <= recorded["terminal"] + DRIVE_RETENTION_BATCH
             or terminal > since and _changed_drives(base, parent, since)):
         return False
     _LOOKED[str(base)] = (recorded, terminal)
