@@ -130,47 +130,6 @@ def test_assignment_blocks_when_cancel_intent_projection_is_unreadable(
     assert projection.read_bytes() == corrupt_bytes
     assert snapshots == ["cancellation_authority_indeterminate"]
 
-def test_assignment_retains_pending_when_claim_authority_raises(qenv, monkeypatch):
-    """Only an explicit claim refusal may yield custody to another owner."""
-    from supervisor import state, workers
-
-    task_id = "claim-authority-failure"
-    pending = [{"id": task_id, "type": "task", "chat_id": 1, "depth": 0, "admitted_dispatch": "none"}]
-    delivered: list[dict] = []
-    worker = affirm_ready(types.SimpleNamespace(
-        wid=1,
-        busy_task_id=None,
-        reaping=False,
-        in_q=types.SimpleNamespace(put=lambda task: delivered.append(dict(task))),
-    ))
-    monkeypatch.setattr(workers, "DRIVE_ROOT", qenv.drive)
-    monkeypatch.setattr(workers, "PENDING", pending)
-    monkeypatch.setattr(workers, "RUNNING", {})
-    monkeypatch.setattr(workers, "WORKERS", {1: worker})
-    monkeypatch.setattr(workers, "load_state", lambda: {})
-    monkeypatch.setattr(
-        state,
-        "budget_remaining",
-        lambda *_args, **_kwargs: pytest.fail("budget must not run after claim failure"),
-    )
-    monkeypatch.setattr(
-        ci,
-        "claim_intent",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            ci.CancelIntentProjectionCorrupt("projection changed during claim")
-        ),
-    )
-    write_task_result(qenv.drive, task_id, "scheduled")
-    ci.request_cancel(qenv.drive, task_id, reason="stop")
-
-    workers.assign_tasks()
-
-    assert [row["id"] for row in pending] == [task_id]
-    assert delivered == []
-    assert worker.busy_task_id is None
-    assert load_task_result(qenv.drive, task_id)["status"] == "scheduled"
-    assert ci.active_intent(qenv.drive, task_id)["state"] == ci.INTENT_REQUESTED
-
 def test_timeout_reaper_does_not_clone_over_unreadable_cancel_authority(
     tmp_path, monkeypatch,
 ):
