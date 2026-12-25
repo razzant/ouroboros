@@ -3325,6 +3325,27 @@ test('a box the reader scrolls stays where it is drawn when what lies outside it
     assert.deepEqual(writes, [120], 'once');
 });
 
+test('a box the reader scrolled, hidden just before the feed is moved, has no place: nothing is taken back for its empty box', t => {
+    // A disclosure closed over a scrolled block of text: the block stays in the page with no box, its rectangle all zero at
+    // the page's origin. Measured as the bookmark, that would draw the feed down by where the block stood.
+    for (const how of ['PageUp', 'wheel']) {
+        const { writes, frame, line, content, tall, feed, feedHeard, key } = boxRoom(t);
+        feed.scrollTop -= 180; feedHeard.get('scroll')({ target: feed, timeStamp: 90 }); frame(); frame();
+        feedHeard.get('wheel')({ type: 'wheel', deltaY: 120, target: content, timeStamp: 100 });
+        line.scrollTop += 120; feedHeard.get('scroll')({ target: line, timeStamp: 101 });
+        for (let i = 0; i < GLIDE_FRAMES; i++) frame();
+        const at = tall.getBoundingClientRect().top;
+        assert.ok(line.getBoundingClientRect().top > 0, 'the box stands inside the band');
+        line.getBoundingClientRect = () => ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 });
+        line.getClientRects = () => [];
+        if (how === 'PageUp') key('PageUp'); else feedHeard.get('wheel')({ type: 'wheel', deltaY: -20, target: tall, timeStamp: 900 });
+        frame();
+        assert.deepEqual([writes, feed.style.drawn, tall.getBoundingClientRect().top], [[], 0, at], `${how}: nothing drawn`);
+        for (let i = 0; i < GLIDE_FRAMES; i++) frame();
+        assert.deepEqual([writes, feed.style.drawn, tall.getBoundingClientRect().top], [[], 0, at], `${how}: nor written`);
+    }
+});
+
 // A row read that a long press scales about its middle (style.css [data-row-press]: 0.985 held, 1.012 lifted under its
 // menu): drawn smaller or larger, laid out where it was. `reported`: the engine's computed
 // transform is there to read (getComputedStyle), as in every engine; without it the stub only draws the row scaled.

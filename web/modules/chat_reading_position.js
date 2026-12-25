@@ -169,7 +169,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     const unappliedShift = (anchor) => {
         if (typeof anchor?.shift === 'function') return anchor.shift();
         if (!anchor?.node?.getBoundingClientRect || !feed.getBoundingClientRect || !Number.isFinite(anchor.offset)
-            || anchor.node.isConnected === false) return 0;
+            || !drawn(anchor.node)) return 0;
         return flowTop(anchor.node) - anchor.offset;
     };
     // Ordinary geometry (a picture that loads, any part that grows or shrinks, whatever the part) is this owner's alone:
