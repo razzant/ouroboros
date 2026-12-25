@@ -151,7 +151,8 @@ for (const [name, flags, headline, notice] of cases) {
                     if (html.includes(`data-live-line-key="${key}"`)) renders.push(html);
                 };
                 timeline.listeners.get('click')[0]({ stopPropagation() {},
-                    target: { closest: selector => selector === '.chat-live-line.expandable' ? line : header } });
+                    target: { closest: selector => selector === '.chat-live-line.expandable' ? line
+                        : selector === '[data-live-line-read]' ? null : header } });
                 await new Promise(resolve => setImmediate(resolve));
                 assert.equal(reportReads, 1);
                 assert.match(renders.at(-1) || '', /Retained reference report\./);
