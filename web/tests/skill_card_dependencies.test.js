@@ -46,7 +46,24 @@ test('a port another program holds, or an earlier process still ending, leaves t
     assert.ok(card.includes('process 812') && card.includes('then start this skill again.') && !card.includes('data-skill-action="repair"'));
     const earlier = 'The process daemon that this skill started before had not ended yet. Turn the skill on again once it has.';
     assert.equal(installedSkillModel(off(earlier)).lockReason, '');
+    assert.ok(traysOf(renderInstalledSkillCard(off(earlier))).includes(earlier));
     assert.equal(installedSkillModel(off('skill \'demo\' load failure: ImportError: boom')).lockReason, 'Ask Ouroboros to fix it first.');
+});
+
+test('a refused start is said whole and in the page’s own words, however long the names in it are', () => {
+    const helpers = 'Google Chrome Helper (Renderer) (process 12345) and Google Chrome Helper (process 12346)';
+    const said = (load_error) => traysOf(renderInstalledSkillCard(onExtension({ enabled: false, load_error })));
+    const busy = said(`Port 4321 is in use by ${helpers}. Ouroboros can't tell whether it started that program, so it left it `
+        + 'running. Close it or ask Ouroboros in chat, then start this skill again. (companion \'daemon\' exited with code 1)');
+    assert.ok(busy.includes('Port 4321 is in use by Google Chrome Helper (Renderer) (process 12345), Google Chrome Helper (process 12346). '));
+    assert.ok(busy.includes('Close it or ask Ouroboros in chat, then start this skill again.') && !busy.includes('[truncated]'));
+    assert.match(busy, /skills-tray-note"><span data-i18n-authored>\(companion &#39;daemon&#39; exited with code 1\)</);
+    assert.doesNotMatch(busy, /data-i18n-authored>Port/, 'the page translates its own sentence');
+    for (const line of ['Port 80 can\'t be opened: Permission denied.', 'Port 80 was in use. Start this skill again.',
+        'Port 80 is in use by the skill other. Turn one of the two off.']) {
+        assert.ok(said(line).includes(line.replace('\'', '’')) && !said(line).includes('data-skill-action="repair"'), line);
+    }
+    assert.match(said('skill \'demo\' load failure: ImportError: boom'), /data-i18n-authored>skill/);
 });
 
 test('what a skill had started apart from itself is named on its card while it runs, and only then', () => {

@@ -681,6 +681,7 @@ def test_loader_rollback_keeps_unconfirmed_companion_until_death(tmp_path, monke
     from ouroboros.gateway.extensions import _build_extensions_index
     from tests._extension_loader_shared import _prepare_extension
     from tests._shared import clean_extension_runtime_state
+    from tests.test_companion_tree_stop import card_says
 
     init_server_process_pid()
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
@@ -730,8 +731,7 @@ def test_loader_rollback_keeps_unconfirmed_companion_until_death(tmp_path, monke
         if finale == "panic":
             row = listed()
             assert not row["enabled"] and not row["live_loaded"]
-            assert row["load_error"].startswith("The process daemon that this skill started before had not ended yet."), \
-                "the card keeps its switch by these words (skill_card_renderer.js)"
+            assert card_says(row["load_error"]), "the card keeps its switch by these words"
             assert row["retained_companions"] == {"daemon": "cost disclosure failed"}
             assert supervisor.panic_kill_all(request_only=True) == [{"pid": 20001, "requested": True}]
         spawned[0].exited.set()

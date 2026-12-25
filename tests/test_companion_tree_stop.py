@@ -6,9 +6,11 @@ there lives through every door and is named to the person instead.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import pathlib
+import re
 import shutil
 import socket
 import subprocess
@@ -433,7 +435,16 @@ def test_a_first_start_waits_for_the_end_of_what_an_earlier_server_left(helper, 
     helper.child()
 
 
-def test_the_port_sentence_is_whole_without_the_programs_name_and_fits_its_card(tmp_path, monkeypatch):
+def card_says(refusal: str) -> bool:
+    """Whether the skill's card knows this sentence of a refused start: it then says it whole, in the page's language, and
+    keeps the switch (``START_REFUSALS``, web/modules/skill_card_renderer.js)."""
+    source = (pathlib.Path(__file__).parents[1] / "web/modules/skill_card_renderer.js").read_text(encoding="utf-8")
+    phrases = re.findall(r"^    '(.+)',$", source.split("const START_REFUSALS = [")[1].split("].map(")[0], re.M)
+    assert len(phrases) == 5
+    return any(re.fullmatch(re.sub(r"\\{\w+\\}", ".+", re.escape(phrase.replace("’", "'"))), refusal) for phrase in phrases)
+
+
+def test_the_port_sentence_is_whole_without_the_programs_name_and_is_one_its_card_knows(tmp_path, monkeypatch):
     refusal = CompanionSupervisor(tmp_path)._port_refusal
     with socket.socket() as busy:
         busy.bind(("127.0.0.1", 0))
@@ -445,8 +456,10 @@ def test_the_port_sentence_is_whole_without_the_programs_name_and_fits_its_card(
         monkeypatch.setattr(extension_companion, "port_listeners", lambda _port: {4194304: "a-rather-long-program-name"})
         named = refusal(port)
     assert unnamed.startswith(f"Port {port} is in use by another program. Ouroboros can't tell whether it started that")
-    assert "by a-rather-long-program-name (process 4194304). " in named and len(named) <= 240  # the card's one line
+    assert "by a-rather-long-program-name (process 4194304). " in named and card_says(named) and card_says(unnamed)
     assert refusal(port) == ""
+    monkeypatch.setattr(extension_companion, "_port_error", lambda _port: PermissionError(errno.EACCES, "Permission denied"))
+    assert card_says(refusal(port)) and "Permission denied" in refusal(port)
 
 
 def test_a_helper_that_died_beside_a_listener_on_its_port_names_that_listener(helper, tmp_path, monkeypatch):
@@ -505,8 +518,12 @@ def test_a_port_another_skill_of_this_server_uses_is_said_to_be_that_skills(help
     helper.start(supervisor)
     other = helper.descriptor()
     other.skill_name = "other"
-    with pytest.raises(CompanionRefused, match=f"^Port {helper.port} is in use by the skill skill. Turn one"):
+    with pytest.raises(CompanionRefused, match=f"^Port {helper.port} is in use by the skill skill. Turn one") as taken:
         supervisor.start(other)
+    monkeypatch.setattr(supervisor, "_port_refusal", lambda _port: "")  # free again by the time its holder is looked up
+    with pytest.raises(CompanionRefused, match="was in use") as freed:
+        supervisor.start(other)
+    assert card_says(str(taken.value)) and card_says(str(freed.value))
 
 
 def test_a_new_server_leaves_an_older_launcher_no_numbers_to_kill_by(helper, tmp_path, caplog):
