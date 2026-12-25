@@ -48,6 +48,8 @@ Delegation adds no engine review panel; the start's `engine_version` is the hand
 
 Undisclosed cash adds zero only to known totals; `TOTAL_BUDGET` cannot fence it, and no bound or charge is invented.
 
+**A spent limit.** A fresh start first asks the work's own limit, never the installation's total: a spent one leaves before anything is prepared (`spent_work_refusal`), and the helper pauses on its own first model call.
+
 **Native input.** `delegate_custody_usage.disclosed_input_split` accepts exactly total/read/write nonnegative integers or null. `delegate_collection` appends `llm_usage` after accounting; reviewers observe attach-only. Read facts survive continuation/cancel failures; replay dedupes, and event loss never warrants repeat inference. Filters keep `input_token_usage`; `run_id`/`usage_scope=run` mark sessions (model unknown; final model and account in `observed_attempt`); legacy or tokenless rows stay unknown. `effort_evidence.session_prompt_cache_ttl_request` sends captured `promptCacheTtl` tiers; Default and continuations omit it.
 
 #### Nanny, transport and custody
