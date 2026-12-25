@@ -82,7 +82,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from ouroboros.runtime_limits import REVIEW_GOVERNANCE_INLINE_SHARE
-from ouroboros.tools.book_matches import book_units, cited_units, normalize, rest_units, touched_names
+from ouroboros.tools.book_matches import book_units, cited_units, mentions, normalize, rest_units, touched_names
 from ouroboros.utils import estimate_tokens
 
 BIBLE_PATH = "BIBLE.md"
@@ -161,8 +161,8 @@ NAVIGATION_WORDS = {
     BODY_LAYER: {
         PACKET_DELIVERY: (
             "## Governance navigation (index of sources not inlined)",
-            "This packet delivers the supplied rules and selected sections as governance evidence. A chapter is carried by "
-            "section, so what a section calls above or below may be indexed only. This row has no "
+            "This packet delivers the supplied rules and selected sections as governance evidence. A chapter may arrive in "
+            "parts, so a passage that a part calls above or below may be indexed only. This row has no "
             "repository tools: indexed-only ranges were NOT delivered as governance. State any remaining uncertainty."),
         RETRIEVING_DELIVERY: (
             "## Governance navigation (read on demand)",
@@ -233,6 +233,9 @@ class GovernanceContext:
     # other, returned by ``settled_by_fit`` in the same order or named. None when the pack holds no matched unit's
     # document.
     without_full_files: Any = field(default=None, compare=False, repr=False)
+    # What the matched handbook chapters say beside their matched sections, offered and not chosen: ``[(manifest path,
+    # estimated tokens)]`` in the order ``with_rest`` takes them.
+    rest: list = field(default_factory=list)
 
 
 def _carried_reasons(already_inline: Any) -> dict:
@@ -673,6 +676,11 @@ def governance_context(
     left_out: list[tuple[str, int]] = []
     rides: dict[str, bool] = {}  # a matched unit's document: whether this packet's pack holds its installed text whole
 
+    def _rides(document: str) -> bool:
+        if document not in rides:
+            rides[document] = bool(full_files) and full_files(document, chapter_text.get(document, ""))
+        return rides[document]
+
     def _admit(path: str, title: str, text: str, tier: int, reason: str, *, prefer_full_file: bool = False) -> bool:
         """The share's decision on one matched unit, unless the packet's own size overruled it (``settled``): one
         taken out because no rendering of the packet fit is treated as refused (its smaller form, where it has
@@ -681,9 +689,7 @@ def governance_context(
         text rides in that file instead (``full_files``); ``prefer_full_file`` avoids sending it twice even if both fit."""
         nonlocal remaining
         cost, document = estimate_tokens(_render(title, text)), path.split("#", 1)[0]
-        if document not in rides:
-            rides[document] = bool(full_files) and full_files(document, chapter_text.get(document, ""))
-        if prefer_full_file and rides[document]:
+        if prefer_full_file and _rides(document):
             rows.append(_row(path, tier, "inline", len(text), f"{reason}; carried in the full touched file"))
             return True
         why = (f"left out for fit: this packet does not hold it ({cost} tokens) within its reviewer's input "
@@ -692,7 +698,7 @@ def governance_context(
                if cost > remaining and settled.get(path) is not True else "")
         if why:
             rows.append(_row(path, tier, "navigation", len(text), f"{reason}; {why}"))
-            if not rides[document]:  # else that file carries it, and the diff its change
+            if not _rides(document):  # else that file carries it, and the diff its change
                 left_out.append((path, cost))
             return False
         if cost > remaining:
@@ -714,16 +720,22 @@ def governance_context(
                      else dev_problem or "no chaptered membership: navigation only"))
 
     candidates: list[tuple[tuple, str, str, str]] = []  # (order, path, title, reason)
-    dev_parts = [chapter for chapter in dev_chapters if chapter.source_path != REVIEW_PROTOCOL_CHAPTER]
-    dev_units, dev_skipped = book_units(dev_parts, names, resident_selectable=resident_openings_selectable, parts=True)
+    # A packet's seat can open nothing, so it is sent the parts that concern its change; one with tools gets each chapter
+    # that names a touched file whole.
+    dev_parts = [chapter for chapter in dev_chapters if packet and chapter.source_path != REVIEW_PROTOCOL_CHAPTER]
+    dev_units, dev_introduced = book_units(dev_parts, names, resident_selectable=resident_openings_selectable, parts=True)
     candidates += [((2, *order), address, address, reason) for order, address, _text, reason in dev_units]
-    in_parts = {address.split("#", 1)[0] for _order, address, _text, _reason in dev_units}
-    for path in (chapter.source_path for chapter in dev_chapters):
+    in_parts = {path for (listing, _rank, path, _start), _address, _text, _reason in dev_units if not listing}
+    for chapter in dev_chapters:
+        path, (files, count) = chapter.source_path, (0, 0) if packet else mentions(chapter.text, names)
         if path == REVIEW_PROTOCOL_CHAPTER:
             candidates.append(((0, 0, path), path, path, "the review protocol this reviewer executes"))
+        elif files:
+            candidates.append(((2, -files * 1000 - count, path), path, path, f"mentions {files} touched file(s), {count} time(s)"))
         else:
             rows.append(_row(path, 2, "navigation", 0, "its sections that name a touched file are selected below"
-                             if path in in_parts else "no touched file mentioned"))
+                             if path in in_parts else "its introduction, in this index, names a touched file"
+                             if path in dev_introduced else "no touched file mentioned"))
 
     web_touched = any(path.startswith("web/") for path in touched)
     has_words = review_words is not None and bool(review_words.changes or review_words.gaps)
@@ -779,8 +791,9 @@ def governance_context(
             else:
                 rows.append(_row(bible_path, 2, "navigation", 0, bible_absent))
         else:
-            _admit(path, title, chapter_text.get(path, ""), 2, reason,
-                   prefer_full_file=bool(screen and path in (DESIGN_PATH, screen_path)))
+            _admit(path, title, chapter_text.get(path, ""), 2, reason,  # a section of a book rides in its whole file
+                   prefer_full_file=path.startswith(DEVELOPMENT_FOLDER) and "#" in path
+                   or bool(screen and path in (DESIGN_PATH, screen_path)))
 
     # --- tier 3: the map, never whole -------------------------------------
     arch_book, arch_problem = _load_book(root, ARCHITECTURE_BOOK_ID)
@@ -793,20 +806,20 @@ def governance_context(
     rows.extend(_row(chapter.source_path, 3, "navigation", len(chapter.text), "the map is never inlined whole; "
                      "chapter navigation above") for chapter in arch_chapters if chapter.source_path != BODY_INVARIANTS_CHAPTER)
     arch_parts = [chapter for chapter in arch_chapters if packet and chapter.source_path != BODY_INVARIANTS_CHAPTER]
-    units, skipped_resident = book_units(arch_parts, names, resident_selectable=resident_openings_selectable)
-    skipped_resident = skipped_resident or (packet and dev_skipped)
+    units, arch_introduced = book_units(arch_parts, names, resident_selectable=resident_openings_selectable)
+    skipped_resident = bool(arch_introduced or dev_introduced)
     chapter_text.update((chapter.source_path, chapter.text) for chapter in arch_chapters)  # a section's document
-    for _order, path, body, reason in units:
-        _admit(path, path, body, 3, reason)
-    matched = [*dev_units, *units]
-    for path, body, reason in cited_units([*dev_parts, *arch_parts], matched):
-        _admit(path, path, body, 2 if path.startswith(DEVELOPMENT_FOLDER) else 3, reason)
-    # A rule of the handbook that names no file has no match: what a matched chapter says beside its matched sections rides
-    # while the share has room. It pushes nothing away and is never named as left out; a reader with tools opens it itself.
-    for path, body in rest_units(dev_parts, dev_units, {row["path"] for row in rows}) if packet and not settled else ():
-        title = f"{path} (the rest of a chapter named above)"
-        if estimate_tokens(_render(title, body)) <= remaining:
+    for _order, path, body, reason in [*units, *cited_units([*dev_parts, *arch_parts], [*dev_units, *units])]:
+        _admit(path, path, body, 2 if path.startswith(DEVELOPMENT_FOLDER) else 3, reason, prefer_full_file=True)
+    # A rule of the handbook that names no file has no match: what a matched chapter says beside its matched sections is
+    # offered here and taken last (``with_rest``). It is never named as left out.
+    rest, matched_chapters = [], [path for path in {*in_parts, *dev_introduced} if not _rides(path)]
+    for path, body in rest_units(dev_parts, matched_chapters, {row["path"] for row in rows}):
+        title = path + REST_OF_A_CHAPTER
+        if settled.get(path):
             _admit(path, title, body, 2, "the rest of a matched chapter, for the room that was left")
+        else:
+            rest.append((path, estimate_tokens(_render(title, body))))
 
     # --- navigation -------------------------------------------------------
     pointers = [_checklist_pointer(bool(checklist_text.strip()), shared_inline), invariants_pointer, screen_gap]
@@ -847,7 +860,7 @@ def governance_context(
         selected_inline=selected_inline,
         inline_whole_documents=inline_texts,
         fallback=fallback if skipped_resident and not settled else None,  # the ladder restarts it with the full files
-        share_admitted=admitted, left_out=left_out,
+        share_admitted=admitted, left_out=left_out, rest=rest,
         resettle=lambda decisions: governance_context(**{**call, "settled": {**settled, **decisions}}),
         without_full_files=(lambda: governance_context(**{**call, "full_files": None, "fallback": fallback}))
         if any(rides.values()) else None,
@@ -855,6 +868,7 @@ def governance_context(
 
 
 PACKET_LEFT_OUT = "Matched to this change and left out of this packet for fit"
+REST_OF_A_CHAPTER = " (the rest of a chapter that names a touched file)"
 
 
 def _left_out_line(left_out: list, inline_texts: dict) -> str:
@@ -899,4 +913,24 @@ def settled_by_fit(governance: Any, tokens: int, limit: int, measure: Any) -> An
                 break  # its smaller forms left the list with it: read the list again
         else:
             break
+    return governance
+
+
+def with_rest(governance: Any, limit: int, measure: Any) -> Any:
+    """A packet's settled governance with what its matched handbook chapters say beside their matched sections
+    (``book_matches.rest_units``), in that order and as much as the packet holds within ``limit``. It is taken last, on
+    the packet as it is about to be sent (``measure`` as in ``settled_by_fit``), so it never costs the change a file, a
+    line or a matched section."""
+    if not getattr(governance, "rest", None):
+        return governance
+    room, taken = limit - measure(governance), []
+    for path, cost in governance.rest:
+        if cost <= room:
+            room -= cost
+            taken.append(path)
+    while taken:
+        candidate = governance.resettle(dict.fromkeys(taken, True))
+        if measure(candidate) <= limit:
+            return candidate
+        taken.pop()  # the prices of single units were a little too low together
     return governance

@@ -1,15 +1,15 @@
 """Which parts of the reference books a reader that cannot open them is sent for a set of files
 (``ouroboros/tools/book_matches.py``): the smallest section that names one, with what keeps so small a part from
-misleading its reader. Each rule is held on a small handbook, through the packet a reviewer of a change gets."""
-
-import pathlib
+misleading its reader, and the rest of its chapter where nothing else needs the room. Each rule is held on two small
+books, through the governance a reviewer of a change gets."""
 
 import pytest
 
-from ouroboros.tools.governance_context import governance_context
+from ouroboros.tools.book_matches import mentions, touched_names
+from ouroboros.tools.governance_context import REST_OF_A_CHAPTER, governance_context, with_rest
 
-HANDBOOK = {
-    "02-turns.md": ("Turns", """## Ending
+HANDBOOK = {  # file: (title, introduction, the rest of its text)
+    "02-turns.md": ("Turns", "What it is for.", """## Ending
 
 A turn ends once. Tests of these rules:
 
@@ -29,7 +29,7 @@ COST RULE, no file named. Not told: "Who sleeps".
 
 BESIDE RULE, no file named.
 """),
-    "03-names.md": ("Names", """## Listed
+    "03-names.md": ("Names", "What it is for.", """## Listed
 
 These words name `ouroboros/loop.py` and announce the list below:
 
@@ -41,70 +41,87 @@ FIRST ITEM.
 
 SECOND ITEM.
 """),
-    "04-other.md": ("Other", "## Apart\n\nAPART RULE, of a chapter that names no touched file.\n"),
-    "05-review-and-commit-protocol.md": ("Protocol", "## Steps\n\nHow a commit is reviewed.\n"),
+    "04-other.md": ("Other", "What it is for.", "## Apart\n\nAPART RULE, of a chapter that names no touched file.\n"),
+    "05-review-and-commit-protocol.md": ("Protocol", "What it is for.", "## Steps\n\nHow a commit is reviewed.\n"),
+    "06-plain.md": ("Plain", "What it is for.", "PLAIN FIRST, no file named.\n\n`ouroboros/loop.py` has no heading here.\n\nPLAIN LAST, no file named.\n"),
+    "07-introduced.md": ("Introduced", "It is about `ouroboros/loop.py`.", "INTRODUCED RULE, no file named.\n"),
+    "08-long.md": ("Long", "What it is for.", "## Large\n\n`ouroboros/loop.py` at length.\n" + "A sentence more.\n" * 40 + "\n## Small\n\nSMALL RULE.\n"),
 }
-TURNS, NAMES = "docs/development/02-turns.md", "docs/development/03-names.md"
+TURNS, NAMES, PLAIN, INTRODUCED, LONG = (f"docs/development/{name}" for name in HANDBOOK if name[:2] not in ("04", "05"))
+CORE = "docs/architecture/01-core.md"
+# the least left first, whatever the size of the whole chapter; within a chapter its own order
+REST = [f"{LONG}#Small", f"{INTRODUCED}#opening block 2", f"{PLAIN}#opening block 2", f"{PLAIN}#opening block 4",
+        f"{TURNS}#Ending › Who waits", f"{TURNS}#Beside"]
 
 
 @pytest.fixture
 def body(tmp_path):
     files = {"BIBLE.md": "# Constitution\n\nP1.\n", "docs/CHECKLISTS_ARCHIVE.md": "# Archive\n\nNone.\n", "docs/DESIGN.md": "# Design\n\nPlain.\n",
              "docs/ARCHITECTURE.md": "# Body\n\nThe map.\n\n## Chapters\n\n- [Core](architecture/01-core.md)\n",
-             "docs/architecture/01-core.md": "# Core\n\nThe core.\n\n## Loop\n\nNothing here names a file.\n",
+             CORE: "# Core\n\nThe core.\n\n## Loop\n\n`ouroboros/loop.py` runs.\n\n### Detail\n\nDETAIL, no file named.\n",
              "docs/DEVELOPMENT.md": "# Change\n\nHow.\n\n## Chapters\n\n" + "".join(f"- [{name}](development/{name})\n" for name in HANDBOOK),
-             **{f"docs/development/{name}": f"# {title}\n\nWhat it is for.\n\n{text}" for name, (title, text) in HANDBOOK.items()}}
+             **{f"docs/development/{name}": f"# {title}\n\n{about}\n\n{text}" for name, (title, about, text) in HANDBOOK.items()}}
     for path, text in files.items():
         (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / path).write_text(text, encoding="utf-8", newline="\n")
 
-    def packet(window=1_000_000, paths=("ouroboros/loop.py",)):
-        return governance_context(tmp_path, surface="commit", touched_paths=list(paths), usable_window_tokens=window,
-                                  checklist_section_text="## Change Review Checklist\n\n1. item\n")
+    def selection(window=1_000_000, delivery="packet"):
+        return governance_context(tmp_path, surface="commit", touched_paths=["ouroboros/loop.py"], delivery=delivery,
+                                  usable_window_tokens=window, checklist_section_text="## Change Review Checklist\n\n1. item\n")
 
-    return packet
+    return selection
 
 
 def _units(context) -> list[str]:
-    return [title for title, _text in context.inline_sections if title.startswith("docs/development/")]
+    return [title for title, _text in context.inline_sections if title.startswith(("docs/development/", "docs/architecture/01"))]
+
+
+def _size(context) -> int:
+    return context.tokens_estimate
 
 
 def test_a_small_section_comes_with_what_introduces_it_what_it_announces_and_what_it_refers_to(body):
-    units = _units(body())
-    protocol, *matched = [title for title in units if "(the rest of" not in title]
+    context = body()
+    protocol, *matched = _units(context)
     assert protocol == "docs/development/05-review-and-commit-protocol.md"
     # the words above a matched section before it; the subsections that a section naming the file announces after it
     assert matched.index(f"{TURNS}#Ending") < matched.index(f"{TURNS}#Ending › Who ends it")
     assert matched.index(f"{NAMES}#Listed") < matched.index(f"{NAMES}#Listed › First") < matched.index(f"{NAMES}#Listed › Second")
     assert matched[-1] == f"{TURNS}#What it may cost"  # referred to by its title, so after everything that was matched
-    assert f"{TURNS}#Ending › Who waits" not in matched and not any("04-other.md" in title for title in units)
+    assert all(words in context.selected_inline for words in ("A turn ends once.", "FIRST ITEM.", "COST RULE"))
+    assert f"{CORE}#Loop" in matched and "DETAIL" not in context.selected_inline  # a section of the map announces nothing
+    assert not any(words in context.selected_inline for words in ("WAITING RULE", "APART RULE", "BESIDE RULE"))
 
 
-def test_the_rest_of_a_matched_chapter_rides_last_and_only_where_there_is_room(body):
-    whole = body()
-    rest = [title.split(" (the rest of")[0] for title in _units(whole) if "(the rest of" in title]
-    assert rest == [f"{TURNS}#Ending › Who waits", f"{TURNS}#Beside"]  # nothing is left of the other matched chapter
-    assert _units(whole)[-2:] == [f"{title} (the rest of a chapter named above)" for title in rest]
-    needed = sum(cost for path, cost in whole.share_admitted if path not in rest)
-    tight = body(window=5 * (needed + 1))  # the share is a fifth of the window: room for what was matched and no more
-    assert _units(tight) == _units(whole)[:-2] and tight.left_out == []  # nothing pushed away, nothing named as missing
-    assert "BESIDE RULE" in whole.selected_inline and "BESIDE RULE" not in tight.selected_inline
+def test_the_rest_of_the_matched_chapters_is_offered_and_never_missed(body):
+    context = body()
+    assert [path for path, _cost in context.rest] == REST and context.left_out == []
+    whole = with_rest(context, 10**9, _size)
+    assert _units(whole) == [*_units(context), *(path + REST_OF_A_CHAPTER for path in REST)]
+    assert all(whole.selected_inline.count(words) == 1 for words in ("PLAIN FIRST", "PLAIN LAST", "INTRODUCED RULE", "SMALL RULE", "BESIDE RULE"))
+    about = next(row["reason"] for row in context.manifest if row["path"] == INTRODUCED)
+    assert about == "its introduction, in this index, names a touched file"
 
 
-def test_the_shortest_rest_arrives_first(body):
-    """A short chapter is whole before a long one takes the room."""
-    from ouroboros.tools.book_matches import rest_units
-    from ouroboros.reference_books import load_reference_book
-
-    root = pathlib.Path(__file__).resolve().parents[1]
-    chapters = load_reference_book(root, "development").chapters
-    units = [((False, -1_001, chapter.source_path, 0), "", "", "") for chapter in chapters]
-    order = [address.split("#", 1)[0] for address, _text in rest_units(chapters, units, ())]
-    size = {path: sum(len(text) for address, text in rest_units(chapters, units, ()) if address.startswith(f"{path}#")) for path in order}
-    assert [size[path] for path in dict.fromkeys(order)] == sorted(size.values()) and len(size) > 5
+def test_the_rest_takes_only_what_the_packet_has_left(body):
+    context = body()
+    assert with_rest(context, _size(context), _size) is context  # a full packet stays as it is
+    some = with_rest(context, _size(context) + context.rest[0][1], _size)
+    assert _units(some) == [*_units(context), REST[0] + REST_OF_A_CHAPTER] and some.left_out == []
+    needed = sum(cost for _path, cost in context.share_admitted)
+    tight = body(window=5 * (needed + 1))  # the share is a fifth of the window and used up: the packet's own room decides
+    assert _units(tight) == _units(context) and _units(with_rest(tight, 10**9, _size)) == _units(with_rest(context, 10**9, _size))
 
 
-def test_a_reader_with_tools_gets_no_rest(body):
-    context = governance_context(pathlib.Path(__file__).resolve().parents[1], surface="commit", touched_paths=["ouroboros/loop.py"],
-                                 usable_window_tokens=1_000_000, delivery="retrieving", checklist_section_text="x")
-    assert _units(context) and not any("(the rest of" in title for title in _units(context))  # it opens the book itself
+def test_a_reader_with_tools_gets_the_matched_chapters_whole(body):
+    context = body(delivery="retrieving")
+    assert set(_units(context)) == {"docs/development/05-review-and-commit-protocol.md", TURNS, NAMES, PLAIN, INTRODUCED, LONG}
+    assert "BESIDE RULE" in context.selected_inline and context.rest == []
+
+
+def test_a_name_counts_only_for_its_own_file():
+    own = "`README.md`, `a/README.md`, `../a/README.md`, `devtools/benchmarks/a/README.md`"
+    assert mentions(own, touched_names(["devtools/benchmarks/a/README.md"])) == (1, 4)
+    assert mentions("`devtools/e2e_live/README.md`, `b/README.md`, `OLD-README.md`", touched_names(["devtools/benchmarks/a/README.md"])) == (0, 0)
+    assert mentions("`scripts/launcher.py`", touched_names(["launcher.py"])) == (0, 0)
+    assert mentions("`.github/workflows/ci.yml` and `ci.yml`", touched_names([".github/workflows/ci.yml"])) == (1, 2)

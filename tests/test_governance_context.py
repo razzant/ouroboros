@@ -242,12 +242,10 @@ def test_development_sections_are_selected_by_exact_file_name(repo):
     inline = _paths(context, "inline", tier=2)
     assert "docs/development/01-naming.md#Naming rules" in inline and "docs/development/01-naming.md" not in inline
     # A longer name that merely CONTAINS the touched basename is not a mention.
-    assert "docs/development/02-substrings.md" in _paths(context, "navigation", tier=2)
-    assert "docs/development/06-widgets.md" in _paths(context, "navigation", tier=2)
+    assert not any(path.startswith(("docs/development/02-substrings.md", "docs/development/06-widgets.md")) for path in inline)
     naming = next(row for row in context.manifest
                   if row["path"] == "docs/development/01-naming.md#Naming rules")
-    # One touched file, mentioned twice — a full path and its basename in the
-    # same sentence are one mention, not two.
+    # One touched file, mentioned twice: by its path and by its name alone.
     assert naming["reason"] == "mentions 1 touched file(s), 2 time(s)"
 
 

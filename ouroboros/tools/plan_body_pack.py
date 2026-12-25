@@ -21,7 +21,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, Optional
 
-from ouroboros.tools.book_matches import book_units, touched_names
+from ouroboros.tools.book_matches import book_units, cited_units, touched_names
 from ouroboros.tools.governance_context import BODY_INVARIANTS_CHAPTER
 
 CONTRACT_CHAPTERS = (BODY_INVARIANTS_CHAPTER, "docs/architecture/11-frozen-contracts-v1.md")
@@ -110,9 +110,11 @@ def plan_sources(root: pathlib.Path, architecture: Any, handbook: Any, manifest:
     owners = {path: [path] if path in chapters else [manual for manual in (manifest.manuals_for(path) if manifest else ())
                                                      if manual in chapters] for path in paths}
     # a folder's own name is a common word, so ``touched_names`` has none for it
-    units, _skipped = book_units(architecture.chapters, touched_names(paths), resident_selectable=False)
+    beyond = [chapter for chapter in architecture.chapters if chapter.source_path not in CONTRACT_CHAPTERS]
+    units, _introduced = book_units(beyond, touched_names(paths), resident_selectable=False)
     sections = [source(path, text, why, section="" if title.startswith("opening block") else title, excerpt=bool(listing))
-                for (listing, *_order), address, text, why in units for path, title in [address.split("#", 1)]]
+                for (listing, *_order), address, text, why in [*units, *cited_units(beyond, units)]
+                for path, title in [address.split("#", 1)]]
     first = Counter(found[0] for found in owners.values() if found)
     others = Counter(manual for found in owners.values() for manual in found[1:] if manual not in first)
     whole = [path for path, _count in (*first.most_common(), *others.most_common())
@@ -120,7 +122,7 @@ def plan_sources(root: pathlib.Path, architecture: Any, handbook: Any, manifest:
     chosen = [source(path, chapters[path].text, f"{'owns' if path in first else 'also covers'} "
                      f"{first.get(path) or others[path]} of the declared files",
                      parts=tuple(part for part in sections if part.path == path)) for path in whole]
-    chosen += [part for part in sections if part.path not in (*whole, *CONTRACT_CHAPTERS)]
+    chosen += [part for part in sections if part.path not in whole]
     floor = [source(path, chapters[path].text, "every plan for the body is held to it")
              for path in CONTRACT_CHAPTERS if path in chapters]
 

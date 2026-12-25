@@ -651,14 +651,16 @@ def _delivered_unit(text: str, address: str) -> str:
 
 
 def _source_section(root: pathlib.Path, address: str) -> str:
-    """That section as its chapter's file holds it: its heading through the line before the next heading of its
-    level or above."""
+    """That section's own text as its chapter's file holds it: its heading through the line before the next heading. An
+    address gives the headings above it too ("Ending › Who ends it")."""
     import re
 
     chapter, title = address.split("#", 1)
-    source = (root / chapter).read_text(encoding="utf-8")
-    head = re.search(rf"(?m)^(#+) {re.escape(title)}$", source)
-    following = re.search(rf"(?m)^#{{1,{len(head[1])}}} ", source[head.end():])
+    source, start = (root / chapter).read_text(encoding="utf-8"), 0
+    for step in title.split(" › "):
+        head = re.compile(rf"(?m)^(#+) {re.escape(step)}$").search(source, start)
+        start = head.start()
+    following = re.search(r"(?m)^#+ ", source[head.end():])
     return source[head.start():head.end() + following.start() if following else len(source)].strip()
 
 
@@ -875,11 +877,11 @@ def test_a_touched_chapter_rides_in_its_full_file_only_while_it_holds_the_instal
     word for word: then it is neither named as left out nor inlined a second time. A candidate that rewrote it carries
     none of the installed rule, a matched unit like any other: inline where the packet holds it, else named on the
     packet's left-out line, never in neither place; once the fit ladder drops the full files, the word-for-word one is
-    such a unit too. Each place is read by its text: the full file by its body under its own heading, the governing
-    chapter by its whole text under its own heading, the name on the left-out line."""
-    from ouroboros.tools.governance_context import PACKET_LEFT_OUT
-
-    installed = (pathlib.Path(__file__).resolve().parents[1] / DESIGN_CHAPTER).read_text(encoding="utf-8")
+    such a unit too. Each place is read by its text: the full file by its body under its own heading, the sections of the
+    governing chapter that name a touched file each under its own heading, their names on the left-out line."""
+    root = pathlib.Path(__file__).resolve().parents[1]
+    installed, units = (root / DESIGN_CHAPTER).read_text(encoding="utf-8"), _matched_units(root, DESIGN_CHAPTER, [*SMALL_CHANGE, DESIGN_CHAPTER])
+    assert units
     edits = {"rewritten": (installed, _whole_file_marker(DESIGN_CHAPTER) + _lines(200, "proposed")),
              "installed": (installed + "An older closing line.\n", installed)}
     state = _ladder(monkeypatch)
@@ -892,10 +894,8 @@ def test_a_touched_chapter_rides_in_its_full_file_only_while_it_holds_the_instal
         limits = {**_limits(state), "roomy": 10**9}
         for mode, carried in [(row[2], row[3]) for row in TOUCHED_CHAPTER if row[:2] == (candidate, window)]:
             text = _brief(state, frozen, tmp_path / "drive", limits[mode])
-            told = "".join(line for line in text.splitlines() if line.startswith(PACKET_LEFT_OUT))
             places = {place for place, held in (("pack", _whole_file_under_its_heading(text, repo, DESIGN_CHAPTER)),
-                                                ("inline", f"## {DESIGN_CHAPTER}\n\n{installed.strip()}" in text),
-                                                ("named", f"`{DESIGN_CHAPTER}`" in told)) if held}
+                                                *((place, _place(text, units) == place) for place in ("inline", "named"))) if held}
             where = (candidate, window, mode, places)
             assert places == carried, where
             assert ("Full post-change snapshots were omitted" in text) == (mode in ("note", "bare")), where
@@ -943,11 +943,11 @@ def test_the_gate_settles_a_riding_chapter_again_when_its_touched_pack_fails(tmp
     away and settles the selection again. With no room beside the rendering, the fit's own settlement adds nothing,
     so nothing else can bring the chapter back."""
     from ouroboros.tools import review as review_tool
-    from ouroboros.tools.governance_context import PACKET_LEFT_OUT
     from ouroboros.tools.review_file_pack import build_touched_file_pack
     from tests.review_pool_rosters import set_review_pool
 
-    installed = (pathlib.Path(__file__).resolve().parents[1] / DESIGN_CHAPTER).read_text(encoding="utf-8")
+    root = pathlib.Path(__file__).resolve().parents[1]
+    installed, units = (root / DESIGN_CHAPTER).read_text(encoding="utf-8"), _matched_units(root, DESIGN_CHAPTER, [*SMALL_CHANGE, DESIGN_CHAPTER])
     repo = _replayed_subject(tmp_path, SMALL_CHANGE, [(DESIGN_CHAPTER, installed + "An older closing line.\n", installed)])
     ctx, frozen = _frozen_index(repo, tmp_path / "drive")
     state, shares, select = _ladder(monkeypatch), [], review_tool._triad_governance_context
@@ -972,15 +972,11 @@ def test_the_gate_settles_a_riding_chapter_again_when_its_touched_pack_fails(tmp
         prepared, early, exited = gate(limit)
         assert not exited and prepared, (limit, early)
         share = shares[-1]  # the share's own selection: the chapter rides, neither inline nor left out
-        assert DESIGN_CHAPTER not in share.inline_whole_documents and not any(
-            path.startswith(DESIGN_CHAPTER) for path, _cost in share.left_out), limit
+        assert not any(path.startswith(DESIGN_CHAPTER) for path, _cost in (*share.share_admitted, *share.left_out)), limit
         text = prepared["prompt"]
-        told = "".join(line for line in text.splitlines() if line.startswith(PACKET_LEFT_OUT))
         assert "(touched file pack unavailable: web/ui.css: unreadable)" in text, limit
         assert not _whole_file_under_its_heading(text, repo, DESIGN_CHAPTER), limit
-        got = {(True, False): "named", (False, True): "inline"}.get(
-            (f"`{DESIGN_CHAPTER}`" in told, f"## {DESIGN_CHAPTER}\n\n{installed.strip()}" in text))
-        assert got == place, (limit, got)
+        assert _place(text, units) == place, limit
 
 
 @functools.lru_cache(maxsize=None)
@@ -989,7 +985,7 @@ def _opening_blocks(root: pathlib.Path, path: str) -> tuple:
     from ouroboros.reference_books import load_reference_book
     from ouroboros.tools.book_matches import opening_units
 
-    chapter = next(c for c in load_reference_book(root, "architecture").chapters if c.source_path == path)
+    chapter = next(c for c in load_reference_book(root, path.split("/")[1]).chapters if c.source_path == path)
     return tuple(text.strip() for _start, text, _is_code in opening_units(chapter))
 
 
@@ -1004,7 +1000,30 @@ def _unit_fragments(root: pathlib.Path, head: str, touched) -> list | None:
     return [_opening_blocks(root, path)[int(title.split()[2]) - 1]]
 
 
+def _matched_units(root: pathlib.Path, path: str, touched) -> dict:
+    """``{address: text}`` of what the handbook chapter ``path`` owes a change of ``touched``, as the selector cuts it."""
+    from ouroboros.reference_books import load_reference_book
+    from ouroboros.tools.book_matches import book_units, cited_units, touched_names
+
+    chapters = [chapter for chapter in load_reference_book(root, "development").chapters if chapter.source_path == path]
+    units, _introduced = book_units(chapters, touched_names(touched), resident_selectable=False, parts=True)
+    return {address: text for _order, address, text, _reason in [*units, *cited_units(chapters, units)]}
+
+
+def _place(text: str, units: dict) -> str | None:
+    """Where a packet has every one of ``units``: "inline" under its own heading, "named" on the left-out line; None for
+    any other mixture."""
+    from ouroboros.tools.governance_context import PACKET_LEFT_OUT
+
+    told = "".join(line for line in text.splitlines() if line.startswith(PACKET_LEFT_OUT))
+    places = {(f"## {address}\n\n{body}" in text, f"`{address}`" in told) for address, body in units.items()}
+    return {(True, False): "inline", (False, True): "named"}.get(places.pop()) if len(places) == 1 else None
+
+
 def _holds(root: pathlib.Path, text: str, head: str, touched) -> bool:
+    from ouroboros.tools.governance_context import REST_OF_A_CHAPTER
+
+    head = head.removesuffix(REST_OF_A_CHAPTER)
     fragments = _unit_fragments(root, head, touched)
     return _unit_holds_its_source(root, text, head) if fragments is None else all(part in text for part in fragments)
 
@@ -1068,7 +1087,7 @@ def test_the_original_change_is_covered_at_every_limit_of_the_gate(tmp_path, mon
     touched document also by the line only its full file holds) or every one is omitted, each optional section is
     there once, whole or in its shorter form, and every matched governance unit is carried with its source text,
     rides in its own full file holding the installed text, or is named as left out (DESIGN's own form is said by its
-    map). The touched design chapter, rewritten, is inline or named. At each rendering's own size every unit the
+    map). Each matched section of the touched design chapter, rewritten, is inline or named. At each rendering's own size every unit the
     share admitted is there. Between neighbouring limits a unit the larger packet no longer holds gives way only to a
     unit ranked above it or, beyond the share's own selection, to a fuller form of the change's own evidence
     (``_exchange_faults``). The ladder takes each step once, so a rendering it left behind is not revisited: that is
@@ -1077,7 +1096,7 @@ def test_the_original_change_is_covered_at_every_limit_of_the_gate(tmp_path, mon
 
     from ouroboros.review_words import HEADING
     from ouroboros.tools import review as review_tool
-    from ouroboros.tools.governance_context import PACKET_LEFT_OUT
+    from ouroboros.tools.governance_context import PACKET_LEFT_OUT, REST_OF_A_CHAPTER
     from tests.review_pool_rosters import set_review_pool
 
     old, new = "The notebook is blue.", "The notebook is green."
@@ -1085,7 +1104,7 @@ def test_the_original_change_is_covered_at_every_limit_of_the_gate(tmp_path, mon
     marked = [path for path in ORIGINAL_CHANGE if path.startswith("docs/")]  # the touched governance documents
     repo = _replayed_subject(tmp_path, ORIGINAL_CHANGE, [caption], marked)
     touched, root = [*ORIGINAL_CHANGE, caption[0]], pathlib.Path(__file__).resolve().parents[1]
-    governing = (root / DESIGN_CHAPTER).read_text(encoding="utf-8").strip()
+    governing = _matched_units(root, DESIGN_CHAPTER, touched)
     preview = "Browser check: the caption reads green on the settings page. " * 20
     evidence = {"task_id": "t-grid", "selected_count": 1, "unselected_count": 0, "source_complete": True,
                 "gap_count": 0, "source_chars": len(preview), "source_status": "ready", "preview": preview,
@@ -1121,7 +1140,6 @@ def test_the_original_change_is_covered_at_every_limit_of_the_gate(tmp_path, mon
         limits = sorted([*sizes.values(), u0 - 1, bare] if window > 1 else [u0, sizes[False, True, False, False,
                                                                                      False], whole - 1, whole])
         share = {path for path, _cost in selections[-1].share_admitted}  # the share's own selection, its ladder top
-        chapter_inline = DESIGN_CHAPTER in share
         seen = []
         for limit in limits:
             prepared, early, exited = gate(limit)
@@ -1151,15 +1169,18 @@ def test_the_original_change_is_covered_at_every_limit_of_the_gate(tmp_path, mon
                         repo / document).read_text(encoding="utf-8") == (root / document).read_text(encoding="utf-8")
                     assert (document == "docs/DESIGN.md" or document in heads or f"`{row['path']}`" in told
                             or rides), (where, row["path"])  # heads: each read by its text
-            place = {(True, False): "named", (False, True): "inline"}.get((f"`{DESIGN_CHAPTER}`" in told, governing in text))
             exact = limit in sizes.values()  # a rendering's own size: no room beside it, the share's decision stands
             if exact:  # every unit the share admitted, each read by its text under its own heading
                 assert not share - {_unit_path(head) for head in heads}, (where, sorted(
                     share - {_unit_path(head) for head in heads}))
-            if exact or limit == bare:  # at the irreducible packet every matched unit is taken out
-                assert place == ("inline" if exact and chapter_inline else "named"), where
-            assert place, where  # inline or named: never neither, never both
-            seen.append((rank, set(heads), text))
+            for address, body in governing.items():  # inline or named: never neither, never both
+                place = _place(text, {address: body})
+                if exact or limit == bare:  # at the irreducible packet every matched unit is taken out
+                    assert place == ("inline" if exact and address in share else "named"), (where, address)
+                assert place, (where, address)
+            rest = {head for head in heads if head.endswith(REST_OF_A_CHAPTER)}  # offered, never promised: no larger packet owes it
+            assert not (rest and exact), where  # and it takes only room that nothing else needs
+            seen.append((rank, set(heads) - rest, text))
         for (before, heads, smaller), (after, more, larger) in zip(seen, seen[1:]):
             lost = {head for head in heads if not _holds(root, larger, head, touched)}
             assert not _exchange_faults(lost, more - heads, before, after, priority), (window, before, after, lost)
