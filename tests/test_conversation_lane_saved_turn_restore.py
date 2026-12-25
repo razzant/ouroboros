@@ -319,12 +319,12 @@ def _stop(system):
                                 stop_source="server_shutdown", retain_saved_work=True)
 
 
-def _boot(system, monkeypatch, root):
+def _boot(system, monkeypatch, root, waiting=None):
     system.workers.PENDING[:] = []
     system.workers.RUNNING.clear()
     _next_generation(monkeypatch, root)
     system.queue.init(root)
-    system.queue.restore_pending_from_snapshot()
+    system.queue.restore_pending_from_snapshot(waiting=waiting)
     monkeypatch.setattr(system.state, "budget_remaining", lambda *_a, **_k: 5.0)
     assert system.workers.ensure_worker_pool_started(allow_disabled_restart=True)
     system.workers.open_repo_writer_admission()
@@ -1077,6 +1077,59 @@ def test_a_turn_cut_before_its_first_save_comes_back_once_from_its_own_input(tmp
     _assert_seed_runs_once(system, tmp_path, turn, "restart")
 
 
+@pytest.mark.parametrize("persistent", [False, True], ids=["once", "for good"])
+@pytest.mark.parametrize("gap", ["result", "outbox", "ledger", "late result"])
+def test_a_read_that_fails_at_the_start_never_drops_a_turn_its_stop_gave_back(tmp_path, monkeypatch, gap, persistent):
+    """The stop proved that nothing of the turn ran and named it. A read that fails once at the start is asked again.
+    One that keeps failing ends the start with the queue and the receipt whole, and the next start gives the turn back."""
+    from ouroboros import delegate_recovery as dr, task_results, usage_accounting, utils
+    from ouroboros.store import StoreBusy
+    from supervisor import queue_snapshot, restart_retention as rr, task_admission
+    from tests.test_restart_saved_work import _ack
+
+    system = _system(tmp_path, monkeypatch)
+    turn = _carried_turn(system, tmp_path, metadata={"client_message_id": "cm-main"})
+    assert rr.prepare_restart_returns(tmp_path, system.workers.RUNNING, system.workers.PENDING,
+                                      transaction_id="tx-gap") == {turn.id}
+    _ack(tmp_path, "tx-gap")
+    _stop(system)
+    saved, receipt = system.queue.QUEUE_SNAPSHOT_PATH.read_bytes(), dr._read_restart_transaction(tmp_path, "tx-gap")
+
+    where = (queue_snapshot, "_restore_retained") if gap == "late result" else (task_admission, "seed_returnable")
+    reader = {"outbox": (utils, "read_json_strict"), "ledger": (usage_accounting, "usage_breakdown")}.get(
+        gap, (task_results, "load_task_result"))
+    step, read, inside, faults = getattr(*where), getattr(*reader), [], []
+
+    def within(*args, **kwargs):
+        inside.append(gap)
+        try:
+            return step(*args, **kwargs)
+        finally:
+            inside.pop()
+
+    def unanswered(*args, **kwargs):
+        if inside and (persistent or not faults) and (gap != "outbox" or Path(args[0]).name == "terminal_deliveries.json"):
+            faults.append(gap)
+            raise StoreBusy("another writer holds it") if gap == "ledger" else PermissionError(13, "in use")
+        return read(*args, **kwargs)
+
+    with monkeypatch.context() as start:
+        start.setattr(*where, within)
+        start.setattr(*reader, unanswered)
+        if persistent:
+            with pytest.raises(RuntimeError, match=f"saved about one work .{turn.id}. could not be read"):
+                _boot(system, monkeypatch, tmp_path, waiting=lambda *_: True)
+        else:
+            _boot(system, monkeypatch, tmp_path, waiting=lambda *_: True)
+    assert faults == [gap] * (1 + persistent)
+    if persistent:
+        assert system.queue.QUEUE_SNAPSHOT_PATH.read_bytes() == saved and not system.workers.PENDING
+        assert dr._read_restart_transaction(tmp_path, "tx-gap") == receipt
+        assert not ci.has_active_intent(tmp_path, turn.id, strict=True)
+        _boot(system, monkeypatch, tmp_path)
+    _assert_seed_runs_once(system, tmp_path, turn, "restart")
+
+
 @pytest.mark.parametrize("outcome", ["aborted", "completed"])
 def test_the_update_door_gives_back_a_turn_it_cut_in_preparation(tmp_path, monkeypatch, outcome):
     """88cb09a6 replayed on the managed Update door, whose census and stop are the ones that cut it."""
@@ -1109,7 +1162,7 @@ def test_an_unacknowledged_return_keeps_todays_interrupted_path(tmp_path, monkey
     assert ci.has_active_intent(tmp_path, turn.id, strict=True)
 
 
-@pytest.mark.parametrize("fact", ["nothing", "saved", "answer_delivered", "no_root", "call", "wake", "later_attempt",
+@pytest.mark.parametrize("fact", ["nothing", "saved", "answer_delivered", "answers_damaged", "no_root", "call", "wake", "later_attempt",
                                   "stopped", "model_called", "ledger_unreadable", "ledger_degraded"])
 def test_only_a_turn_with_no_effect_is_given_back_from_its_input(tmp_path, monkeypatch, fact):
     from supervisor.task_admission import seed_returnable
@@ -1122,6 +1175,8 @@ def test_only_a_turn_with_no_effect_is_given_back_from_its_input(tmp_path, monke
         _save_work(tmp_path, turn)
     elif fact == "answer_delivered":  # a no-tool answer saved non-gating, then sent
         register_delivery(tmp_path, delivery_id_for(turn.id, "done"))
+    elif fact == "answers_damaged":  # read, and it cannot tell: a start goes on without the turn, it never ends over this
+        (tmp_path / "state" / "terminal_deliveries.json").write_text("{", encoding="utf-8")
     elif fact == "no_root":  # nothing could have been saved, so no file proves nothing
         root = tmp_path / "missing-root"
     elif fact == "call":
@@ -1140,7 +1195,7 @@ def test_only_a_turn_with_no_effect_is_given_back_from_its_input(tmp_path, monke
                   "ledger_degraded": {"cost_accounting_status": "available", "total_rounds": 0,
                                       "ledger_integrity_degraded": True}}[fact]
         monkeypatch.setattr(system.queue, "reconstruct_task_cost", lambda *_a, **_k: ledger)
-    assert seed_returnable(root, task, attempt) is (fact == "nothing")
+    assert [seed_returnable(root, task, attempt, strict=strict) for strict in (False, True)] == [fact == "nothing"] * 2
 
 
 @pytest.mark.parametrize("door", ["acknowledged_restart", "owner_restart", "aborted_update"])

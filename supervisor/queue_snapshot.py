@@ -25,6 +25,7 @@ from supervisor.restart_returns import spend_queue_return, unread_work_words
 from supervisor.work_stop_migration import normalize_for_restore
 from supervisor.restart_retention import exact_pause_row as _exact_pause_row
 from supervisor.task_admission import (
+    SEED_RETURN,
     restore_terminalization_retry,
     restore_terminalization_retry_rows,
     restored_handoff_unproven,
@@ -415,7 +416,6 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
                                               saved_step_refusal, HOLD_SAVED_SLEEP_RECOVERY, unseen_pause)
     from supervisor.schedule_occurrence import (first_attempt, first_dispatch_unsent, restore_snapshot_dispatch,
                                                 restore_verdict, schedule_refusal_basis)
-    from supervisor.task_admission import SEED_RETURN
 
     from ouroboros.work_stop import clear_refusal, continuation_refusal, current_stop, writer_wait
 
@@ -1358,7 +1358,8 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list], *
             retry["fences"] = fences
         restored, changed = _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences,
             unseen_pauses, prior_roots, restored, direct_roots.get("incomplete", False),
-            selected_running=handoffs.keys() & set(transaction.get("return_ids") or ()),
+            selected_running=(handoffs.keys() | {str(row["id"]) for row in snapshot_pending if row.get(SEED_RETURN)})
+            & set(transaction.get("return_ids") or ()),
             wait_looks=receipt.get("verified_wait_looks"))
         if not any(fences[1:]) and (snapshot_pending or restored or not stale):
             if retry:  # its late pass sweeps these very latches, once their trees are dead in the live queue
@@ -1466,7 +1467,8 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
             if late and (task["id"] in _queue().RUNNING or any(row["id"] == task["id"] for row in _queue().PENDING)):
                 continue  # a park or grant that arrived during the read already has custody
             cancel_authority_unreadable = False
-            selected = task_id in selected_running and (task.get("_working_recovery") or {}).get("cause") == "restart"
+            selected = task_id in selected_running and (
+                task.get("_working_recovery") or task.get(SEED_RETURN) or {}).get("cause") == "restart"
             try:
                 existing = (read_selected_return_result(load_task_result, _queue().DRIVE_ROOT, task_id) if selected
                             else load_task_result(_queue().DRIVE_ROOT, task_id, strict=True))
