@@ -71,7 +71,8 @@ def _body_path(root: pathlib.Path, declared: Any) -> str:
     fixed = list(itertools.takewhile(lambda part: not set("*?[") & set(part), parts))
     if not fixed:
         return f"{'/'.join(parts)}/" if parts else ""
-    top, absolute = {entry.name for entry in root.iterdir()}, pathlib.PurePath(locator).is_absolute()
+    top = {entry.name for entry in root.iterdir()}
+    absolute = locator.startswith("/") or pathlib.PureWindowsPath(locator).is_absolute()  # as either kind of system writes it
 
     def lacking(tail: str) -> int:  # ``os.path`` answers False where the filesystem refuses the name itself (over-long)
         here = tail.split("/")

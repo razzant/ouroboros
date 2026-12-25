@@ -897,7 +897,7 @@ def test_start_run_leaves_other_routes_rotated_descriptor_lost_reply_and_unattac
 
     # 4. Lost response / transport error must NEVER tag.
     def drop(_request):
-        raise httpx.ConnectError("connection dropped after POST")
+        raise httpx.ReadError("connection dropped after POST")
 
     gw_drop, _ = _bound_continuation_gateway(tmp_path / "drop", drop)
     with pytest.raises(cx.ClaudexorUnavailable) as exc_drop:

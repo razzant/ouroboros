@@ -550,6 +550,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/delegate_accepted.py" = "D07"
 "ouroboros/delegate_resume.py" = "D07"
 "ouroboros/delegate_pending.py" = "D07"
+"ouroboros/delegate_unsent_start.py" = "D07"
 "ouroboros/delegate_progress.py" = "D07"
 "ouroboros/delegate_recovery.py" = "D07"
 "ouroboros/delegate_restart_records.py" = "D07"

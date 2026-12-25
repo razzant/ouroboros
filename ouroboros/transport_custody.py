@@ -208,22 +208,32 @@ def is_processing_refusal(error: Any) -> bool:
     return isinstance(error, ProcessingNotStarted) or getattr(error, "processing_refusal_conflict", False)
 
 
+# The httpx errors raised before any request byte can leave. ProxyError is tunnel establishment (CONNECT/SOCKS)
+# failing before any provider request exists: pre-dispatch by construction, like connects.
+CONNECT_PHASE = ("ConnectError", "ConnectTimeout", "PoolTimeout", "ProxyError")
+
+
+def _connect_phase_types() -> tuple:
+    try:
+        import httpx
+    except Exception:  # pragma: no cover - httpx ships with the runtime
+        return ()
+    return tuple(getattr(httpx, name) for name in CONNECT_PHASE)
+
+
+def connect_phase_failure(exc: BaseException) -> str:
+    """The httpx error type that kept ``exc``'s own request from leaving, or ''. Only its direct explicit cause
+    counts: a connect failure further down the chain belongs to another leg and says nothing about this one."""
+    return type(exc.__cause__).__name__ if isinstance(exc.__cause__, _connect_phase_types()) else ""
+
+
 def is_pre_dispatch_transport_failure(exc: BaseException) -> bool:
     """Return true only for exceptions raised before request bytes can be sent."""
     if is_processing_refusal(exc):
         return False
     if isinstance(exc, ProviderNotDispatched):
         return True
-    try:
-        import httpx
-
-        # ProxyError is tunnel establishment (CONNECT/SOCKS) failing before any
-        # provider request exists — pre-dispatch by construction, like connects.
-        safe_types = (
-            httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout,
-            httpx.ProxyError,
-        )
-    except Exception:  # pragma: no cover - httpx ships with the runtime
+    if not (safe_types := _connect_phase_types()):  # pragma: no cover - httpx ships with the runtime
         return False
     seen: set[int] = set()
     current: BaseException | None = exc
