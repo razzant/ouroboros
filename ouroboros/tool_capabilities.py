@@ -226,11 +226,11 @@ INERT_READ_TOOLS: frozenset[str] = frozenset({
 })
 
 # The known pure reads: a failed one stays in a card's details instead of warning that no review checked the result
-# (owner 06.11, A; _outcome_tool_errors.warns_without_review). Every parallel-safe read, plus reads that cannot run in
-# parallel. A tool not named here stays loud unless its leftover is details-only (a command that ran and failed, a call
-# refused before running: _outcome_tool_errors).
-# Note: inspect_route stays in PURE_READ_TOOLS (not INERT_READ_TOOLS / READ_ONLY_PARALLEL_TOOLS)
-# because refresh_catalog=True performs an outbound HTTP fetch to public OpenRouter /endpoints.
+# (owner 06.11, A; _outcome_tool_errors.warns_without_review). Every parallel-safe and every inert read, plus reads that
+# are neither. A tool not named here stays loud unless its leftover is details-only (a command that ran and failed, a
+# call refused before running: _outcome_tool_errors).
+# Note: inspect_route is named here and in neither set above because refresh_catalog=True performs an outbound HTTP
+# fetch to public OpenRouter /endpoints.
 PURE_READ_TOOLS: frozenset[str] = READ_ONLY_PARALLEL_TOOLS | INERT_READ_TOOLS | frozenset({
     "inspect_route", "browse_page", "view_image", "github_read",
 })
