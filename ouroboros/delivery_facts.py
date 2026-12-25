@@ -222,19 +222,31 @@ def settled(ctx: Any, names: Any) -> Dict[str, List[str]]:
     return {"told": sorted(told), "left": sorted(set(codes.values()) - told)}
 
 
+def note_settled(ctx: Any, usage: Dict[str, Any], names: Any = None) -> None:
+    """Every ending of a root that held words of my human says what it left, with or without a gist and forced ones
+    too: a later work that leaves a message open keeps it open, whatever an earlier one named. ``ended`` orders them."""
+    from ouroboros.task_results import resolve_ctx_lineage
+    from ouroboros.utils import utc_now_iso
+
+    usage.pop(SETTLED, None)
+    marks = {key: codes for key, codes in settled(ctx, names).items() if codes}
+    if marks and resolve_ctx_lineage(ctx)["is_root_task"]:
+        usage[SETTLED] = {**marks, "ended": utc_now_iso()}
+
+
 def accepted_completion(tool_ctx: Any, usage: Dict[str, Any]) -> None:
     """What an accepted selection, ordinary or forced, leaves on the run's usage: its gist, with the attempt that
     staged or forced that sentence (``wake_summary_own``, proven own only beside the terminal's owner:
     ``task_finalization``; none for a bound one), the work it answers, its fold and the sends that already spoke."""
-    from ouroboros.loop_completion_schema import written_by
+    from ouroboros.loop_completion_schema import fixed_arguments, written_by
 
     selected = getattr(tool_ctx, "_completion_selected", None) or {}
     for key, value in selected.items():
         if (key in {"wake_summary", "about_work_task_id"} and value) or (key == "fold_read" and value is True):
             usage[key] = value
-    usage.pop(SETTLED, None)
+    fixed = fixed_arguments(tool_ctx, str(selected.get("source") or "finish_task"), {"summary", "told"})
+    note_settled(tool_ctx, usage, selected.get("told") if selected.get("wake_summary") and not fixed else None)
     if selected.get("wake_summary"):
-        usage[SETTLED] = settled(tool_ctx, selected.get("told"))
         usage.pop("wake_summary_own", None)
         if (by := written_by(tool_ctx, selected, "summary")) is not None:
             usage["wake_summary_own"] = by

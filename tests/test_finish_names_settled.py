@@ -9,15 +9,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import memory_inventory as mi, memory_reading as reading, memory_view as mv
+from ouroboros import memory_inventory as mi, memory_reading as reading
 from ouroboros.chat_chain import format_address, row_address
 from ouroboros.chronicle_store import ChronicleStore
-from ouroboros.delivery_facts import settled
+from ouroboros.delivery_facts import SETTLED, note_settled, settled
 from tests import test_finish_silent_wake as quiet
 from tests.test_chronicle_telling import CHILD, ctx_for, read_rows, say, sha, tag, tell
 from tests.test_memory_fallback import _Light, _consciousness, _run, light_route
-from tests.test_memory_reading_follows_delivery import _append, _ctx, _finish, read
-from tests.test_memory_view_room import MAIN_TASK, _install, _view
+from tests.test_memory_reading_follows_delivery import _append, _finish, read
+from tests.test_memory_view_room import MAIN_TASK, _install
 from tests.test_memory_view_telling import span
 from tests.test_owner_words_stand import fact, open_in, over, start, whole, write
 
@@ -48,7 +48,7 @@ def test_a_finish_keeps_what_it_named_and_what_it_left(wake, name):
 @pytest.mark.parametrize("args,left", [
     ({"summary": "Shipped it."}, ["#" + "1" * 12, "#" + "2" * 12]),  # named nothing: an ordinary finish, never held for it
     ({"summary": "Shipped it.", "told": "everything"}, ["#" + "1" * 12, "#" + "2" * 12]),  # no list names nothing
-    ({"told": ["#" + "1" * 12]}, None),  # without a gist nothing says what became of it
+    ({"told": ["#" + "1" * 12]}, ["#" + "1" * 12, "#" + "2" * 12]),  # without a gist nothing says what became of it
 ])
 def test_an_empty_or_unreadable_name_closes_nothing_and_holds_no_answer(wake, args, left):
     stored = finished(wake, **args)
@@ -66,6 +66,34 @@ def test_only_the_exact_code_or_address_of_a_held_message_names_it(name, counts)
     assert settled(None, [name]) == {"told": [], "left": []}
 
 
+def test_an_ending_in_plain_words_says_what_it_leaves_and_a_helpers_says_nothing(wake):
+    wake.ctx.is_direct_chat, wake.ctx._held_owner_messages = False, held(1)
+    text, usage, trace, bus = wake.run([{"role": "assistant", "content": "Still at it."}])
+    assert quiet.emit(wake, text, usage, trace, bus=bus)[1]["read_spans"]["left"] == ["#" + "1" * 12]
+    for parent, kept in (("", True), ("root0001", False)):
+        ctx, usage = SimpleNamespace(_held_owner_messages=held(1), task_id="kid00001", parent_task_id=parent, task_metadata={}), {}
+        note_settled(ctx, usage)
+        assert (SETTLED in usage) is kept
+
+
+def test_a_forced_ending_keeps_what_it_held_open(tmp_path):
+    from ouroboros import loop_forced_finalization as forced
+    from tests.test_delivery_forced_finalization import _forced_test_context
+
+    _loop, registry, ctx, trace = _forced_test_context(tmp_path)
+    registry._ctx._held_owner_messages = held(1)
+    ctx.accumulated_usage[SETTLED] = {"told": ["#" + "1" * 12], "ended": "2026-11-17T10:00:00+00:00"}  # an earlier selection's
+    forced._record_forced_finalization(ctx, trace, reason_code="round_limit", source="host_fallback", candidate=None)
+    assert "told" not in ctx.accumulated_usage[SETTLED] and ctx.accumulated_usage[SETTLED]["left"] == ["#" + "1" * 12]
+
+
+@pytest.mark.parametrize("fixed", [{"told"}, {"summary"}, set()], ids=["the name", "the gist", "nothing"])
+def test_a_name_the_ceiling_fixed_is_not_mine(wake, monkeypatch, fixed):
+    monkeypatch.setattr("ouroboros.loop_completion_schema.fixed_arguments", lambda ctx, source="", names=(): sorted(fixed & set(names)))
+    stored = finished(wake, summary="Shipped it.", told=["#" + "1" * 12])
+    assert stored["read_spans"].get("told") == (None if fixed else ["#" + "1" * 12])
+
+
 def test_two_spellings_of_one_name_are_one_finish(wake):
     from ouroboros.tools.control_runtime import completion_request
 
@@ -77,9 +105,11 @@ def test_two_spellings_of_one_name_are_one_finish(wake):
 
 # --- the records that reach a named message ---------------------------------------------------------------------------
 
-def _ended(root, task, minute, *, told=(), left=(), gist="Two things were asked; the first is done.", attempt=1):
-    row = _finish(minute, 1, task, {**reading.NOTHING, "told": tag(*told), "left": tag(*left)}, wake_summary=gist,
-                  wake_summary_own=True, terminal_time={"attempt": {"task_id": task, "task_attempt": attempt}})
+def _ended(root, task, minute, *, told=(), left=(), ended=0):
+    """A finish stored at ``minute`` whose work ended then, or at ``ended``."""
+    row = _finish(minute, 1, task, {**reading.NOTHING, "told": tag(*told), "left": tag(*left),
+                                    "ended": f"2026-11-17T10:{ended or minute}:00+00:00"},
+                  wake_summary="Two things were asked; the first is done.", wake_summary_own=True)
     _append(root, row)
     return row
 
@@ -122,28 +152,15 @@ def test_the_last_ending_that_held_a_message_decides_wherever_the_telling_stops(
     assert tell(ctx, text="The evening.", over=[span(asked, last)])["ok"] and sha(asked) not in open_in(tmp_path)
 
 
-@pytest.mark.parametrize("named_by,taken", [(2, True), (1, False)], ids=["the finish shown", "another attempt's"])
-def test_a_writer_shown_only_the_gist_takes_what_that_very_finish_named(tmp_path, named_by, taken):
-    """The message was never shown whole: the gist that says what became of it carries it, as it carries a reply. A
-    retried work holds two finishes, and the gist shown is the second one's."""
+def test_a_finish_stored_late_does_not_outweigh_a_later_ending(tmp_path):
+    """Its answer was held up on the way: the work that called it done ended first, and its row stands last."""
     _install(tmp_path)
     asked = say(tmp_path, 30, "ship it")
-    gist = "Shipped, as they asked."
-    reply = say(tmp_path, 31, "Shipped: " + "every crate by row and by shelf, " * 12, direction="out",
-                task_id="done0001", root_task_id="done0001", reply_attempt=2)
-    ends = {n: {"told": [asked]} if n == named_by else {} for n in (1, 2)}
-    _ended(tmp_path, "done0001", 38, gist="Stopped halfway.", attempt=1, **ends[1])
-    finish = _ended(tmp_path, "done0001", 40, gist=gist, attempt=2, **ends[2])
-    snapshot, _whole = _view(tmp_path, MAIN_TASK)
-    form = ("F2", ("work:done0001:final",)), ("F7", (format_address(row_address(asked)),))  # the work's line, his address
-    drawn = mv.render_room(snapshot, mv.FloorLevel(form))
-    assert gist in drawn and "ship it" not in drawn
-    ctx = ctx_for(tmp_path, "gist0001")
-    ctx.context_fit_plan, ctx.active_context_mode = _ctx(snapshot, list(form)).context_fit_plan, "max"
-    reading.note_view(ctx, None, [{"role": "system", "content": drawn}])
-    saved = tell(ctx, text="It is shipped.", over=[span(asked, finish)], room_id="1")
-    assert saved["ok"] and sha(reply) not in open_in(tmp_path)
-    assert (sha(asked) not in open_in(tmp_path)) is taken
+    _ended(tmp_path, "more0001", 45, left=[asked])
+    late = _ended(tmp_path, "done0001", 50, told=[asked], ended=40)
+    ctx = ctx_for(tmp_path, "tell0001")
+    read_rows(ctx, 1, asked, late)
+    assert tell(ctx, text="The day.", over=[span(asked, late)])["ok"] and sha(asked) in open_in(tmp_path)
 
 
 def test_accepting_a_helpers_offer_keeps_what_my_finish_named_closed(tmp_path):
@@ -163,15 +180,18 @@ def test_accepting_a_helpers_offer_keeps_what_my_finish_named_closed(tmp_path):
     assert ChronicleStore(tmp_path).get(taken["node_id"])["metadata"]["told"]["kept"]  # the page's whole quote still stands
 
 
-def test_lights_page_holds_a_named_message_and_leaves_the_other_open(tmp_path, monkeypatch):
+def test_lights_page_takes_no_message_of_my_humans_named_or_not(tmp_path, monkeypatch):
+    """Light is not shown the finish that names them, so its page would hold words without what became of them."""
     _install(tmp_path)
-    done, asked = say(tmp_path, 30, "ship it"), say(tmp_path, 31, "and paint it blue")
-    _ended(tmp_path, "done0001", 40, told=[done], left=[asked])
+    done, mine = say(tmp_path, 30, "ship it"), say(tmp_path, 31, "Shipping " + "every crate, " * 40, direction="out")
+    _ended(tmp_path, "done0001", 40, told=[done])
     _consciousness(monkeypatch, False)
     light_route(monkeypatch).window = 80_000
     _rows, _short, facts = start(tmp_path, MAIN_TASK)
     for _page in range(12):  # Light tells one stretch of one room at a time
         _run(tmp_path, _Light('{"text": "What the day held.", "quotes": []}'), trace={mi.VIEW_TRACE_KEY: facts})
-        if sha(done) not in open_in(tmp_path):
+        if sha(mine) not in open_in(tmp_path):
             break
-    assert sha(done) not in open_in(tmp_path) and sha(asked) in open_in(tmp_path)
+    assert sha(mine) not in open_in(tmp_path) and sha(done) in open_in(tmp_path)
+    assert not any((record.get("metadata") or {}).get("told", {}).get("named")
+                   for record in ChronicleStore(tmp_path).records(kinds=("page",)))

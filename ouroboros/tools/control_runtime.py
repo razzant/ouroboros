@@ -1500,7 +1500,7 @@ def completion_request(ctx: ToolContext | None, arguments: object) -> tuple[dict
         "pending_review": arguments.get("pending_review"), "wake_silent": bool(silent) or None,
         "wake_summary": (not ignored and summary) or None, "fold_read": True if fold_read and not ignored else None,
         "swarm_comparison": arguments.get("swarm_comparison"), "ignored": ignored or None,
-        "about_work_task_id": work or None, "told": (summary and not ignored and settled(ctx, arguments.get("told"))["told"]) or None,
+        "about_work_task_id": work or None, "told": (arguments.get("told") and summary and not ignored and settled(ctx, arguments["told"])["told"]) or None,
     }, allow_empty=bool(silent), had_summary=bool(summary))
 
 

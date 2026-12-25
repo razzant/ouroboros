@@ -149,13 +149,15 @@ def _record_forced_finalization(
     # answer (`_forced_final_answer`) and the no-spend host-fallback fence
     # path (`_handle_budget_exceeded` -> `_forced_fallback_result`).
     ctx.accumulated_usage.setdefault("terminal_origin", TERMINAL_ORIGIN_HOST_NOTICE)
-    for key in ("wake_summary", "wake_summary_own", "fold_read", "about_work_task_id", "settled_messages"):  # Only the accepting exit publishes the author's
+    for key in ("wake_summary", "wake_summary_own", "fold_read", "about_work_task_id"):  # Only the accepting exit publishes the author's
         ctx.accumulated_usage.pop(key, None)  # sentence, with the attempt that staged it and what it folds into it.
     # Every rail returns this candidate's bytes. A wake's quiet selection stays
     # internal here too (the pipeline publishes only the host's outcome notice);
     # an ordinary replacement or the host's own fallback text is speech.
     tools = getattr(ctx, "tools", None)  # the task's facts live on its tool context, never on the round limits
     tools_ctx = getattr(tools, "_ctx", None)
+    from ouroboros.delivery_facts import note_settled
+    note_settled(tools_ctx, ctx.accumulated_usage)  # what it held stays open; only the accepting exit names any as settled
     for _flag in ("owner_message_sent", "main_message_sent", "main_message_sent_latest"):  # as the accepting exit: a run that spoke is never quiet
         if getattr(tools_ctx, f"_{_flag}", False): ctx.accumulated_usage[_flag] = True
     if getattr(candidate, "quiet", False):

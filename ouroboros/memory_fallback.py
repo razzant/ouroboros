@@ -50,7 +50,7 @@ from ouroboros.chronicle_store import ChronicleStore, PublishResult
 from ouroboros.consolidator import LIGHT_ANSWER_CEILING_TOKENS
 from ouroboros.dialogue_provenance import (memory_row_header, program_source, recorded_finality, render_memory_row,
                                            render_row_text, row_class)
-from ouroboros.memory_coverage import message_code, open_words, owner_words, settled, whose
+from ouroboros.memory_coverage import open_words, owner_words, whose
 from ouroboros.memory_floor import crowded_by_memory
 from ouroboros.memory_inventory import VIEW_TRACE_KEY, OpenSegment, ShortageFact, shortage_from_trace
 from ouroboros.memory_view_account import kept_quotes
@@ -621,9 +621,7 @@ def _page_input(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, b
         return None
     positions = {entry[0]["row_sha256"]: entry[2] for entry in segment.rows}
     every, lineage = _rows(root, read["rows"], positions), row_lineage(root)
-    his = [entry for _room, entry in open_words(root, ((unit.room_id, item.entry) for item in every), lineage, every=True)]
-    done = settled(root, his)  # one a finish of mine named is told like any other row
-    his = {id(entry) for entry in his if message_code(entry[0]) not in done}
+    his = {id(entry) for _room, entry in open_words(root, ((unit.room_id, item.entry) for item in every), lineage, every=True)}
     items = [item for item in every if id(item.entry) not in his]  # an old period's rows, before the frontier, go as they did
     owners = _owner_words(root, items)
     tail = ""
