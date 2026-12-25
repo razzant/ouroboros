@@ -260,7 +260,7 @@ When a tool starts a process for a task, `ouroboros/process_interpreters.py` dec
 
 ### Body switch at entry
 
-An adoption happens only at a restart that names the commit of the body candidate (§6.4 "Own-body candidates"). So every entry into my code first runs a small hook at the top of `ouroboros/__init__.py`. It uses only the standard library and, when no adoption is waiting, costs one failed attempt to open a file in Git's folder.
+An adoption happens only at a restart that names the commit of the body candidate (§6.4 "Adopting a candidate"). So every entry into my code first runs a small hook at the top of `ouroboros/__init__.py`. It uses only the standard library and, when no adoption is waiting, costs one failed attempt to open a file in Git's folder.
 
 A waiting adoption is carried out by code of the version that was running, kept in `state/body_adoption/` (`body_switch.py`). It replaces the files one by one, then the index, and moves the branch last, and only if it still points to the expected commit. An interrupted switch goes on by comparing contents. Then the packages are installed, if the change asks for that, and a new process starts with the new body: through exit code 42 under a launcher, otherwise in place on POSIX and as a child on Windows.
 
