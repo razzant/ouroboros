@@ -606,8 +606,10 @@ def test_receipt_sweep_reports_exact_ownership_store_failure(receipt_sweep, tmp_
         assert queue.task_has_live_ownership(broken) is True
         run_pass()
         assert sm._STEP_FAILURES == {step: 2}
-        assert any(record.exc_info and record.exc_info[1] is fault and step in record.getMessage()
-                   for record in caplog.records)
+        # Its kind, words and reason: the refusal is kept without the stack that would hold every body the pass read.
+        assert [(type(exc), str(exc), getattr(exc, "reason", None)) for record in caplog.records
+                if step in record.getMessage() and (exc := (record.exc_info or (None, None))[1])] == [
+            (type(fault), str(fault), getattr(fault, "reason", None))]
         assert task_results.load_task_result(tmp_path, healthy)["delegated_runs_unreconciled"] == []
         assert _receipts(tmp_path) == [broken]
         with store.open_store(tmp_path, write=False) as txn:

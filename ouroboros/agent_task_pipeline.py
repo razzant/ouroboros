@@ -1579,7 +1579,6 @@ def build_review_context(env: Any, *, canonical_root: Any = None) -> str:
                               + ['Historical review ledger: review_status().'])
         history = format_status_section(state, repo_dir=repo_dir)
         if history:
-            history = history.replace("## Advisory Pre-Review Status", "### Historical review ledger")
             lines.append("\n" + history)
 
         return HostSection('review_continuity', "\n".join(lines), operative)

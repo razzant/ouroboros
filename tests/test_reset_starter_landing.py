@@ -135,7 +135,8 @@ def test_registry_starter_declines_the_resolved_folder_before_repair(tmp_path, m
     adapter = SimpleNamespace(ok=True, sanitized_name="original", target_dirname="original",
                               provenance={"install_specs": {"auto": []}})
     monkeypatch.setattr(registry, "_clawhub_skills_root", lambda *_: bucket)
-    monkeypatch.setattr(registry, "_registry_info", lambda *_a, **_k: SimpleNamespace(is_plugin=False, latest_version="1"))
+    monkeypatch.setattr(registry, "_registry_info", lambda *_a, **_k: SimpleNamespace(
+        is_plugin=False, latest_version="1", slug="example"))
     monkeypatch.setattr(registry, "_registry_download", lambda *_a, **_k: SimpleNamespace(content=b"", sha256="x"))
     monkeypatch.setattr(registry, "_stage_archive", lambda *_a, **_k: staged)
     monkeypatch.setattr(registry, "adapt_openclaw_skill", lambda *_a, **_k: adapter)
@@ -878,7 +879,7 @@ def test_a_registry_folder_the_owner_uninstalled_is_refused_by_its_writer_at_the
     namesake = write_skill(tmp_path / "checkout", "example")  # the owner's own folder: the writer dodges its name
     kept = (namesake / "SKILL.md").read_bytes()
     monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", str(tmp_path / "checkout"))
-    final = "example-clawhub"
+    final = "example-owner"
     write_uninstall_tombstone(drive, final, source="clawhub", removed=None, bucket="clawhub")
     row = {"id": "catalog", "kind": "registry", "name": "catalog", "url": "http://127.0.0.1", "trust": "review"}
     item = {"id": "catalog/owner/slug", "name": "", "registry_slug": "owner/slug"}
@@ -895,7 +896,7 @@ def test_a_registry_folder_the_owner_uninstalled_is_refused_by_its_writer_at_the
     monkeypatch.setattr(installer, "find_item", lambda *_a, **_k: (row, item, {}))
     monkeypatch.setattr("ouroboros.deployment_extensions.install_refusal", lambda *_: "")
     monkeypatch.setattr(registry, "_registry_info",
-                        lambda *_a, **_k: SimpleNamespace(is_plugin=False, latest_version="1.0.0"))
+                        lambda *_a, **_k: SimpleNamespace(is_plugin=False, latest_version="1.0.0", slug="owner/slug"))
     monkeypatch.setattr(registry, "_registry_download", lambda *_a, **_k: SimpleNamespace(content=b"", sha256="x"))
     monkeypatch.setattr(registry, "_stage_archive", lambda *_a, **_k: SimpleNamespace(
         staging_dir=staging, has_plugin_manifest=False, cleanup=lambda: cleanups.append(True)))

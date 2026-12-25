@@ -251,7 +251,7 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "POST /api/skill-sources/{source_id}/refresh",
     "GET /api/skill-catalog",
     "GET /api/skill-catalog/search",
-    "GET /api/skill-catalog/item/{source_id}/{name}",
+    "GET /api/skill-catalog/item/{source_id}/{name:path}",
     "POST /api/skill-catalog/install",
     "POST /api/skills/{skill}/update",
     "POST /api/skills/{skill}/uninstall",
@@ -308,8 +308,8 @@ _SETTINGS_REFUSAL = "400,409,503:SettingsWriteRefusal"
 _SKILL_REFUSAL = "400,404,409:SkillActionRefusal"
 _LOGIN_JOB = "200:ClaudexorLoginJobResponse 400:ErrorResponse 404,410:ClaudexorLoginJobProblem 503:ErrorResponse"
 _MAINTENANCE = "400,409,503:ClaudexorMaintenanceProblem"
-_CLAWHUB_ERRORS = "400,404,429,502:ErrorResponse"
-_INSTALL = "200:MarketplaceInstallResponse 400:MarketplaceInstallResponse|ErrorResponse 404,429:MarketplaceInstallResponse"
+_CLAWHUB_ERRORS = "400,404,409,429,502:ErrorResponse"
+_INSTALL = "200:MarketplaceInstallResponse 400:MarketplaceInstallResponse|ErrorResponse 404,409,429:MarketplaceInstallResponse"
 _IN_LANE = "runs in the one skill lifecycle lane until it settles (watch GET /api/skills/lifecycle-queue)"
 _SOURCES_WRITE = "409,503:SettingsWriteRefusal"
 _INSTALL_REFUSAL = "404,409,429,502:SkillCatalogInstallResponse"
@@ -700,8 +700,8 @@ HTTP_SHAPES: dict[str, Shape] = {
                                     note="local cache only; a stale cache or refresh=1 starts a background fetch"),
     "GET /api/skill-catalog/search": Shape("200:SkillCatalogSearchResponse 500:ErrorResponse", query="q source sort cursor",
                                            note="registry (ClawHub) answers need the network; a failure is registry_error"),
-    "GET /api/skill-catalog/item/{source_id}/{name}": Shape(
-        "200:SkillCatalogItemDetailResponse 404,500:ErrorResponse",
+    "GET /api/skill-catalog/item/{source_id}/{name:path}": Shape(
+        "200:SkillCatalogItemDetailResponse 404,409,500:ErrorResponse",
         note="a pointer entry's files are fetched at its exact commit"),
     "POST /api/skill-catalog/install": Shape(
         f"200:SkillCatalogInstallResponse 400:ErrorResponse|SkillCatalogInstallResponse {_INSTALL_REFUSAL}",

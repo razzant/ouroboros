@@ -945,7 +945,7 @@ def use_finished_cli_task(monkeypatch, reader):
     monkeypatch.setattr(cli, "_await_cost_finality", lambda client, tid, result: result)
 
 
-def test_cli_patch_out_preserves_non_utf8_patch_bytes(tmp_path, monkeypatch, capsys):
+def test_cli_gives_a_non_utf8_patch_as_its_own_bytes_on_stdout_and_in_a_file(tmp_path, monkeypatch, capsysbinary):
     from ouroboros import cli
     from tests._task_file_http import task_file_client, use_cli_http
 
@@ -960,9 +960,31 @@ def test_cli_patch_out_preserves_non_utf8_patch_bytes(tmp_path, monkeypatch, cap
         use_finished_cli_task(monkeypatch, reader)
         assert cli.main(["run", "--no-stream", "--patch", "--patch-out", str(output), "fixture"]) == 0
     assert output.read_bytes() == captured
-    assert capsys.readouterr().out == captured.decode("utf-8", errors="replace")
+    assert capsysbinary.readouterr().out == captured  # `run --patch > fix.patch` applies
     assert [path for method, path in requests if "/artifacts/" in path] == [
         "/api/tasks/child/artifacts/workspace_patch.json", "/api/tasks/child/artifacts/workspace.patch"]
+
+
+def test_cli_names_on_stderr_the_files_its_result_does_not_hold(tmp_path, monkeypatch, capsys):
+    """The sentence of the card's Files row, for who asked from a terminal: beside the answer or the patch, never in it."""
+    from ouroboros import cli
+    from tests._task_file_http import task_file_client, use_cli_http
+
+    odd = {} if os.name == "nt" else {"\x1b[2J.env": b"KEY=1\n"}  # a name that would clear the reader's screen
+    ctx, _, _, records = publish_child_patch(tmp_path, monkeypatch, "text", additional={
+        **odd, ".env": b"KEY=1\n", "out/a.tmp": b"a", "out/b.tmp": b"b", "node_modules/x/index.js": b"x"})
+    patch = Path(records["workspace_patch"]["path"]).read_bytes().decode()
+    sentence = "Not included in the result: " + "\\x1b[2J.env, " * bool(odd) + ".env, out/*.tmp (2 files). These files are still in the folder.\n"
+    with task_file_client(ctx.drive_root) as http:
+        reader, _ = use_cli_http(monkeypatch, http)
+        use_finished_cli_task(monkeypatch, reader)
+        for flags, out in (([], None), (["--patch"], patch)):
+            assert cli.main(["run", "--no-stream", *flags, "fixture"]) == 0
+            said = capsys.readouterr()
+            assert said.err == sentence and "Not included" not in said.out and out in (None, said.out)
+        assert cli.main(["run", "--no-stream", "--jsonl", "fixture"]) == 0
+        said = capsys.readouterr()  # a program reads the rows themselves
+        assert said.err == "" and '"left_out"' in said.out
 
 
 @pytest.mark.parametrize("status, damage", [

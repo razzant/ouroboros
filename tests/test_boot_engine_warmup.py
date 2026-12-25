@@ -26,7 +26,6 @@ def boot(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(update_merge, "active_update_tx", lambda: scene.marker)
     monkeypatch.setattr(claudexor_daemon, "warm_owned_daemon", lambda: scene.warmed.append(1) or True)
-    monkeypatch.setattr("ouroboros.execution_domain.measure_generation_identity", lambda: None)
     monkeypatch.setattr("ouroboros.desktop_autostart.follow_moved_app", lambda: None)
     return scene
 

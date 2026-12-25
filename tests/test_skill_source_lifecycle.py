@@ -1167,10 +1167,11 @@ def test_a_registry_browse_is_one_page_in_its_order_with_search_shaped_items(mon
     assert asked[0][0] == "" and (asked[0][1]["sort"], asked[0][1]["cursor"]) == ("popular", None)
     assert asked[0][1]["limit"] == catalog.REGISTRY_BROWSE_PAGE
     item = page["items"][0]
-    assert (item["id"], item["registry_slug"], item["installed"]) == ("clawhub/self-improving-agent", "self-improving-agent", None)
+    assert (item["id"], item["registry_slug"], item["installed"]) == (
+        "clawhub/pskoett/self-improving-agent", "pskoett/self-improving-agent", None)
     assert (item["owner"], item["registry_stats"]) == ("pskoett", {"downloads": 491927})
     # The install path resolves exactly this id.
-    assert catalog.find_item(tmp_path, item["id"], rows=[row])[1]["registry_slug"] == "self-improving-agent"
+    assert catalog.find_item(tmp_path, item["id"], rows=[row])[1]["registry_slug"] == item["registry_slug"]
     catalog.registry_browse(row, sort="updated", cursor="abc")
     assert (asked[1][1]["sort"], asked[1][1]["cursor"]) == ("updated", "abc")
     catalog.registry_browse(row, sort="stars")

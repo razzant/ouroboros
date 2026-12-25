@@ -249,6 +249,23 @@ def test_every_skipped_file_is_named_and_what_tools_leave_is_one_row_with_its_co
     assert {"path": "part00.env", "reason": "dotenv secret"} in row["left_out"]
 
 
+def test_a_terminal_reads_the_sentence_of_the_card():
+    """The rows and the words of web/tests/result_files.test.js, and silence where nothing was left out or an older
+    server does not say."""
+    from ouroboros.workspace_patch_rules import left_out_line
+
+    rows = [{"path": f"big{index}.bin" if index else "a<b>.env", "reason": "why", **({"files": 2} if index == 1 else {})}
+            for index in range(9)]
+    record = {"kind": "workspace_patch_manifest", "left_out": rows, "left_out_total": 12}
+    names = ", ".join(["a<b>.env", "big1.bin (2 files)", *(f"big{index}.bin" for index in range(2, 8))])
+    assert left_out_line({"artifacts": [None, {"kind": "workspace_patch"}, record]}) == (
+        f"Not included in the result: {names}, … 4 more")
+    assert left_out_line({"artifacts": [{**record, "left_out": rows[:1], "left_out_total": 1}]}) == (
+        "Not included in the result: a<b>.env")
+    for result in ({}, {"artifacts": None}, {"artifacts": [{"kind": "workspace_patch_manifest"}]}):
+        assert left_out_line(result) == ""
+
+
 def test_a_persons_own_old_file_is_not_named_on_every_later_card(tmp_path):
     from datetime import datetime, timezone
 

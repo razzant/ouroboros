@@ -260,6 +260,7 @@ def test_cli_first_note_without_a_room_goes_where_its_agent_works(tmp_path, monk
     assert room("--origin-program", "codex", "--origin-session", "s-1") == {"workspace_path": here}
     assert room("--project", "p-1") == {"project_id": "p-1"}
     assert room("--workspace", str(repo)) == {"workspace_path": str(repo)}
+    assert room("--workspace-hex", str(repo).encode("utf-8").hex()) == {"workspace_path": str(repo)}
     assert room("--correlation-id", "ref-1") == {}  # its recipe named no folder: Main, as it was sent
     monkeypatch.chdir(repo)
     monkeypatch.setenv("OUROBOROS_PACKAGED_CLI", "1")

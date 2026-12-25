@@ -122,7 +122,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "persist_queue_snapshot",
     })),
     "supervisor/worker_assignment.py": ("supervisor/workers.py", "_pool", frozenset({
-        "DRIVE_ROOT", "PENDING", "RUNNING", "WORKERS",
+        "DRIVE_ROOT", "PENDING", "RUNNING", "STOP_OWED", "WORKERS",
         "_assignment_depth_reservation_admits",
         "_drop_assignable_evolution_tasks", "_drop_cancelled_pending",
         "_emit_task_done_terminal",
@@ -185,20 +185,11 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     "ouroboros/tools/git_plumbing.py": ("ouroboros/tools/git.py", "_git", frozenset({
         "_BINARY_EXTENSIONS", "_authorized_managed_update_resolver", "_record_commit_attempt", "_unstage_candidate",
         "acquire_exclusive_file_lock", "format_protected_paths",
-        "get_runtime_mode", "run_cmd", "system_repo_dir_for", "unlink_lockfile",
-        "write_text",
+        "get_runtime_mode", "run_cmd", "unlink_lockfile", "write_text",
     })),
     "ouroboros/tools/git_repo_edit.py": ("ouroboros/tools/git.py", "_git", frozenset({
-        "_CONTENT_OMITTED_PREFIX", "_authorized_managed_update_resolver",
-        "_binding_repo_rel", "_binding_targets_system_repo", "_check_shrink_guard",
-        "_current_runtime_mode", "_data_skill_path", "_invalidate_advisory",
-        "_str_match_replace", "build_resolved_resource_binding", "core_patch_notice",
-        "cross_skill_redirect_error", "decide_payload_short_form",
-        "is_protected_runtime_path", "is_skill_control_plane_path",
-        "mode_allows_protected_write", "normalize_repo_path",
-        "normalize_task_constraint", "protected_paths_in",
-        "protected_write_block_message", "resolve_payload_path", "safe_relpath",
-        "write_text",
+        "_binding_repo_rel", "_current_runtime_mode", "_invalidate_advisory",
+        "core_patch_notice", "mode_allows_protected_write", "protected_paths_in", "safe_relpath",
     })),
     "ouroboros/tools/git_review_cycle.py": ("ouroboros/tools/git.py", "_git", frozenset({
         "_acquire_git_lock",

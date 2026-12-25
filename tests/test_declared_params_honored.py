@@ -23,11 +23,10 @@ Regressions of the same class are pinned here:
 from __future__ import annotations
 
 import json
-from unittest.mock import MagicMock
 
 import pytest
 
-from ouroboros.tools.core import _data_read, _read_file, _write_file
+from ouroboros.tools.core import _read_file, _write_file
 from ouroboros.tools.edit_ops import _edit_batch
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from tests._workspace_git import git_repository
@@ -78,16 +77,16 @@ def test_read_file_start_char_windows_differ_and_a_repeat_returns_the_same_windo
 
 
 def test_data_read_cognitive_full_read_shortcut_yields_to_start_char(tmp_path):
-    """memory/* default reads return raw content; an explicit start_char is a
+    """memory/* default reads return the whole file; an explicit start_char is a
     cursor request and must be honored instead of silently swallowed."""
-    ctx = MagicMock()
-    ctx.drive_root = tmp_path
-    ctx.drive_path.side_effect = lambda p: tmp_path / p
-    target = tmp_path / "memory" / "scratchpad.md"
+    from tests._file_tools import data_read as _data_read
+
+    ctx = _ctx(tmp_path)
+    target = ctx.drive_root / "memory" / "scratchpad.md"
     target.parent.mkdir(parents=True)
     target.write_text("0123456789ABCDEFGHIJ\n", encoding="utf-8")
 
-    assert _data_read(ctx, "memory/scratchpad.md") == "0123456789ABCDEFGHIJ\n"
+    assert _data_read(ctx, "memory/scratchpad.md").endswith("     1\t0123456789ABCDEFGHIJ\n")
     sliced = _data_read(ctx, "memory/scratchpad.md", start_char=10)
     assert "(from char 10 of this window)" in sliced
     assert sliced.endswith("ABCDEFGHIJ\n") and "0123456789" not in sliced
@@ -133,7 +132,7 @@ def test_write_file_append_in_generic_batch_loop(tmp_path):
     res = _write_file(ctx, files=[
         {"path": "log_a.txt", "content": "tail-a"}, {"path": "log_b.txt", "content": "tail-b"},
     ], root="task_drive", mode="append")
-    assert "OK: wrote" in res and "PARTIAL_FAILURE" not in res
+    assert "OK: appended to" in res and "PARTIAL_FAILURE" not in res
     read_a = _read_file(ctx, "log_a.txt", root="task_drive")
     read_b = _read_file(ctx, "log_b.txt", root="task_drive")
     assert "head-a tail-a" in read_a, read_a
@@ -379,7 +378,7 @@ def test_declared_batch_items_keep_write_and_append_on_every_root(tmp_path, monk
             {"path": "b.txt", "content": contents[1]},
         ], root=root, mode=mode, **selectors)
         assert "TOOL_ARG_ERROR" not in result and "PARTIAL_FAILURE" not in result, result
-        assert result.startswith(("✅", "OK: wrote")), result
+        assert result.startswith(("✅", "OK: wrote", "OK: appended")), result
         assert f"file 1.root={root!r} ignored" in result
         assert f"file 1.mode={mode!r} ignored" in result
     assert "hello мир" in _read_file(ctx, "a.txt", root=root, **selectors)
@@ -474,6 +473,12 @@ def test_write_file_rejects_omitted_content_but_allows_explicit_empty_string(tmp
     (ctx.repo_dir / "keep.txt").write_text("existing\n", encoding="utf-8")
     empty_batch = registry.execute_result("write_file", {"path": "keep.txt", "files": []})
     assert empty_batch.status == "error" and empty_batch.code == "TOOL_ARG_ERROR", empty_batch
+    assert (ctx.repo_dir / "keep.txt").read_text(encoding="utf-8") == "existing\n"
+
+    # In a batch the item without its content emptied the file it named, as OK.
+    lacking = registry.execute_result("write_file", {"files": [{"path": "new.txt", "content": "n\n"}, {"path": "keep.txt"}]})
+    assert lacking.status == "error" and lacking.code == "TOOL_ARG_ERROR", lacking
+    assert "file 2 has no content" in lacking.text and not (ctx.repo_dir / "new.txt").exists()
     assert (ctx.repo_dir / "keep.txt").read_text(encoding="utf-8") == "existing\n"
 
     explicit = registry.execute_result("write_file", {"path": "empty.txt", "content": ""})
