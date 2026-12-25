@@ -707,7 +707,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (!clipboard) return;
         if (!(await canLeaveEditor())) return;
         const view = { request: viewRequest, revision: draftRevision };
-
+        showStatus(clipboard.mode === 'move' ? 'Moving {name}…' : 'Copying {name}…', 'muted', { name: clipboard.name });
         const data = await jsonPost('/api/files/transfer', {
             source_path: clipboard.path,
             destination_dir: destinationPath || '.',
@@ -740,7 +740,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (!result?.confirmed) return;
         const view = { request: viewRequest, revision: draftRevision };
         const directory = state.path || '.';
-
+        showStatus('Deleting {name}…', 'muted', { name });
         try {
             await jsonPost('/api/files/delete', { path, type });
         } catch (err) {  // refused: the list it was chosen from is old, so it is read again under the reason
@@ -765,7 +765,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (!(await canLeaveEditor())) return;
         const uploadPath = state.path || '.';
         const view = { request: viewRequest, revision: draftRevision };
-        const landed = [], left = [];
+        const landed = [], reasons = new Map();  // why a file could not land: the names it held back
         let uploaded = null, why = null;
 
         for (const file of files) {  // one that cannot land, a taken name, leaves the others their turn
@@ -774,13 +774,16 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
                 uploaded = await putNew(uploadPath, file);
                 landed.push(file.name);
             } catch (error) {
-                left.push(file.name);
                 why ??= error;
+                const { detail } = requestFailed(error, 'File already exists: {name}').params;
+                reasons.set(detail, [...(reasons.get(detail) || []), file.name]);
             }
         }
 
-        // What landed is in the folder: its list says so, with what did not and the first reason.
-        const but = why ? [say('Not uploaded: {names}.', { names: left.join(', ') }), requestFailed(why, 'File already exists: {name}')] : [];
+        // What landed is in the folder: its list says so, with every reason beside the names it held back, the taken ones last.
+        const but = [...reasons].sort(([a], [b]) => (a === undefined) - (b === undefined)).flatMap(([detail, names]) => (detail === undefined
+            ? [say('File already exists: {name}', { name: names.join(', ') })]
+            : [say('Not uploaded: {names}.', { names: names.join(', ') }), say('Request failed: {detail}', { detail: detail.replace(/[^.!?]$/, '$&.') })]));
         if (landed.length) await finishFileOperation(view, { directory: uploadPath, path: uploaded.path || '', type: 'file', but,
             message: why ? say('Uploaded {done} of {all}.', { done: landed.length, all: files.length })
                 : say('Upload complete: {names} in {path}.', { names: landed.join(', '), path: uploadPath }) });
