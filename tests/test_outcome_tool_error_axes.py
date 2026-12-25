@@ -411,6 +411,9 @@ def _patch(*files):
 
 
 _POST = {"skill": "slack", "extension_generation": "g", "tool": {"name": "post", "effect": "message", "target": "channel"}}
+_SAVE_OR_SEND = {**_POST, "tool": {"name": "post", "effect": "write", "target": "channel",
+                                   "sends": {"when": {"context": "send"}, "target": "channel"}}}
+_TO_MANY = [*(f"C{number}" for number in range(50)), {"_truncated": "... 1 more items"}]
 _LOOK = {"skill": "slack", "extension_generation": "g", "tool": {"name": "post", "effect": "read"}}
 _WROTE_A = {"changed_paths": ["a.py"], "resolved_root": "/work"}
 _ABC = [{"path": "a.py"}, {"path": "b.py"}, {"path": "c.py"}]
@@ -466,6 +469,10 @@ _MAKE = {"cmd": ["make"], "cwd": "app"}
                  [_call("ext_7_r_slack_post", declared=_POST, channel="C2", text="x")], "loud", id="skill-another-channel"),
     pytest.param(_call("ext_7_r_slack_post", "error", declared=_POST, channel="C1", text="x"),
                  [_call("ext_7_r_slack_post", declared=_POST, channel="C1", text="y")], "recovered", id="skill-same-channel"),
+    pytest.param(_call("ext_7_r_slack_post", "error", declared=_POST, channel=_TO_MANY),
+                 [_call("ext_7_r_slack_post", declared=_POST, channel=_TO_MANY)], "details", id="skill-recipients-the-log-cut"),
+    pytest.param(_call("ext_7_r_slack_post", "error", declared=_SAVE_OR_SEND, channel="C1", context="send"),
+                 [_call("ext_7_r_slack_post", declared=_SAVE_OR_SEND, channel="C1", context="save")], "loud", id="skill-saved-is-not-sent"),
     pytest.param(_call("ext_7_r_slack_post", "error", declared=_POST, channel="C1", outputs=["r.pdf"]),
                  [_call("write_file", path="r.pdf")], "loud", id="skill-whose-own-argument-is-called-outputs"),
     pytest.param(_call("send_file", "error", file_path="a.pdf"), [_call("send_file", file_path="b.pdf")], "loud", id="another-file-sent"),

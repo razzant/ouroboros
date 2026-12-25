@@ -346,21 +346,27 @@ _RETRY_TERMS = frozenset({"expect", "expected_revision", "expected_head_sha", "t
 
 
 def _same_act(call: Dict[str, Any], later: Dict[str, Any]) -> bool:
-    """Whether two calls of one tool to one address differ in nothing a retry may not change."""
+    """Whether two calls of one tool to one address differ in nothing a retry may not change. Lists the log cut may
+    differ in what it no longer shows, fifty recipients of more for instance."""
     one, two = (row["args"] if isinstance(row.get("args"), dict) else {} for row in (call, later))
-    return all(one.get(key) == two.get(key) or key in _RETRY_WORDS and key in one and key in two
-               for key in {*one, *two} - _RETRY_TERMS)
+
+    def same(key: str) -> bool:
+        value = one.get(key)
+        return value == two.get(key) and (not isinstance(value, list) or _listed(value) is not None)
+
+    return all(same(key) or key in _RETRY_WORDS and key in one and key in two for key in {*one, *two} - _RETRY_TERMS)
 
 
 def _call_address(call: Dict[str, Any]) -> Dict[str, Any]:
-    """What a call acts on, as its own record says it; empty when it does not. A skill's tool: the targets of the
-    declaration retained with this call. An MCP tool, or a gateway naming its target inside, declares none."""
+    """What a call acts on, as its own record says it; empty when it does not. A skill's tool: the kind of act and the
+    targets of the declaration retained with this call. An MCP tool, or a gateway naming its target inside, declares none."""
     from ouroboros.tool_effects import bound_declaration, effect_of, retained_descriptor, target_values
 
     args, tool = call.get("args") if isinstance(call.get("args"), dict) else {}, str(call.get("tool") or "")
     if (descriptor := retained_descriptor(call)) is not None:
         effect = effect_of(tool, ext_tool=descriptor, args=args) if bound_declaration(descriptor) is not None else None
-        return dict(target_values(effect, args)) if effect is not None and not effect.problem else {}
+        targets = target_values(effect, args) if effect is not None and not effect.problem else {}
+        return {"effect": effect.effect, **targets} if targets else {}
     if tool.startswith(("ext_", "mcp_")) or tool in {"place_reply", "call_tool", "call_mcp_tool"}:
         return {}
     named = next((found for keys in (_ADDRESS_ARGS, _CREATED_ARGS)
