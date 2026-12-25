@@ -1872,6 +1872,24 @@ def test_a_request_no_engine_release_reads_was_never_accepted(tmp_path, monkeypa
     assert snapshot["pending"] == [] and "closed_unpriced" not in snapshot
 
 
+@pytest.mark.parametrize("answer", ["not_found", "too_large"])
+def test_a_start_its_panel_sent_again_closes_by_the_same_proofs(tmp_path, monkeypatch, answer):
+    """Both sends had one key and one body, so the engine's word holds for either; a sender's word would not
+    (``delegate_unsent_start.unsent_admits``)."""
+    from ouroboros import delegate_invocation as inv, review_session_preparation, store
+
+    engine = _claims_engine(tmp_path)
+    if answer == "too_large":
+        monkeypatch.setattr(review_session_preparation, "ENGINE_POST_BODY_BYTES", 20)
+        engine.answer = (413, {"code": "invalid_request", "message": "request body too large"})
+    for _send in range(2):
+        _left_start(tmp_path)
+    with store.open_store(tmp_path, write=False) as txn:
+        assert txn.get_row(inv.INVOCATIONS, "left")[inv.REPLAYED] is True
+    closed, = _look(tmp_path, monkeypatch, engine)
+    assert closed["action"] == "invocation_closed" and c.invocation_record(tmp_path, "left")["state"] == "failed_definite"
+
+
 def test_a_start_another_lane_closed_meanwhile_is_not_closed_twice(tmp_path, monkeypatch):
     from ouroboros import review_session_preparation
 

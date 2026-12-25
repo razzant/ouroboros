@@ -446,7 +446,8 @@ def close_unclaimed(drive_root: Any, gateway: Any, record: Dict[str, Any], reaso
                     *, unsent: bool = False, wait: bool = True, **proof: Any) -> Dict[str, Any]:
     """Write the end of a start that has no claim, only while it is pending and no run names it (``delegate_engine_claims.
     admits`` asks both again for a RECEIPT) and, with UNSENT, only while no sender entered it; one still unsent is never
-    closed on an engine's decision, which would say less than its own record does."""
+    closed on an engine's decision, which would say less than its own record does. Any other may have been sent, even more
+    than once (``start_sent``): what the engine says of its key and body holds for every send."""
     from ouroboros import delegate_custody as custody
     from ouroboros import delegate_engine_claims as claims
     from ouroboros.delegate_invocation import snapshot, start_is_unsent
@@ -457,7 +458,7 @@ def close_unclaimed(drive_root: Any, gateway: Any, record: Dict[str, Any], reaso
             held, bound = snapshot(drive_root, [key])[key]
             written = (not bound and (held or {}).get("state") == "pending" and start_is_unsent(held) is unsent
                        and custody.emit(drive_root, custody.START_FAILED, {
-                           **claims.closing_facts(gateway, key, reason, held["request"]),
+                           **claims.closing_facts(gateway, key, reason, held["request"]), **({} if unsent else {"start_sent": True}),
                            **({claims.RECEIPT: receipt} if receipt else {}), **proof}))
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         log.warning("The closure of start %s was not recorded", key, exc_info=True)
