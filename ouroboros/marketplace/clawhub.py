@@ -183,7 +183,7 @@ def _redirect_handler() -> AllowlistRedirectHandler:
 def _build_opener(no_proxy: bool) -> urllib.request.OpenerDirector:
     handlers: List[Any] = [_redirect_handler()]
     if no_proxy:
-        handlers.append(urllib.request.ProxyHandler({}))
+        handlers.append(urllib.request.ProxyHandler(urllib.request.getproxies_environment()))
     return urllib.request.build_opener(*handlers)
 
 
