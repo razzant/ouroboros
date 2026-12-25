@@ -69,22 +69,30 @@ def test_unrelated_native_400_is_not_reclassified_as_context(install_http):
     assert getattr(raised.value, "status_code", None) == 400
 
 
-def test_cancellation_propagates_and_closes_native_stream(install_http):
-    class CancelledStream(httpx.AsyncByteStream):
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_cancellation_propagates_and_closes_native_stream(install_http, asynchronous):
+    class CancelledStream(httpx.SyncByteStream, httpx.AsyncByteStream):
         closed = False
 
-        async def __aiter__(self):
+        def __iter__(self):
             yield b'{"message":{"thinking":"unfinished"},"done":false}\n'
             raise asyncio.CancelledError()
 
-        async def aclose(self):
+        async def __aiter__(self):
+            for chunk in self:
+                yield chunk
+
+        def close(self):
             self.closed = True
+
+        async def aclose(self):
+            self.close()
 
     stream = CancelledStream()
     install_http(OllamaHTTP(lambda _: httpx.Response(200, stream=stream,
                                headers={"Content-Type": "application/x-ndjson"})))
     with pytest.raises(asyncio.CancelledError):
-        chat(asynchronous=True, stream=True)
+        chat(asynchronous=asynchronous, stream=True)
     assert stream.closed, "cancelled native requests must close their connection"
 
 

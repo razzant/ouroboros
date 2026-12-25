@@ -285,6 +285,7 @@ __all__ = [
     "_lockfile_manifest_for",
     "environment_roots",
     "exclude_reason_by_name",
+    "left_out_line",
     "left_out_rows",
     "legacy_manifest_mismatch",
     "recovery_overlaps",
@@ -477,6 +478,18 @@ def left_out_rows(manifest: Any, held: Iterable[str] = (), made: Callable[[str],
     return [{"path": next(iter(row["places"])) if len(row["places"]) == 1 else kind, "reason": row["reason"],
              **({"files": row["files"]} if row["files"] > 1 else {})}
             for kind, row in sorted(kinds.items(), key=lambda item: item[1]["aside"])]
+
+
+def left_out_line(result: dict) -> str:
+    """The files of this task that its result does not hold, in the words of the card's Files row
+    (``web/modules/result_files.js::leftOutHtml``), for a reader who has a terminal and no card."""
+    record = next((row for row in result.get("artifacts") or ()
+                   if isinstance(row, dict) and row.get("kind") == "workspace_patch_manifest"), {})
+    rows = record.get("left_out") or ()
+    names = [row["path"] + (f" ({row['files']:,} files)" if row.get("files") else "") for row in rows[:8]]
+    if (more := (record.get("left_out_total") or len(rows)) - len(names)) > 0:
+        names.append(f"… {more:,} more")
+    return f"Not included in the result: {', '.join(names)}" if names else ""
 
 
 def format_patch_exclusions(manifest: Any, carried=None, outcome: str = "retained", unstaged=()) -> str:

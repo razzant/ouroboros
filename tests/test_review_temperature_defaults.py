@@ -157,7 +157,7 @@ def _strict(gateway, monkeypatch):
     monkeypatch.setattr(gateway, "create_model_operation", checked)
 
 
-@pytest.mark.parametrize(("explicit", "asynchronous"), [(None, False), (0, True), (0.2, False)])
+@pytest.mark.parametrize(("explicit", "asynchronous"), [(None, False), (0, False), (0, True), (0.2, False)])
 def test_raw_default_hint_defers_but_explicit_temperature_stays_strict(setup, monkeypatch, asynchronous, explicit):
     root, gateway, client = setup
     _strict(gateway, monkeypatch)
@@ -185,6 +185,7 @@ def test_raw_default_hint_defers_but_explicit_temperature_stays_strict(setup, mo
 
 @pytest.mark.parametrize(("explicit", "expected", "asynchronous"), [
     (None, 0.2, False),
+    (0, 0, False),
     (0, 0, True),
     (0.7, 0.7, False),
 ])
@@ -513,16 +514,17 @@ def test_an_unreadable_value_refusal_beside_capability_wording_repairs_nothing(e
     assert _plan(error, hint=hint)[0] is None
 
 
-@pytest.mark.parametrize(("refusal", "origin", "asynchronous"), [
-    pytest.param("temperature rejected, only 3 attempts are allowed", "default_temperature", False, id='a-count-sync'),
-    pytest.param("temperature is fine, but custom_field must be one of 0, 1", "default_temperature", True, id='read-parameter-async'),
-    pytest.param((KIMI_REFUSAL, {"code": "insufficient_quota"}), "default_temperature", False, id='quota-code-sync'),
-    pytest.param("unsupported temperature: only 1 or less is allowed", "temperature", True, id='explicit-bound-async'),
-    pytest.param("invalid max_tokens: only 1 is allowed for temperature-less models", "default_temperature", False, id='a-compound-sync'),
-    pytest.param("unsupported value: temperature must be one of [0, 1", "default_temperature", True, id='unreadable-value-list-async'),
-    pytest.param(("unsupported temperature: only 1 is allowed", {"allowed_values": [0, 1, "2e-1"]}), "default_temperature", False, id='unreadable-typed-list-sync'),
-    pytest.param(("invalid parameter: temperature must be [0, 1; 0.2]", {"code": "invalid_value"}), "default_temperature", True, id='unreadable-value-code-async'),
-    pytest.param(("temperature is not supported; must be at most 1", {"param": "temperature", "code": "unsupported_value"}), "default_temperature", False, id='unsupported-value-code-sync'),
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(("refusal", "origin"), [
+    pytest.param("temperature rejected, only 3 attempts are allowed", "default_temperature", id='a-count'),
+    pytest.param("temperature is fine, but custom_field must be one of 0, 1", "default_temperature", id='read-parameter'),
+    pytest.param((KIMI_REFUSAL, {"code": "insufficient_quota"}), "default_temperature", id='quota-code'),
+    pytest.param("unsupported temperature: only 1 or less is allowed", "temperature", id='explicit-bound'),
+    pytest.param("invalid max_tokens: only 1 is allowed for temperature-less models", "default_temperature", id='a-compound'),
+    pytest.param("unsupported value: temperature must be one of [0, 1", "default_temperature", id='unreadable-value-list'),
+    pytest.param(("unsupported temperature: only 1 is allowed", {"allowed_values": [0, 1, "2e-1"]}), "default_temperature", id='unreadable-typed-list'),
+    pytest.param(("invalid parameter: temperature must be [0, 1; 0.2]", {"code": "invalid_value"}), "default_temperature", id='unreadable-value-code'),
+    pytest.param(("temperature is not supported; must be at most 1", {"param": "temperature", "code": "unsupported_value"}), "default_temperature", id='unsupported-value-code'),
 ])
 def test_a_refusal_that_authorizes_nothing_reaches_the_caller_unrepaired(api, refusal, origin, asynchronous):
     api.rule = lambda _payload: refusal
@@ -531,46 +533,47 @@ def test_a_refusal_that_authorizes_nothing_reaches_the_caller_unrepaired(api, re
     assert api.temperatures() == [0.2] and _records(api.root) == []
 
 
-@pytest.mark.parametrize(("values", "excludes_hint", "asynchronous"), [
-    pytest.param("0, 1, or 0.2", False, False, id='0, 1, or 0.2-False-sync'),
-    pytest.param("0, 1, and 0.2", False, True, id='0, 1, and 0.2-False-async'),
-    pytest.param("[0, 1, 0.2]", False, False, id='[0, 1, 0.2]-False-sync'),
-    pytest.param("0, 1, or 2", True, True, id='0, 1, or 2-True-async'),
-    pytest.param("0, 1, and 2", True, False, id='0, 1, and 2-True-sync'),
-    pytest.param("[0, 1, 2]", True, True, id='[0, 1, 2]-True-async'),
-    pytest.param("0, 1, or exactly 0.2", False, False, id='0, 1, or exactly 0.2-False-sync'),  # incomplete lists authorize nothing
-    pytest.param("0, 1, and", False, True, id='0, 1, and-False-async'),  # incomplete lists authorize nothing
-    pytest.param("0, 1, or 2, got 0.2", True, False, id='0, 1, or 2, got 0.2-True-sync'),  # a known trailing clause is not another allowed value
-    pytest.param("[0, 1], or 0.2", False, True, id='[0, 1], or 0.2-False-async'),
-    pytest.param("0, 1 (or 0.2)", False, False, id='0, 1 (or 0.2)-False-sync'),
-    pytest.param("(0, 1), or 0.2", False, True, id='(0, 1), or 0.2-False-async'),
-    pytest.param("0, 1 for temperature, or 0.2", False, False, id='0, 1 for temperature, or 0.2-False-sync'),
-    pytest.param("(0, 1)", True, True, id='(0, 1)-True-async'),
-    pytest.param("(0, 0.2)", False, False, id='(0, 0.2)-False-sync'),
-    pytest.param("[0, 1; 0.2]", False, True, id='[0, 1; 0.2]-False-async'),  # never closed
-    pytest.param("[0, 1", False, False, id='[0, 1-False-sync'),  # never closed
-    pytest.param("(0, 1; 0.2)", False, True, id='(0, 1; 0.2)-False-async'),  # never closed
-    pytest.param("(0, 1", False, False, id='(0, 1-False-sync'),  # never closed
-    pytest.param("(0, 1]", False, True, id='(0, 1]-False-async'),  # closed by the wrong bracket, or none
-    pytest.param("[0, 1)", False, False, id='[0, 1)-False-sync'),  # closed by the wrong bracket, or none
-    pytest.param("0, 1]", False, True, id='0, 1]-False-async'),  # closed by the wrong bracket, or none
-    pytest.param("0, 1)", False, False, id='0, 1)-False-sync'),  # closed by the wrong bracket, or none
-    pytest.param("[0, 1], [0.2]", False, True, id='[0, 1], [0.2]-False-async'),
-    pytest.param("[0, 1] or [0.2]", False, False, id='[0, 1] or [0.2]-False-sync'),
-    pytest.param("0, 1; 0.2", False, True, id='0, 1; 0.2-False-async'),  # the list runs on
-    pytest.param("0, 1. 0.2", False, False, id='0, 1. 0.2-False-sync'),  # the list runs on
-    pytest.param("0, 1\n0.2", False, True, id='0, 1\n0.2-False-async'),  # the list runs on
-    pytest.param("0, 1...", False, False, id='0, 1...-False-sync'),  # the list runs on
-    pytest.param("[0, 1]; or 0.2", False, True, id='[0, 1]; or 0.2-False-async'),
-    pytest.param("0, 1. and 0.2", False, False, id='0, 1. and 0.2-False-sync'),
-    pytest.param("0, 1. . .", False, True, id='0, 1. . .-False-async'),
-    pytest.param("0, 1 . . . 0.2", False, False, id='0, 1 . . . 0.2-False-sync'),
-    pytest.param("[ 0, 1 ]", True, True, id='[ 0, 1 ]-True-async'),
-    pytest.param("( 0 , 1 )", True, False, id='( 0 , 1 )-True-sync'),
-    pytest.param("[0, 1].", True, True, id='[0, 1].-True-async'),
-    pytest.param("[0, 1]; top_p must be 1", True, False, id='[0, 1]; top_p must be 1-True-sync'),
-    pytest.param("[(0, 1)]", False, True, id='[(0, 1)]-False-async'),  # beyond the grammar's one bracket: unread, so nothing is withdrawn
-    pytest.param("((0, 1))", False, False, id='((0, 1))-False-sync'),  # beyond the grammar's one bracket: unread, so nothing is withdrawn
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(("values", "excludes_hint"), [
+    pytest.param("0, 1, or 0.2", False, id='0, 1, or 0.2-False'),
+    pytest.param("0, 1, and 0.2", False, id='0, 1, and 0.2-False'),
+    pytest.param("[0, 1, 0.2]", False, id='[0, 1, 0.2]-False'),
+    pytest.param("0, 1, or 2", True, id='0, 1, or 2-True'),
+    pytest.param("0, 1, and 2", True, id='0, 1, and 2-True'),
+    pytest.param("[0, 1, 2]", True, id='[0, 1, 2]-True'),
+    pytest.param("0, 1, or exactly 0.2", False, id='0, 1, or exactly 0.2-False'),  # incomplete lists authorize nothing
+    pytest.param("0, 1, and", False, id='0, 1, and-False'),  # incomplete lists authorize nothing
+    pytest.param("0, 1, or 2, got 0.2", True, id='0, 1, or 2, got 0.2-True'),  # a known trailing clause is not another allowed value
+    pytest.param("[0, 1], or 0.2", False, id='[0, 1], or 0.2-False'),
+    pytest.param("0, 1 (or 0.2)", False, id='0, 1 (or 0.2)-False'),
+    pytest.param("(0, 1), or 0.2", False, id='(0, 1), or 0.2-False'),
+    pytest.param("0, 1 for temperature, or 0.2", False, id='0, 1 for temperature, or 0.2-False'),
+    pytest.param("(0, 1)", True, id='(0, 1)-True'),
+    pytest.param("(0, 0.2)", False, id='(0, 0.2)-False'),
+    pytest.param("[0, 1; 0.2]", False, id='[0, 1; 0.2]-False'),  # never closed
+    pytest.param("[0, 1", False, id='[0, 1-False'),  # never closed
+    pytest.param("(0, 1; 0.2)", False, id='(0, 1; 0.2)-False'),  # never closed
+    pytest.param("(0, 1", False, id='(0, 1-False'),  # never closed
+    pytest.param("(0, 1]", False, id='(0, 1]-False'),  # closed by the wrong bracket, or none
+    pytest.param("[0, 1)", False, id='[0, 1)-False'),  # closed by the wrong bracket, or none
+    pytest.param("0, 1]", False, id='0, 1]-False'),  # closed by the wrong bracket, or none
+    pytest.param("0, 1)", False, id='0, 1)-False'),  # closed by the wrong bracket, or none
+    pytest.param("[0, 1], [0.2]", False, id='[0, 1], [0.2]-False'),
+    pytest.param("[0, 1] or [0.2]", False, id='[0, 1] or [0.2]-False'),
+    pytest.param("0, 1; 0.2", False, id='0, 1; 0.2-False'),  # the list runs on
+    pytest.param("0, 1. 0.2", False, id='0, 1. 0.2-False'),  # the list runs on
+    pytest.param("0, 1\n0.2", False, id='0, 1\n0.2-False'),  # the list runs on
+    pytest.param("0, 1...", False, id='0, 1...-False'),  # the list runs on
+    pytest.param("[0, 1]; or 0.2", False, id='[0, 1]; or 0.2-False'),
+    pytest.param("0, 1. and 0.2", False, id='0, 1. and 0.2-False'),
+    pytest.param("0, 1. . .", False, id='0, 1. . .-False'),
+    pytest.param("0, 1 . . . 0.2", False, id='0, 1 . . . 0.2-False'),
+    pytest.param("[ 0, 1 ]", True, id='[ 0, 1 ]-True'),
+    pytest.param("( 0 , 1 )", True, id='( 0 , 1 )-True'),
+    pytest.param("[0, 1].", True, id='[0, 1].-True'),
+    pytest.param("[0, 1]; top_p must be 1", True, id='[0, 1]; top_p must be 1-True'),
+    pytest.param("[(0, 1)]", False, id='[(0, 1)]-False'),  # beyond the grammar's one bracket: unread, so nothing is withdrawn
+    pytest.param("((0, 1))", False, id='((0, 1))-False'),  # beyond the grammar's one bracket: unread, so nothing is withdrawn
 ])
 def test_the_complete_allowed_list_decides_withdrawal_and_learning(api, values, excludes_hint, asynchronous):
     refusal = "temperature must be one of " + values
@@ -830,6 +833,7 @@ def test_reasoning_recovery_composes_with_the_withdrawal(api, hint_first):
 
 @pytest.mark.parametrize(("hint_first", "asynchronous"), [
     pytest.param(False, False, id='carrier-first-sync'),
+    pytest.param(True, False, id='hint-first-sync'),
     pytest.param(True, True, id='hint-first-async'),
 ])
 def test_a_dropped_carrier_composes_with_the_withdrawal_and_its_memory(api, hint_first, asynchronous):

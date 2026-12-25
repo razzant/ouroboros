@@ -1548,7 +1548,6 @@ def test_the_boot_pass_reaches_no_remote_engine_and_the_first_periodic_pass_does
     host.state["run_states"] = {"run-boot": "running"}
     ssh, calls = len(host.ssh_calls()), len(host.state["calls"])
     monkeypatch.setattr(server_maintenance, "DATA_DIR", data)
-    monkeypatch.setattr(server_maintenance, "_installed_skill_names", lambda: None)
     monkeypatch.setattr(process_custody, "reap_orphaned_processes", lambda *a, **kw: [])
     server_maintenance._startup_custody_sweep()
     assert len(host.ssh_calls()) == ssh and len(host.state["calls"]) == calls  # no SSH, no engine request

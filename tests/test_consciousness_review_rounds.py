@@ -53,9 +53,10 @@ def test_a_consciousness_started_review_keeps_the_tree_category():
     assert scope(UsageScope()).category == "deep_self_review"
 
 
-def test_a_started_root_reads_the_mode_it_runs_in_but_the_wake_keeps_mains(tmp_path, monkeypatch):
-    """The dispatcher caps a started root to light (Act/Observe); its Runtime block says so. The
-    wake itself is a direct turn and keeps Main's block byte-identical (В31=B)."""
+def test_a_wake_and_a_root_it_started_read_the_mode_they_run_in(tmp_path, monkeypatch):
+    """The dispatcher caps a wake and a root it started to light (Act/Observe); the Runtime block, outside the prefix a
+    wake shares with Main (В31=B, ``test_i3_serialized_request_prefix_matches_an_owner_turn``), says so, and offers no
+    child that the cap refuses (``test_a_capped_tree_cannot_schedule_a_self_worktree_child``)."""
     import json
 
     from ouroboros.context import build_runtime_section
@@ -63,14 +64,20 @@ def test_a_started_root_reads_the_mode_it_runs_in_but_the_wake_keeps_mains(tmp_p
 
     env = _make_health_env(tmp_path)
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
-    started = {"id": "root-1", "type": "task", "metadata": dict(_wake_task("act")["metadata"])}
-    payload = json.loads(build_runtime_section(env, started).split("\n\n", 1)[1])
-    assert payload["runtime_mode"] == "light" and "forbids Ouroboros repo mutation" in payload["runtime_mode_rule"]
-    wake = {"id": "wake-1", "type": "task", "_is_direct_chat": True, "metadata": dict(_wake_task("act")["metadata"])}
-    payload = json.loads(build_runtime_section(env, wake).split("\n\n", 1)[1])
-    assert payload["runtime_mode"] == "advanced" and "runtime_mode_rule" not in payload
-    full = {"id": "root-2", "type": "task", "metadata": dict(_wake_task("full")["metadata"])}
-    assert json.loads(build_runtime_section(env, full).split("\n\n", 1)[1])["runtime_mode"] == "advanced"
+    monkeypatch.delenv("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", raising=False)
+    for direct in ({}, {"_is_direct_chat": True}):  # a root it started, and the wake itself
+        capped = {"id": "act-1", "type": "task", **direct, "metadata": dict(_wake_task("act")["metadata"])}
+        payload = json.loads(build_runtime_section(env, capped).split("\n\n", 1)[1])
+        assert payload["runtime_mode"] == "light" and "forbids Ouroboros repo mutation" in payload["runtime_mode_rule"]
+        assert payload["capabilities"]["mutative_subagent_surfaces"] == ["external_workspace", "genesis"]
+        looking = {"id": "observe-1", "type": "task", **direct, "metadata": dict(_wake_task("observe")["metadata"])}
+        payload = json.loads(build_runtime_section(env, looking).split("\n\n", 1)[1])
+        assert payload["runtime_mode"] == "light" and "user_files" not in payload["runtime_mode_rule"]
+        assert payload["capabilities"]["mutative_subagent_surfaces"] == [], "Observe starts read-only helpers alone"
+        full = {"id": "full-1", "type": "task", **direct, "metadata": dict(_wake_task("full")["metadata"])}
+        payload = json.loads(build_runtime_section(env, full).split("\n\n", 1)[1])
+        assert payload["runtime_mode"] == "advanced" and "runtime_mode_rule" not in payload
+        assert "self_worktree" in payload["capabilities"]["mutative_subagent_surfaces"]
 
 
 def test_an_integration_reads_the_mode_the_task_runs_in(monkeypatch):

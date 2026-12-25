@@ -22,8 +22,10 @@ def _metadata(status):
             "endpoints": {"available": [{"selected": True}]}}
 
 
-@pytest.mark.parametrize("case", ["filter", "effort", "affinity", "body-field"])
-def test_openrouter_routing_metadata_keeps_real_wire_repairs(isolated, case):
+@pytest.mark.parametrize(("case", "asynchronous"), [
+    ("filter", False), ("effort", False), ("affinity", False), ("affinity", True), ("body-field", False),
+    ("body-field", True)])
+def test_openrouter_routing_metadata_keeps_real_wire_repairs(isolated, case, asynchronous):
     body = payload(temperature=0.2, extra_body={"reasoning": {"effort": "high"}, "session_id": "sticky-fixture"})
     body.pop("reasoning_effort")
     expected = copy.deepcopy(body)
@@ -54,7 +56,7 @@ def test_openrouter_routing_metadata_keeps_real_wire_repairs(isolated, case):
             raise http_error(reply["code"], refused)
         return received
 
-    assert run_driver(create, body, target(), asynchronous=case in {"affinity", "body-field"}) is received
+    assert run_driver(create, body, target(), asynchronous=asynchronous) is received
     assert calls == [body, expected]
     first, second = rows(isolated)
     assert first["attempt_id"] != second["attempt_id"]

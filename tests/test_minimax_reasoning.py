@@ -97,8 +97,10 @@ def _response(message, finish="tool_calls"):
 
 @pytest.mark.parametrize(("carrier", "model", "stream", "asynchronous"), [
     ("reasoning_content", "minimax::MiniMax-M3.1", False, False),
+    ("reasoning_details", "minimax::MiniMax-M3.1-Flash", True, False),
     ("reasoning_details", "minimax::MiniMax-M3.1-Flash", True, True),
     ("both", "minimax::MiniMax-M3.1", False, False),
+    ("absent", "minimax::MiniMax-M3.1-Flash", True, False),
     ("absent", "minimax::MiniMax-M3.1-Flash", True, True),
 ])
 def test_same_route_tool_continuation_keeps_exact_carriers(isolated, make_client, asynchronous, stream, model, carrier):
@@ -166,7 +168,7 @@ def test_unknown_and_empty_shapes_are_retained_without_display_coercion(isolated
     assert body == original
 
 
-@pytest.mark.parametrize(("stream", "asynchronous"), [(False, True), (True, False)])
+@pytest.mark.parametrize(("stream", "asynchronous"), [(False, False), (False, True), (True, False)])
 def test_host_capsules_are_removed_without_editing_opaque_carriers(isolated, make_client, asynchronous, stream):
     raw = {"opaque": {"_context_capsule": {"signature": "provider-owned=="}, "keep": [False, "π"]}}
     reasoning = {"reasoning_details": copy.deepcopy(raw), "reasoning_content": copy.deepcopy(raw)}

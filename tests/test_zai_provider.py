@@ -601,8 +601,9 @@ class TestEffortCarriage:
 
 
 @pytest.mark.parametrize(('finish', 'mode'), [
-    ('network_error', 'stream'), ('sensitive', 'json'), ('model_context_window_exceeded', 'async'),
-    ('network_error', 'late'), ('network_error', 'json_async'), ('tool_calls', 'stream'),
+    ('network_error', 'stream'), ('sensitive', 'json'), ('model_context_window_exceeded', 'stream'),
+    ('model_context_window_exceeded', 'async'), ('network_error', 'late'), ('network_error', 'json'),
+    ('network_error', 'json_async'), ('tool_calls', 'stream'),
     ('tool_calls', 'json'), ('network_error', 'compatible'), ('network_error', 'json_tokens'),
     ('network_error', 'stream_tokens'), ('network_error', 'stream_unmetered'), ('sensitive', 'json_unmetered'),
 ])
@@ -697,8 +698,9 @@ def test_tool_batch_needs_an_uninterrupted_reply(isolated, monkeypatch, finish, 
             assert retained['choices'][0]['message']['tool_calls'] == calls
 
 
-@pytest.mark.parametrize('nested_bill', [False, True], ids=['route-health', 'nested-bill'])
-def test_interrupted_json_keeps_its_bill_and_leaves_connection_health_alone(isolated, nested_bill):
+@pytest.mark.parametrize(('nested_bill', 'asynchronous'), [(False, False), (True, False), (True, True)],
+                         ids=['route-health', 'nested-bill', 'nested-bill-async'])
+def test_interrupted_json_keeps_its_bill_and_leaves_connection_health_alone(isolated, nested_bill, asynchronous):
     from types import SimpleNamespace
 
     import httpx
@@ -724,7 +726,7 @@ def test_interrupted_json_keeps_its_bill_and_leaves_connection_health_alone(isol
     else:
         body['usage']['cost'] = 0.25  # No error sidecar to hide the arguments from a refusal reader.
     with pytest.raises(RuntimeError, match='Interrupted tool batch') as caught:
-        run_driver(lambda **_: SimpleNamespace(model_dump=lambda: body), request, route, asynchronous=nested_bill)
+        run_driver(lambda **_: SimpleNamespace(model_dump=lambda: body), request, route, asynchronous=asynchronous)
 
     row, = rows(isolated)
     capture = caught.value.physical_attempt_capture
@@ -748,7 +750,7 @@ def test_interrupted_json_keeps_its_bill_and_leaves_connection_health_alone(isol
         raise AuthenticationError(error['message'], response=response, body=error)
 
     with pytest.raises(AuthenticationError) as control:
-        run_driver(refuse, request, route, asynchronous=nested_bill)
+        run_driver(refuse, request, route, asynchronous=asynchronous)
 
     kept_row, refusal_row = rows(isolated)
     control_capture = control.value.physical_attempt_capture
@@ -984,8 +986,9 @@ def test_zai_standalone_stream_error_checks_the_freshness_of_zero(isolated, monk
     assert not estimates
 
 
-@pytest.mark.parametrize('shape', ['delta', 'snapshot', 'repeated-snapshot', 'quiet'])
-def test_zai_timeout_observes_output_before_rejecting_the_frame(isolated, shape):
+@pytest.mark.parametrize(('shape', 'asynchronous'), [
+    ('delta', False), ('snapshot', False), ('snapshot', True), ('repeated-snapshot', False), ('quiet', False)])
+def test_zai_timeout_observes_output_before_rejecting_the_frame(isolated, shape, asynchronous):
     from ouroboros.llm_stream import ProviderStreamError
     from ouroboros.transport_custody import attempt_custody_event_fields, attempt_end_known
 
@@ -1001,7 +1004,7 @@ def test_zai_timeout_observes_output_before_rejecting_the_frame(isolated, shape)
             first['choices'][0]['message'] = failed['choices'][0]['message'].copy()
     with pytest.raises(ProviderStreamError) as caught:
         run_driver(lambda **_: WireResponse(sse(first, failed)), payload(stream=True), _zai_target(),
-                   asynchronous=shape == 'snapshot')
+                   asynchronous=asynchronous)
 
     failure = caught.value
     facts = attempt_custody_event_fields(failure)
@@ -1043,10 +1046,10 @@ def test_zai_later_timeout_repeats_the_erased_output_once(wire_env, monkeypatch,
     answer, _ = call_llm_with_retry(llm, [{'role': 'user', 'content': 'Read'}], 'zai::glm-5.3', None,
         'low', 3, wire_env / 'logs', CHILD, 1, None, usage, 'task', configured_api_child=True)
 
-    assert answer is None  # The fixture's tool-call bytes are never dispatched as a tool.
-    if shape == 'name-only':
-        assert len(llm.sent) == 1 and TIMEOUT_REPEAT_KEY not in usage
+    if shape == 'name-only':  # Nothing was received: a timeout like any other, whatever text it echoes.
+        assert answer['content'] == 'Recovered answer.' and TIMEOUT_REPEAT_KEY not in usage
     else:
+        assert answer is None  # The fixture's tool-call bytes are never dispatched as a tool.
         assert len(llm.sent) == 2
         first_payload, repeat_payload = ({key: value for key, value in send.items() if key != 'timeout'} for send in llm.sent)
         assert first_payload == repeat_payload
@@ -1110,9 +1113,12 @@ def test_zai_same_frame_conflict_survives_counter_growth(isolated, outer, inner,
         assert row['cost_invalid'] and row['reservation_upper_bound_usd'] == 1.0
 
 
-@pytest.mark.parametrize('case', ['mixed', 'trailing', 'standalone', 'compatible', 'overflow', 'ordinary-overflow'])
+@pytest.mark.parametrize(('case', 'asynchronous'), [
+    ('mixed', False), ('trailing', False), ('trailing', True), ('standalone', False), ('compatible', False),
+    ('overflow', False), ('ordinary-overflow', False)])
 @pytest.mark.parametrize('configured_api_child', [False, True], ids=['primary', 'api-child'])
-def test_zai_private_interruption_projects_only_host_diagnostics(isolated, monkeypatch, case, configured_api_child):
+def test_zai_private_interruption_projects_only_host_diagnostics(isolated, monkeypatch, case, asynchronous,
+                                                                 configured_api_child):
     from ouroboros import loop_llm_call
     from ouroboros.llm_stream import ProviderStreamError
     from ouroboros.loop_transport import _provider_terminal_text, owner_provider_answer
@@ -1131,7 +1137,7 @@ def test_zai_private_interruption_projects_only_host_diagnostics(isolated, monke
     call = {'index': 0, 'id': 'one', 'type': 'function', 'function': {'name': 'capture', 'arguments': '{}'}}
     vendor_type, vendor_words, upstream = 'fixture_vendor_type', 'Fixture vendor sentence', 'fixture_upstream_label'
     if case == 'trailing':
-        vendor_words = 'Fixture echoed text: quota exceeded'  # The original ladder files this 408 as non-retryable quota.
+        vendor_words = 'Fixture echoed text: quota exceeded'  # A 408 is a timeout whatever text it echoes.
     overflow = case.endswith('overflow')
     status = 400 if overflow else 408
     if overflow:
@@ -1145,13 +1151,12 @@ def test_zai_private_interruption_projects_only_host_diagnostics(isolated, monke
         final['choices'] = chunk(finish='sensitive')['choices']
     with pytest.raises(ProviderStreamError) as caught:
         run_driver(lambda **_: WireResponse(sse(*prefix, final)), payload(stream=True), route,
-                   asynchronous=case == 'trailing')
+                   asynchronous=asynchronous)
 
     failure = caught.value
     ordinary = loop_llm_call.classify_llm_exception(ProviderStreamError(failure.body))
     classified = loop_llm_call.classify_llm_exception(failure)
-    expected = (('context_overflow', False) if overflow else
-                ('quota_exhausted', False) if case == 'trailing' else ('provider_transient', True))
+    expected = ('context_overflow', False) if overflow else ('provider_transient', True)
     assert (ordinary.kind, ordinary.retry_same_request) == expected
     assert (classified.kind, classified.retry_same_request) == expected
     row, = rows(isolated)
@@ -1320,8 +1325,11 @@ def test_zai_early_quota_refusal_still_opens_wait_and_connection_notice(isolated
     _assert_zai_quota_access_outcome(isolated, monkeypatch, caught.value, after_output=False)
 
 
-@pytest.mark.parametrize('ending', ['prior', 'same-frame', 'eof', 'timeout', 'timeout-504', 'timeout-typed', 'standalone'])
-def test_zai_mixed_error_usage_is_drained_only_for_a_completed_interruption(isolated, monkeypatch, ending):
+@pytest.mark.parametrize(('ending', 'asynchronous'), [
+    ('prior', False), ('same-frame', False), ('same-frame', True), ('eof', False), ('timeout', False),
+    ('timeout-504', False), ('timeout-typed', False), ('standalone', False)])
+def test_zai_mixed_error_usage_is_drained_only_for_a_completed_interruption(isolated, monkeypatch, ending,
+                                                                            asynchronous):
     from ouroboros.llm_stream import IncompleteProviderStream, ProviderStreamError, RejectedProviderStream
     from ouroboros.transport_custody import attempt_end_known
 
@@ -1342,7 +1350,7 @@ def test_zai_mixed_error_usage_is_drained_only_for_a_completed_interruption(isol
                 ProviderStreamError if timeout or ending == 'standalone' else RejectedProviderStream)
     with pytest.raises(expected) as result:
         run_driver(lambda **_: WireResponse(sse(*frames, done=ending != 'eof')), payload(stream=True), _zai_target(),
-                   asynchronous=ending == 'same-frame')
+                   asynchronous=asynchronous)
     error = result.value
     assert type(error) is expected
     if expected is ProviderStreamError:

@@ -182,6 +182,7 @@ def test_an_ordinary_round_send_keeps_the_grant(replay, fits):
 
 @pytest.mark.parametrize(("reject_on", "asynchronous"), [
     pytest.param(1, False, id='first_send-sync'),
+    pytest.param(2, False, id='correlated_send-sync'),
     pytest.param(2, True, id='correlated_send-async'),
 ])
 def test_a_bound_check_refusal_is_the_original_refusal_only_after_a_grant(replay, asynchronous, reject_on):
@@ -205,6 +206,7 @@ def test_a_bound_check_refusal_is_the_original_refusal_only_after_a_grant(replay
 
 @pytest.mark.parametrize(("control", "asynchronous"), [
     pytest.param("deadline", False, id='deadline-sync'),
+    pytest.param("cancelled", False, id='cancelled-sync'),
     pytest.param("cancelled", True, id='cancelled-async'),
     pytest.param("owner_pause", False, id='owner_pause-sync'),
 ])

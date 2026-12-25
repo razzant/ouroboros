@@ -484,7 +484,9 @@ def test_an_unknown_layer_is_refused(governance_root):
 SKILL_RULE_TEXT = {
     "docs/architecture/10-key-invariants.md": "Key invariant: skill gates do not collapse.",
     "docs/architecture/12-host-service-companions-and-chat-ids.md": "Companion processes are declared.",
+    "docs/architecture/12-places-links-and-meetings.md": "A connector reports and does not judge.",
     "docs/architecture/13-external-skills-layer.md": "The external skills layer binds the payload.",
+    "docs/architecture/13-live-calls-and-built-in-skills.md": "The speech model is only a voice.",
     "docs/development/03-module-size-and-complexity.md": "Modules target roughly 1000 lines.",
 }
 PLUGIN_API_TEXT = "class PluginAPI:\n    def register_tool(self): ...\n"

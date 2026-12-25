@@ -1042,17 +1042,19 @@ def test_a_5xx_teaches_the_route_only_when_it_meets_it_again(tmp_path, monkeypat
         assert bool(local_role_order._records) is strict
 
 
-def test_calls_sharing_one_bound_share_its_one_repair(install_http, monkeypatch, data_root):  # noqa: F811
-    """The host's repair widens a caller's bound once, however many coroutines share it: two calls in one
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_calls_sharing_one_bound_share_its_one_repair(install_http, monkeypatch, data_root, asynchronous):  # noqa: F811
+    """The host's repair widens a caller's bound once, however many threads or coroutines share it: two calls in one
     ``physical_attempt_limit(2)`` against a strict server make three sends between them, not four."""
     import asyncio
 
     posts = _strict_v1(install_http, monkeypatch, lambda n: (400, ROLES))
 
     async def call(label):
+        client, asked = LLMClient(), dict(messages=[{"role": "user", "content": label}], tools=TOOLS, max_tokens=64,
+                                          model="openai-compatible::mock-model", reasoning_effort="high", no_proxy=True)
         with sc.main_send_scope(POLICY, []):
-            return await LLMClient().chat_async([{"role": "user", "content": label}], "openai-compatible::mock-model",
-                                                tools=TOOLS, max_tokens=64, reasoning_effort="high", no_proxy=True)
+            return await (client.chat_async(**asked) if asynchronous else asyncio.to_thread(client.chat, **asked))
 
     async def both():
         with ua.physical_attempt_limit(2):
@@ -1394,8 +1396,10 @@ def test_a_forced_final_with_an_image_on_native_ollama_admits_either_turn_order(
         assert _users(answers[2][0]) == _users(answers[1][0]) < _users(answers[0][0])
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("lane", ["/v1", "native Ollama"])
-def test_the_repair_and_its_record_reach_the_async_lanes(tmp_path, monkeypatch, install_http, data_root, lane):  # noqa: F811
+def test_the_repair_and_its_record_reach_the_async_lanes(tmp_path, monkeypatch, install_http,  # noqa: F811
+                                                         data_root, lane, asynchronous):  # noqa: F811
     """``chat_async`` repairs as ``chat`` does (``_create_chat_completion_with_retries_async``,
     ``chat_ollama_async`` with ``alternating_sent_async``): one refusal, the alternating copy taken in the same call,
     the record, and the next call sent that copy at once."""
@@ -1408,7 +1412,7 @@ def test_the_repair_and_its_record_reach_the_async_lanes(tmp_path, monkeypatch, 
     install_http(server)
     _compatible_target(monkeypatch, V1 if lane == "/v1" else OLLAMA)
     for _call in range(2):
-        _message, usage = _send(rows, asynchronous=True)
+        _message, usage = _send(rows, asynchronous=asynchronous)
         assert isinstance(usage["wire_layout"][ALTERNATING_TURNS_KEY], dict)
     assert [status for _body, _shown, status in answers] == [400, 200, 200] and local_role_order._records
 

@@ -11,6 +11,7 @@ import pytest
 
 import ouroboros.openai_chat_dispatch as dispatch
 from ouroboros.context_fit import estimate_context_prompt_tokens
+from ouroboros.request_wire_refusal import read_wire_rejection
 from ouroboros.request_wire_receipts import (
     WireCandidateSpec,
     bind_wire_candidate,
@@ -96,26 +97,23 @@ def _initial_custom_candidate():
 
 def test_history_exception_cannot_advance_the_dialect_ladder():
     candidate = _initial_custom_candidate()
-    error = _HistoryError()
-    assert dispatch.exact_tool_dialect_rejection(error, candidate) is False
+    refusal = read_wire_rejection(_HistoryError())
+    assert dispatch.exact_tool_dialect_rejection(refusal, candidate) is False
     assert dispatch.plan_direct_openai_dialect_candidate(
         target=_target(),
         source_payload=_dispatch_source(),
         current=candidate,
-        error=error,
-        body_error=False,
+        refusal=refusal,
     ) is None
 
 
 def test_history_body_error_cannot_advance_the_dialect_ladder():
     candidate = _initial_custom_candidate()
-    error = _HistoryError().body["error"]
     assert dispatch.plan_direct_openai_dialect_candidate(
         target=_target(),
         source_payload=_dispatch_source(),
         current=candidate,
-        error=error,
-        body_error=True,
+        refusal=read_wire_rejection(_HistoryError().body["error"]),
     ) is None
 
 

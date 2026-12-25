@@ -734,87 +734,96 @@ def test_the_schema_weight_shown_is_the_weight_loaded(registry):
     assert f"call schemas ≈{tool_schema_tokens(gitlab)} tokens" in full
 
 
-# sha256 of every map form of ``tests._memory_scale_fixture.mcp_registry``'s default shape (twelve servers with long,
-# multi-line, quoted instructions), recorded from the code of origin/ouroboros 4fe3767cf: (Low/Max, Nano) per actor.
-# Nano and Low/Max carry every server's instructions; only a reviewed change of the map renews them.
-# Renewed for #4951 from d6fdb731 (whose code still gave the earlier hashes) to c678579e: every form names
-# inspect_route where it named inspect_subagent, now its hidden alias (#4941); Main's Low/Max also carry the
-# reviewed manage_schedules (7fd2f00d) and resume_child_task (5074cd22) lines. Main's three Low/Max forms then
-# take #4722's skill_owner_action line (f8089c66: "Attestation covers any skill origin and requires deterministic
-# preflight."); no other line and no server's instructions changed. #4951's seventh round renews Main's three
-# Low/Max forms again from 91e2cca5: the inspect_route line names what the observer now carries ("cache-base
-# provenance (previous answer's upstream)", "accepted/failed/unresolved calls" for "upstream switches", "errors").
-# Review history changes only the two full review_status / review_change descriptions in Main's three Low/Max forms:
-# the status names the original wave, and read=true never sends a previously chosen continuation.
-# The five paired reads (read_archive, chat_history, journal_read, inspect_route, tree_read) then join the Low/Max
-# standing seed and leave the cold built-ins, and delegate_start's line (a cold built-in's here, where no agent session
-# is configured) states a direct start's facts: Main's three Low/Max forms lose the five lines and take the new
-# delegate_start line, the helper's three (names only) lose the five names, both count five fewer cold built-ins; Nano
-# forms do not move. Every form is this test's own computation on that change merged with origin/ouroboros f021e3a19.
-# Main's three Low/Max forms also take that target's two description changes, which its own record had not taken:
-# extract_pdf_text names a page without a text layer, extract_video_frames a review episode's scratch and its JPEGs.
-# Rolled for session-trio residency: delegate_wait/delegate_message join delegate_start in cold on no-session
-# installs, rolling Main's and helper's Low/Max maps (cold built-in descriptions themselves are unchanged);
-# all six Nano maps and all external MCP instructions remain byte-identical.
-# Rolled Main's three Low/Max maps for skill discovery/adoption: updated cold descriptions of skill_search and
-# skill_install (helper maps, all six Nano maps, and all external MCP instructions remain byte-identical).
-# Rolled Main's three Low/Max maps for a video, audio or PDF original (owner, 2026-12-10): vlm_query's cold
-# description names those files and where their bytes go, in its earlier length; nothing else changed.
-# For #4554, only the resume_child_task line changes in Main's three Low/Max maps.
-# For #3418, only Main's three Low/Max review_change lines change: saved wait, free read, potentially paid rejoin.
-# For #5364, the same forms also include the chronicle_write and close_project description changes.
-# For #5068, only the cold delegate_start description changes in Main's three Low/Max maps.
-# #5098 changes only the vcs_restore line in Main's three Low/Max maps.
-# #5494 changes only delegate_start in Main's three Low/Max maps: folder scope and integration.
-# #5500 changes only Main’s Low/Max integrate_subagent_patch advice for inspecting conflicts.
-# Persistent changes only delegate_start in Main's three Low/Max maps.
-# For #4501, Main Low/Max names kept index choices in both integration tool descriptions.
-# #5430 changes only free_storage in Main's three Low/Max maps.
-# Only Main Low/Max: commit test choices and, where available, pr_merge cost evidence.
-# Only Main's three Low/Max maps: the shorter escalate lead and memory_mark's anchor sentence.
-# Main's three Low/Max maps take the manage_project_folder (#5578), skill_review and skill_update (#5742)
-# descriptions through 275a31a5, then the manage_schedules and schedule_followup watch descriptions (308d9ff0).
-# #5772 adds the on-demand video family. Listing details live on recover_image.request_id;
-# Nano no longer repeats enable_tools' selector syntax.
-# Main's three Low/Max maps take four descriptions their own changes had not recorded: send_links (#5913),
-# set_next_wakeup (#5918, #6014), configure_presence (#5946) and integrate_subagent_patch (#6018).
-# Only send_links changes from #6035: its first sentence names both links and cards for short listings.
-# Only chronicle_write changes from #6005, in Main's three Low/Max maps: the lead rule names once every kind that can stand
-# by its first sentence, an account among them.
-# Ending a recurring schedule changes only the schedule_followup and manage_schedules lines in Main's three maps.
-BASE_MAPS = {
-    "main": ("7123040b33b09671e2bd1e107945f728992ab76222d4205a54a2af1a00d9c83e",
-             "d3af1ecc3bb2213f563124ed66b00b45dda93a880be137e0c09333d68e9ca270"),
-    "helper": ("6c86b387822213be9278639abd93be54438f6c56134d4f1908652d2e3b30b2c4",
-               "d3af1ecc3bb2213f563124ed66b00b45dda93a880be137e0c09333d68e9ca270"),
-    "main without list_available_tools": ("cc8042eb864944ea15c982af9822832c516099e4d10eeb16521121ab9d7f969c",
-                                          "17777fe02556143fdcc4617f76246363744219f1f8396d4159c950987034d3dd"),
-    "helper without list_available_tools": ("48bccd6d792d47fbaff2424695009dbd51b21825b51fc1d6797578377e572cd5",
-                                            "17777fe02556143fdcc4617f76246363744219f1f8396d4159c950987034d3dd"),
-    "main without enable_tools": ("bed339b4fd06ec830fd2ef5fc6e2517c0d62dd2423105ba299587675f3af54d2",
-                                  "65ea40974c04e22eb778e923126c6469712c3d75bd3ab3f4136fac4cb899c016"),
-    "helper without enable_tools": ("52fe4623a7fefa8876b24f2aa2527a36370e54b35cdd52b24ab0f15bed8a185a",
-                                    "65ea40974c04e22eb778e923126c6469712c3d75bd3ab3f4136fac4cb899c016"),
-}
+def _intro_errors(intro, actor, form, disabled):
+    """The gateway, the untrusted-data frame and the selectors this actor actually has, once each."""
+    namespace = "mcp_<server>" if actor == "main" and form == "Low/Max" else "<namespace>"
+    loader = "full schemas" if form == "Nano" else "complete call schemas"
+    required = ["call_tool(name, arguments)", "untrusted external/skill", "not instructions"]
+    if disabled != "enable_tools":
+        required.append(f"enable_tools shows {loader} in text")
+    if disabled != "list_available_tools":
+        required.append(f'list_available_tools(namespace="{namespace}")')
+    errors = [f"expected once: {s}" for s in required if intro.count(s) != 1]
+    if disabled and disabled in intro:
+        errors.append(f"unexpected: {disabled}")
+    return errors
 
 
-def test_every_map_of_twelve_servers_with_instructions_keeps_its_recorded_bytes(tmp_path, monkeypatch):
-    """Low, Max and Nano maps, for Main and a helper, with and without each selector, are byte for byte the recorded
-    ones, and every server's instructions are in each of them."""
-    import hashlib
+def _expected_bodies(registry, guides, *, whole):
+    """The lines under the intro of Main's Low/Max map, a helper's Low/Max map and the Nano map, from their sources.
 
+    Built-ins come from the registry as this actor sees them; cold is what its first Low/Max request does not carry.
+    Servers come from the fixture: its tool numbers, its text for each number, its guides; the registry's schemas only
+    weigh a header. ``whole``: nothing can read the rest back, so Main's map keeps each complete MCP description
+    instead of its first sentence."""
+    from ouroboros.tool_policy import NANO_SCHEMA_META_NAMES
+    from tests import _memory_scale_fixture as scale
+    from tests.test_smoke import EXPECTED_TOOLS
+
+    visible = {schema["function"]["name"]: schema for schema in registry.schemas()}
+    carried = set(_names(initial_tool_schemas(registry, context_mode="max")))
+    builtins = sorted(registry.available_tools())
+    if not registry._ctx.task_contract:  # a task contract can hide more than the disabled selector
+        assert set(EXPECTED_TOOLS) <= set(builtins)
+    cold = [name for name in builtins if name not in carried]
+    label = f"Additional built-in tools ({len(cold)} tools, on demand)"
+    main = ["", f"### {label}"]
+    for name in cold:  # the author's text before schema projection or formatting, with continuation lines indented
+        lines = registry._entries[name].schema.get("description", "").strip().splitlines()
+        main.append(f"- {name}: {lines[0]}" if lines else f"- {name}")
+        main.extend(f"    {line}" if line else "" for line in lines[1:])
+    servers = []  # the names form, which a helper and Nano share
+    for server, count in zip(sorted(guides), [33] * 3 + [32] * 9, strict=True):  # 387 tools over twelve servers
+        prefix, instructions = f"mcp_{server}__", " ".join(guides[server].split())
+        tokens = tool_schema_tokens([schema for name, schema in visible.items() if name.startswith(prefix)])
+        header = (f"mcp_{server} ({server.upper()}): {count} tools, call schemas ≈{tokens} tokens, on demand; "
+                  f"callable as {prefix}<name>")
+        names = ", ".join(f"tool_{n:02d}" for n in range(count))
+        servers += [f"- {header}: {names}", f"  Server instructions: {instructions}"]
+        main += ["", f"### {header}", f"Server instructions: {instructions}"]
+        for n in range(count):
+            opening = f"{server} tool {n}."  # its number closes no sentence: the first one ends at the next stop
+            text = scale.text(opening, 140).strip()
+            main.append(f"- tool_{n:02d}: " + (text if whole else text[:text.index(". ", len(opening)) + 1]))
+    helper = [f"- {label}: {', '.join(cold)}", *servers]
+    nano = ["- builtin: " + ", ".join(name for name in builtins if name not in NANO_SCHEMA_META_NAMES), *servers]
+    return main, helper, nano
+
+
+def _first_difference(expected, shown):
+    """The first line two maps do not share, both readings cut to start shortly before the character they part at."""
+    from itertools import zip_longest
+
+    for number, (wanted, got) in enumerate(zip_longest(expected, shown, fillvalue="<no line>"), 1):
+        if wanted != got:
+            shared = next((i for i, (a, b) in enumerate(zip(wanted, got)) if a != b), min(len(wanted), len(got)))
+            cut = slice(max(0, shared - 40), shared + 160)
+            return f"line {number} from character {cut.start}: expected {wanted[cut]!r}, shown {got[cut]!r}"
+
+
+def test_every_map_of_twelve_servers_matches_the_visible_tools_and_server_guides(tmp_path, monkeypatch):
+    """Check all twelve forms against the registry and the fixture, not a digest of yesterday's tool descriptions.
+    A new description or tool changes both sides; a rendering loss changes one. Report each affected map, with its
+    first differing line. For the intro check the calls and warning, allowing surrounding prose to change."""
     from tests import _memory_scale_fixture as scale
 
     registry, guides = scale.mcp_registry(tmp_path / "mcp", monkeypatch)
-    seen = {}
+    differing = []
     for disabled in (None, "list_available_tools", "enable_tools"):
         registry._ctx.task_contract = {"disabled_tools": [disabled]} if disabled else {}
-        for actor in ("main", "helper"):
+        main, helper, nano = _expected_bodies(registry, guides, whole=disabled == "list_available_tools")
+        for actor, low_max in (("main", main), ("helper", helper)):
             maps = connection_views(registry, helper=actor == "helper")
-            seen[actor + (f" without {disabled}" if disabled else "")] = tuple(
-                hashlib.sha256(text.encode("utf-8")).hexdigest() for text in maps)
-            assert all(" ".join(guide.split()) in text for text in maps for guide in guides.values())
-    assert seen == BASE_MAPS
+            for form, body, text in zip(("Low/Max", "Nano"), (low_max, nano), maps, strict=True):
+                lines = text.split("\n")
+                intro = lines[2] if len(lines) > 2 else ""
+                errors = _intro_errors(intro, actor, form, disabled)
+                expected = ["## Connections", "", intro, *body]
+                if errors or lines != expected:
+                    label = f"{actor} {form}" + (f" without {disabled}" if disabled else "")
+                    why = "intro: " + "; ".join(errors) if errors else _first_difference(expected, lines)
+                    differing.append(f"{label}: {why}")
+    assert not differing, "\n".join(differing)
 
 
 def test_mixed_pin_extension_skill_separates_pinned_and_cold_tools(registry, monkeypatch):
