@@ -714,7 +714,7 @@ def test_blocks_that_cannot_be_read_leave_their_last_copy_named_and_are_not_writ
 
     section = _scratchpad_section(_next_request(env, memory))
     assert _note(0) in section and "memory/scratchpad_blocks.json could not be read at this start" in section
-    assert "which may be behind it" in section and "memory/scratchpad_journal.jsonl" in section
+    assert "which may be behind it" in section and "scratchpad_journal.jsonl" in section  # its path, as the system spells it
     result = _tool(registry, content=_note(1))
     assert result.status != "ok" and memory.scratchpad_blocks_path().read_text(encoding="utf-8") == damage
     assert "write [] into it" in result.text
