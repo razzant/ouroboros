@@ -261,7 +261,7 @@ def test_upload_limit_returns_413(monkeypatch: pytest.MonkeyPatch, tmp_path: pat
 
     assert response.status_code == 413
     payload = json.loads(response.body.decode("utf-8"))
-    assert "upload exceeds" in payload["error"].lower()
+    assert "larger than" in payload["error"].lower()
 
 
 # --- The target exists: one 409 for mkdir, transfer and upload (CLIENT_CONTRACT §10) ----------------------------------

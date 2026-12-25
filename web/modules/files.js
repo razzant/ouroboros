@@ -765,7 +765,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (!(await canLeaveEditor())) return;
         const uploadPath = state.path || '.';
         const view = { request: viewRequest, revision: draftRevision };
-        const landed = [], left = [];
+        const landed = [], left = [], reasons = new Map();
         let uploaded = null, why = null;
 
         for (const file of files) {  // one that cannot land, a taken name, leaves the others their turn
@@ -776,11 +776,14 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             } catch (error) {
                 left.push(file.name);
                 why ??= error;
+                const said = requestFailed(error, 'File already exists: {name}'), kind = said.params.detail ?? '';
+                if (!reasons.has(kind)) reasons.set(kind, said);
             }
         }
 
-        // What landed is in the folder: its list says so, with what did not and the first reason.
-        const but = why ? [say('Not uploaded: {names}.', { names: left.join(', ') }), requestFailed(why, 'File already exists: {name}')] : [];
+        // What landed is in the folder: its list says so, with what did not and each kind of reason once, a taken name last.
+        const said = [...reasons].sort(([a], [b]) => !a - !b).map(([, words]) => words);
+        const but = why ? [say('Not uploaded: {names}.', { names: left.join(', ') }), ...said] : [];
         if (landed.length) await finishFileOperation(view, { directory: uploadPath, path: uploaded.path || '', type: 'file', but,
             message: why ? say('Uploaded {done} of {all}.', { done: landed.length, all: files.length })
                 : say('Upload complete: {names} in {path}.', { names: landed.join(', '), path: uploadPath }) });

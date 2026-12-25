@@ -871,7 +871,7 @@ async def api_files_upload(request: Request) -> JSONResponse:
                     bytes_written += len(chunk)
                     if bytes_written > _FILE_BROWSER_MAX_UPLOAD_BYTES:
                         raise FileBrowserPayloadTooLarge(
-                            f"Upload exceeds {_FILE_BROWSER_MAX_UPLOAD_BYTES} bytes."
+                            f"The file is larger than {_FILE_BROWSER_MAX_UPLOAD_BYTES // 1024 ** 2} MB."
                         )
                     handle.write(chunk)
             publish_new(tmp_destination, destination)
