@@ -482,7 +482,7 @@ async def _dispatch_extension_message(
 # block on disk before the next /panic. The warning marks stay in the original content for older readers.
 WS_NOTICE_TEMPLATES = {
     "ws_unconfirmed": "Ouroboros could not confirm that this message was saved ({cause}). \"Send again\" will not double it.",
-    "ws_unconfirmed_command": "Ouroboros could not confirm that this command was accepted ({cause}).",
+    "ws_unconfirmed_send": "Ouroboros could not confirm that it accepted what was sent ({cause}).",
     "ws_store_busy": "Your message was not saved: the dialogue store is busy. Please send it again.",
     "ws_quote_unavailable": "The quoted message is unavailable. Retry or clear the quote.",
     "ws_quote_not_authored": "This message has no text you can quote. Clear the quote or select another passage.",
@@ -519,7 +519,7 @@ def _initialization_notice(client_message_id: str = "", chat_id: int = 1, *, kin
 def _unconfirmed(exc: BaseException, client_message_id: str) -> tuple[str, dict]:
     """The words of a failure that has no name of its own (a full disk, a damaged store, a broken change): the log
     keeps it whole, the sender reads its root cause, never a path or a value. A repeat joins the first one by the
-    message's id; a control's command has none, so nothing is promised of its repeat."""
+    message's id; without one (a control's command, a client's own frame) nothing is promised of it."""
     from ouroboros.store import StoreMigrating
 
     _LIFECYCLE_LOG.log(log, logging.ERROR, "A chat message or command was not confirmed", exc_info=exc)
@@ -528,7 +528,7 @@ def _unconfirmed(exc: BaseException, client_message_id: str) -> tuple[str, dict]
     cause = getattr(exc, "strerror", None) or (str(exc) if isinstance(exc, sqlite3.Error) else
                                                "the upgrade of the chat history has not finished" if isinstance(exc, StoreMigrating) else
                                                type(exc).__name__)
-    kind = "ws_unconfirmed" if client_message_id else "ws_unconfirmed_command"
+    kind = "ws_unconfirmed" if client_message_id else "ws_unconfirmed_send"
     text, said = host_notice.phrase(kind, WS_NOTICE_TEMPLATES[kind], cause=cause)
     return "⚠️ " + text, said
 
@@ -538,7 +538,7 @@ def _no_bridge_notice(websocket: WebSocket, client_message_id: str, chat_id: int
     from ouroboros.server_liveness import boot_notice
 
     reason, said = boot_notice(getattr(websocket.app, "state", None))
-    return _initialization_notice(client_message_id, chat_id, kind="", reason=reason, said=said)
+    return _initialization_notice(client_message_id, chat_id, reason=reason, said=said)
 
 
 async def _accept_chat_after(websocket: WebSocket, previous: asyncio.Task | None, accept,

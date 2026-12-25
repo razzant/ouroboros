@@ -898,7 +898,7 @@ def test_a_message_that_was_not_confirmed_says_why(failure, caplog):
     frame, command = sent
     if failure != "busy":
         assert ("will not double" in frame["content"], "double" in command["content"]) == (True, False)
-        assert command["notice"]["code"] == "ws_unconfirmed_command" and said in command["content"]
+        assert command["notice"]["code"] == "ws_unconfirmed_send" and said in command["content"]
     assert frame["client_message_id"] == "cm-1" and frame["system_type"] == "initialization_notice"
     assert frame["notice"]["code"] == ("ws_store_busy" if failure == "busy" else "ws_unconfirmed")
     assert said in frame["content"] and "initializing" not in frame["content"] and "private" not in _json.dumps(frame)
