@@ -2411,10 +2411,11 @@ html[data-layout="stack"] .chat-find {
     gap: inherit;
 }
 .chat-saved-preview > .chat-load-older-note { align-self: center; }
-/* The transcript's typing bubble: the shared moving mark (status_mark.js) in the bubble's secondary ink, on a line of
-   its own height. */
-.typing-bubble { opacity: 0.7; color: var(--text-secondary); }
+/* The transcript's typing bubble: the shared mark (status_mark.js) on a line of its own height, its moving dots in the
+   live chip's ink, its still ones grey. */
+.typing-bubble { color: var(--text-meta); }
 .typing-bubble > .typing-mark { height: 20px; }
+.typing-bubble > .typing-mark[data-shape="moving"] { --mark-ink: var(--status-live-fg); }
 
 
 .onboarding-overlay {

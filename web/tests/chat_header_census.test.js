@@ -67,7 +67,7 @@ function makeInstance({ details = {}, calls = [], state = { census: null }, chat
         isConnected: () => connected,
         // On an open socket only the header status derivation reads this input.
         serverAnswersWhileDown: () => { statusReads += 1; return state.serverAnswers === true; },
-        send: () => ({ status: 'sent', clientMessageId: state.messageId || 'cm-send' }),
+        send: () => ({ status: state.sendStatus || 'sent', clientMessageId: state.messageId || 'cm-send' }),
     };
     const instance = createChatInstance({
         ws: retained ? roomSocket(socket) : socket,
@@ -808,6 +808,110 @@ test('the server room alone moves the header between Thinking... and Online', ()
         fx.census([], true);
         assert.equal(fx.status(), 'Online');
         assert.equal(fx.typingHidden(), true);
+    } finally { fx.instance.destroy(); restoreDom(fx.prior); }
+});
+
+// The bubble with three dots stands under the owner's last message until its own answer or card is there; another
+// work's card, running above it in every case below, never hides it (docs/DESIGN.md "Room work status").
+const typingBubble = () => globalThis.document.byId.get('chat-messages').children
+    .find((node) => node.classList.contains('typing-bubble'));
+const dots = () => (typingBubble().style.display === 'none' ? '' : typingBubble().firstElementChild.dataset.shape);
+const OTHER = { activity_id: 'other', kind: 'managed_task', phase: 'working' };
+const MINE = { activity_id: 'mine', kind: 'direct_chat', phase: 'working', client_message_id: 'cm-send' };
+const ASKED = { role: 'user', source: 'web', text: 'Check the restart', history_id: 'chat:2', client_message_id: 'cm-send',
+    row_address: 'row:1@a#1', ts: '2026-12-16T08:19:00Z' };
+const words = (task, extra = {}) => ({ role: 'assistant', task_id: task, text: `Words of ${task}`, history_id: `chat:${task}`,
+    ts: '2026-12-16T08:19:30Z', ...extra });
+const note = (task, ts) => words(task, { is_progress: true, history_id: `progress:${task}`, ts });
+const receipt = (action, status, target) => ({ ...ASKED, chat_annotation: { action, status, target } });
+const atRest = (activity) => ({ activity, live: false });
+
+for (const [chatId, asPanel] of [[1, false], [7, true]]) {
+    for (const [name, shape, mine, last = ASKED, under = []] of [
+        ['its turn works', 'moving', {}],
+        ['its task waits in the queue', 'still', atRest('queued')],
+        ['its work is paused', 'still', atRest('paused')],
+        ['its turn has answered and still closes', '', {}, ASKED, [words('mine')]],
+        ['its answer came from a turn that has left its task queued', '', atRest('queued'), ASKED,
+            [words('gone', { reply_to: { address: ASKED.row_address, role: 'user', kind: 'message', snippet: 'Check the restart' } })]],
+        ['its work has a card under it', '', {}, ASKED, [note('mine', '2026-12-16T08:19:30Z')]],
+        ['its turn asks him', '', { ...atRest('waiting'), turn: [{ kind: 'question', task_id: 'mine', quiz_id: 'q' }] }],
+        ['a program wrote under it', 'moving', {}, ASKED, [{ ...ASKED, text: 'Night report', history_id: 'chat:3', client_message_id: 'cm-note',
+            row_address: 'row:1@a#2', ts: '2026-12-16T08:19:20Z', declared_author: { kind: 'agent', label: 'Night report' } }]],
+        ['a running work took the words', 'moving', null, receipt('mailbox_delivery', 'delivered', 'other')],
+        ['the work that took them has read them', 'moving', null, receipt('mailbox_delivery', 'read', 'other')],
+        ['the work that took them has answered and works on', '', null, receipt('mailbox_delivery', 'read', 'other'),
+            [words('other', { system_type: 'proactive_message' })]],
+        ['the work that took them has only written to another work', 'moving', null, receipt('mailbox_delivery', 'read', 'other'),
+            [words('other', { system_type: 'relay_entry' })]],
+        ['their delivery is not confirmed', '', null, receipt('mailbox_delivery', 'unconfirmed', 'other')],
+        ['the work that took them ended without an answer', '', null, receipt('mailbox_delivery', 'unanswered', 'other')],
+        ['a turn passed them on', '', null, receipt('steer_task', 'delivered', 'other')],
+        ['they went to another room', '', null, receipt('route_to_project', 'scheduled', 'elsewhere')],
+        ['no work names it (an older host)', '', { client_message_id: undefined }],
+    ]) {
+        test(`the owner's last message, ${name}: ${shape || 'no'} dots under it (chat ${chatId})`, async () => {
+            const fx = makeInstance({ chatId, asPanel, state: { history: [note('other', '2026-12-16T08:16:00Z'), last, ...under] } });
+            try {
+                await fx.instance.refreshHistory({ revision: 1 });
+                const rows = [OTHER, ...(mine ? [MINE] : [])].map((row) => ({ ...row, chat_id: chatId }));
+                fx.instance.hydrateStateSnapshot({ active_chat_activities: rows, active_chat_activities_complete: true, supervisor_ready: true,
+                    ...projection(chatId, rows.map((row) => work(row, row.activity_id === 'mine' ? mine : {})), room('working')) }, Infinity);
+                assert.equal(markOf(fx.card('other').querySelector('[data-live-phase]')), 'moving/ink');
+                assert.equal(dots(), shape);
+            } finally { fx.instance.destroy(); restoreDom(fx.prior); }
+        });
+    }
+
+    test(`the dots start with Send, and only their own answer, card or a lost connection touches them (chat ${chatId})`, async () => {
+        const fx = makeInstance({ chatId, asPanel });
+        const say = (task, extra) => fx.handlers.get('chat')({ ...words(task), content: `Words of ${task}`, chat_id: chatId, ...extra });
+        const works = (...rows) => fx.census(rows.map((row) => ({ ...row, chat_id: chatId })), true, Infinity, room('working'));
+        const send = async (id) => {
+            fx.state.messageId = id;
+            globalThis.document.byId.get('chat-input').value = `Message ${id}`;
+            globalThis.document.byId.get('chat-send').listeners.get('click')[0]();
+            await fx.settle();
+        };
+        try {
+            say('other', { is_progress: true });
+            works(OTHER);
+            assert.equal(dots(), '', 'a running card speaks for its room while no message waits');
+            await send('cm-send');
+            assert.equal(dots(), 'moving');
+            const seen = [], style = typingBubble().style;
+            typingBubble().style = new Proxy(style, { set(target, key, value) { seen.push(value); return Reflect.set(target, key, value); } });
+            say('other', { is_progress: true, content: 'The next step' });
+            works(OTHER, MINE);  // the turn that took the words is listed: the send is settled
+            say('other', { is_progress: true, content: 'One more step' });
+            assert.deepEqual([dots(), seen], ['moving', []], 'another card\'s frames never blink the dots');
+            fx.close();
+            assert.equal(dots(), 'still', 'without a connection nothing is seen to move');
+            fx.open();
+            works(OTHER, MINE);
+            assert.equal(dots(), 'moving');
+            seen.length = 0;
+            say('mine', { ts: '2126-12-16T08:20:00Z' });
+            assert.deepEqual([dots(), seen], ['', ['none']], 'the answer takes the bubble\'s place in one write');
+            works(OTHER, MINE, { activity_id: 'wake', kind: 'direct_chat', phase: 'working' });
+            assert.equal(dots(), '', 'work that answers nobody still leaves the word to a running card');
+            fx.close();
+            fx.state.sendStatus = 'queued';
+            await send('cm-offline');
+            assert.equal(dots(), '', 'a message that has not left shows no dots');
+        } finally { fx.instance.destroy(); restoreDom(fx.prior); }
+    });
+}
+
+test('with no card running, work that answers no message here still shows moving dots, an answered turn does not', () => {
+    const fx = makeInstance();
+    try {
+        fx.handlers.get('chat')({ ...ASKED, content: ASKED.text, chat_id: 1 });
+        fx.handlers.get('chat')({ ...words('mine'), content: 'It holds.', chat_id: 1 });
+        fx.census([{ ...MINE, chat_id: 1 }], true, Infinity, room('working'));
+        assert.deepEqual([fx.status(), dots()], ['Working', ''], 'the turn still closes under its own answer');
+        fx.census([{ ...MINE, chat_id: 1 }, { activity_id: 'wake', chat_id: 1, kind: 'direct_chat', phase: 'working' }], true, Infinity, room('working'));
+        assert.equal(dots(), 'moving');
     } finally { fx.instance.destroy(); restoreDom(fx.prior); }
 });
 

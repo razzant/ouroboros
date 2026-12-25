@@ -701,13 +701,11 @@ test('replaying a finished card never clamps the feed below the timeline passage
     assert.equal(status.typingVisible(), true, 'another turn still needs the typing fallback');
     displayWrites.length = 0;
 
-    status.withHistoryRoomUpdate(() => reading.mutate(() => {
-        status.hideTypingIndicatorOnly();  // chat.js visits the terminal card before asking for its final status
-        return status.syncChatStatus();
-    }));
+    // Each frame of a card asks for the status once the card is drawn: no temporary hide, in a replay or live.
+    status.withHistoryRoomUpdate(() => reading.mutate(() => status.syncChatStatus()));
     assert.deepEqual([feed.scrollTop, box.scrollTop, passage(), displayWrites], [600, 411, 109, []]);
-    status.hideTypingIndicatorOnly();
-    assert.equal(status.typingVisible(), false, 'outside history the hide still writes immediately');
+    reading.mutate(() => status.syncChatStatus());
+    assert.deepEqual([feed.scrollTop, box.scrollTop, passage(), displayWrites], [600, 411, 109, []]);
 });
 
 test('a shrinking terminal and initially hidden typing share the original anchor and activity sample', t => {
@@ -752,7 +750,6 @@ test('a shrinking terminal and initially hidden typing share the original anchor
         feed.scrollHeight = body = 980;  // terminal's closing sentence is shorter
         feed.scrollTop = feed.scrollTop;  // layout enforces the temporary limit
         assert.equal(feed.scrollTop, 580);
-        status.hideTypingIndicatorOnly();
         status.syncChatStatus();
         return true;
     })));

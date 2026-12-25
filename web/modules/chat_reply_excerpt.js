@@ -11,7 +11,8 @@ const BLOCK = 'p, div, blockquote, ul, ol, li, table, thead, tbody, tfoot, tr, t
 const EXCLUDED = '.chat-quote, button, input, textarea, select, summary, [contenteditable=true], '
     + '[hidden], [aria-hidden=true], details:not([open]), .md-code-language, .md-image-label, .md-diagram-error-note, .md-mermaid, .md-chart, .katex, '
     + 'script, style, svg, canvas, iframe, img, video, audio';
-const TEXT_TYPES = new Set(['', 'message', 'text', 'main_notice', 'proactive_message', 'relay_reply']);
+// The kinds of a row whose text is a message to the reader: untyped, or sent while its work still runs.
+export const TEXT_TYPES = new Set(['', 'message', 'text', 'main_notice', 'proactive_message', 'relay_reply']);
 const ALBUM = '.chat-bubble.is-multiple[data-media-group]';
 const sourceRow = element => element?.closest?.('[data-reply-caption], .chat-bubble');
 

@@ -1729,21 +1729,21 @@ Reviews in their actual nodes.
 The room bar follows its title with a word in status ink and the same mark as the sidebar. A preparing turn adds its step (`Preparing · Building context`); `Thinking` requires a sent model call. At rest the control has no frame; hover/open adds a neutral tint, with a caret when it opens (the shell's ⋯ where its bar has folded its own controls into the list, §10). A host-dated silent work leads its quiet line with `No recorded progress since 14:02` (after a recorded Stop), until its own progress. Keep status ink, no amber or new mark.
 A work comprises a request, its Continue episodes and live subagents, delegated runs or post-answer upkeep. Bar, work list, sidebar, cards and tray render the server's state; a nested card shows its own member and external work. Activity uses the chip's queue words and the work's controls, never raw codes. Parked helpers, and helpers asleep with nothing left to wake them, close when an ended root's tree falls quiet; a live member can keep them resumable and amber visible. Without a projected state (e.g. Main's owner-action message or an old card), map the recorded census phase through the table pinned to `mark_of`. Show an owner move only on `can_resume`, `requires_owner_action` or the card's own question. The room says its busiest work:
 working, then queued, waiting, paused, and its mark is the server's status mark
-(Status marks): moving dots while anything in it runs (a paused work's finishing review too), still dots while it queues or waits on
-something that ends by itself, two bars while paused, a faint ring when
-unconfirmed. While something waits for the owner the mark is amber (Status marks)
-beside the room's word; a Pause is not the owner's turn. On a narrow bar a question waiting for the owner's answer is
+(Status marks), moving while anything in it runs (a paused work's finishing review too).
+While something waits for the owner the mark is amber beside the room's word; a Pause is not the owner's turn. On a narrow bar a question waiting for the owner's answer is
 the question glyph in the amber dot's place, in the same hue; moving dots keep their shape and an action keeps the dot. What waits is the server's `turn`: a question
 a task stands on (`question`), one still unanswered while its work goes on or after it ended
 (`open_question`: the set Main's pill counts, kept across a read that does not vouch against it), an owner
-action. At rest `Online` keeps its green dot, a status sentence's own, or shows the amber one. Only what the
+action. Only what the
 client alone knows lies over the server's mark: `Reconnecting…` (a ring; `· server answers`
 once the core answered and a later attempt still failed: an observation, never a cause),
 `Updating…` (a ring) after 300 ms of history recovery, the owner's own unconfirmed send and the
 owner's own Stop press (moving), and `Starting…` with the boot phases that refine it
-(no work mark; the owner's amber stays). The transcript's typing bubble shows only while the room's work moves and
-no card speaks for it. The title
+(no work mark; the owner's amber stays). The title
 ellipsizes first, and a new word never moves a neighbour or resizes the bar.
+The transcript's typing bubble stands under the owner's last message until the work that answers it puts words, a
+question or its card there; another work's card never hides it. Its dots move in a live chip's ink while that work
+does, else stand grey. Work that answers no message here shows it only while no card runs.
 Pressing the status, or ↓/↑ on it, opens that
 room's work and only that room's as one floating list under the bar's capsules, the same in every
 room (an opaque sheet starting at the status, up to the last control or one reading column, whichever is narrower): one row per work, the owner's unconfirmed sends, and unfinished cards an

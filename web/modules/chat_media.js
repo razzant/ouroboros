@@ -1313,7 +1313,6 @@ export function createChatMedia({
     function wireDeliveries({
         onWs,
         isMyThread,
-        hideTypingIndicatorOnly,
         syncChatStatus,
         seenMessageKeys,
         rememberMessageKey,
@@ -1450,11 +1449,10 @@ export function createChatMedia({
             append(msg, requestedAt);
             return true;
         }
-        // Media frames carry no activity identity: hide the dots row but keep
-        // the authoritative active set intact; sync derives the header from it.
+        // Media frames carry no activity identity: the authoritative active set stays intact, and sync derives the
+        // header and the dots from it.
         const deliver = (append) => (msg) => {
             if (!isMyThread(msg)) return;
-            hideTypingIndicatorOnly();
             syncChatStatus();
             deliverContentMutation(() => append(msg));
         };

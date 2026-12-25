@@ -509,10 +509,9 @@ export function createChatInstance({
     }
     let activeLiveGroupId = '';
     const { mountTyping, seedStatus, syncChatStatus, retranslateStatus, updateRoomWork, withHistoryRoomUpdate, typingVisible,
-        historyUpdating, noteHistoryActivity, measureTimelinePin,
-        hideTypingIndicatorOnly } = createChatStatus({ statusBadge, ws, hostStart, workState: () => workState,
-        liveCardRecords, pendingSubmissions, catchingUp: () => catchUp.active, isAway: () => leaving,
-        withStableViewport, paintRoomWork: () => roomWork?.update() });
+        historyUpdating, noteHistoryActivity, measureTimelinePin } = createChatStatus({ statusBadge, ws, hostStart,
+        workState: () => workState, liveCardRecords, pendingSubmissions, catchingUp: () => catchUp.active,
+        isAway: () => leaving, withStableViewport, paintRoomWork: () => roomWork?.update() });
     // A return's or reconnect's read: status once out past its bound, ↓ Retry once it ends unconfirmed (shown only,
     // as a hidden feed reads as at its end).
     const catchUp = createCatchUp(() => { syncChatStatus(); if (!historyUpdating() && isInstanceVisible()) updateScrollButton(); }, 300, pendingSubmissions,
@@ -1672,7 +1671,6 @@ export function createChatInstance({
             timelineChanged = patchTimelineItemAt(record.items[patchIndex], record);
         }
         ensureLiveCardVisible(record);
-        hideTypingIndicatorOnly();
         // Log task_done bypasses finishLiveCard; settle Cancel and its marker.
         if (record.finished) settleLiveCard(record, wasFinished);
         syncChatStatus();
@@ -3185,7 +3183,6 @@ export function createChatInstance({
     const { appendDelivery, appendQuizMessage } = chatMedia.wireDeliveries({
         onWs,
         isMyThread,
-        hideTypingIndicatorOnly,
         syncChatStatus,
         seenMessageKeys,
         rememberMessageKey,
@@ -3255,7 +3252,6 @@ export function createChatInstance({
         });
         hostStart.forget();
         portals.retire();
-        hideTypingIndicatorOnly();
         syncChatStatus();
         syncHeaderControlState({ accounting: { available: false } });
     }
