@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import pathlib
+import re
 
 import pytest
 
@@ -17,6 +18,7 @@ from ouroboros import (
     settings_scales,
     safety_config,
 )
+from ouroboros.test_selection import direct_imports
 
 
 _LEAVES = (settings_defaults, settings_scales, model_slots, review_model_routes, runtime_limits, safety_config)
@@ -207,6 +209,7 @@ _ADDED_OWNERS = {
     # Subscription pins and windows belong to the role's configured source on its engine.
     "_authored_role_option": model_slots,
     "_configured_option_route": model_slots,
+    "_check_frozen_pin": model_slots,
     # The reviewer's own slot role, and the catalog id Main's reviewer carries.
     "reviewer_model_role": model_slots,
     "_CATALOG_MAIN_REVIEW_ROLE": model_slots,
@@ -441,6 +444,16 @@ def _top_level_names(path: pathlib.Path) -> set[str]:
     return names
 
 
+def _imported(module, *, on_load: bool = False) -> set[str]:
+    """Full names a module imports, in any plain spelling: absolute, through the package, relative.
+    ``on_load`` leaves function bodies out: they run later."""
+    tree = ast.parse(pathlib.Path(module.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if on_load and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            node.body = [ast.Pass()]
+    return direct_imports(ast.unparse(tree), module.__name__.replace(".", "/") + ".py")
+
+
 def test_settings_leaves_never_import_their_parent():
     for module in _LEAVES:
         tree = ast.parse(pathlib.Path(module.__file__).read_text(encoding="utf-8"))
@@ -453,23 +466,24 @@ def test_settings_leaves_never_import_their_parent():
             and any(alias.name == "ouroboros.config" for alias in node.names)
             for node in ast.walk(tree)
         ), module.__name__
+        # The same back edge spelled through the package or relatively. Only safety_config may read the facade, inside
+        # functions that run after both modules exist; in any other leaf a call-time import is the old tangle again.
+        assert "ouroboros.config" not in _imported(module, on_load=module is safety_config), module.__name__
 
 
 def test_provider_models_reads_the_shared_leaves_instead_of_importing_config():
     """The former config <-> provider_models tangle: ``provider_models`` needed the
     fallback chain and the shipped defaults, and could only reach them by importing
     its own importer at call time. Both now live in leaves both sides import."""
-    tree = ast.parse(pathlib.Path(provider_models.__file__).read_text(encoding="utf-8"))
-    assert not any(
-        isinstance(node, ast.ImportFrom) and node.module == "ouroboros.config"
-        for node in ast.walk(tree)
+    source = pathlib.Path(provider_models.__file__).read_text(encoding="utf-8")
+    assert "ouroboros.config" not in direct_imports(source, "ouroboros/provider_models.py")
+    # Preserve the direct module-body imports; do not count imports in TYPE_CHECKING or call-time code.
+    top_level = "\n".join(
+        ast.unparse(node) for node in ast.parse(source).body if isinstance(node, (ast.Import, ast.ImportFrom))
     )
-    top_level = {
-        node.module
-        for node in tree.body
-        if isinstance(node, ast.ImportFrom) and node.module
-    }
-    assert {"ouroboros.model_slots", "ouroboros.settings_defaults"} <= top_level
+    assert {"ouroboros.model_slots", "ouroboros.settings_defaults"} <= direct_imports(
+        top_level, "ouroboros/provider_models.py"
+    )
     assert provider_models.parse_fallback_chain is model_slots.parse_fallback_chain
     assert provider_models.SETTINGS_DEFAULTS is settings_defaults.SETTINGS_DEFAULTS
     assert provider_models.OPENROUTER_DEFAULTS is settings_defaults.OPENROUTER_DEFAULTS
@@ -479,14 +493,20 @@ def test_provider_models_reads_the_shared_leaves_instead_of_importing_config():
 
 def test_execution_bound_resolution_keeps_leaf_and_facade_defaults_separate(monkeypatch):
     task = {"execution_timeout_sec": 900}
-    monkeypatch.setattr(runtime_limits, "get_task_abs_ceiling_sec", lambda: 300)
-    monkeypatch.setattr(config, "get_task_abs_ceiling_sec", lambda: 600)
+    reads: list[str] = []
+    monkeypatch.setattr(runtime_limits, "get_task_abs_ceiling_sec", lambda: reads.append("leaf") or 300)
+    monkeypatch.setattr(config, "get_task_abs_ceiling_sec", lambda: reads.append("facade") or 600)
     assert runtime_limits.resolve_task_execution_timeout_sec(task) == 300
     assert config.resolve_task_execution_timeout_sec(task) == 600
+    reads.clear()
     for resolver in (runtime_limits.resolve_task_execution_timeout_sec, config.resolve_task_execution_timeout_sec):
         assert resolver(task, global_ceiling=None) == 900
         assert resolver(task, global_ceiling=120) == 120
+        # An explicit snapshot is not lowered by the current setting, and a shorter task budget still binds.
+        assert resolver(task, global_ceiling=750) == 750
+        assert resolver({"execution_timeout_sec": 100}, global_ceiling=120) == 100
         assert resolver({}, global_ceiling=None) is None
+    assert reads == []  # whoever passes a snapshot has already read the setting
     monkeypatch.setattr(config, "get_task_abs_ceiling_sec", lambda: None)
     assert config.resolve_task_execution_timeout_sec(task) == 900
 
@@ -524,17 +544,32 @@ def test_settings_extraction_owner_inventory_is_exact():
 
 @pytest.mark.parametrize("value", [None, "0", " 0 "])
 def test_the_helper_input_reserve_is_off_only_when_unset_or_zero(monkeypatch, value):
-    monkeypatch.delenv(runtime_limits.HELPER_INPUT_RESERVE_KEY, raising=False)
-    if value is not None:
-        monkeypatch.setenv(runtime_limits.HELPER_INPUT_RESERVE_KEY, value)
+    key = runtime_limits.HELPER_INPUT_RESERVE_KEY
+    monkeypatch.setenv(key, "4097")
+    assert runtime_limits.helper_input_reserve_bytes() == 4097  # on, to the byte
+    if value is None:
+        monkeypatch.delenv(key)
+    else:
+        monkeypatch.setenv(key, value)
     assert runtime_limits.helper_input_reserve_bytes() == 0
 
 
 @pytest.mark.parametrize("value", ["", " ", "\t\n ", "-1", "1MB", "1.5"])
 def test_a_blank_or_malformed_helper_input_reserve_is_refused_by_name_and_never_echoed(monkeypatch, value):
     """A supplied blank would otherwise turn a chosen floor off without a word."""
-    monkeypatch.setenv(runtime_limits.HELPER_INPUT_RESERVE_KEY, value)
-    with pytest.raises(ValueError, match=runtime_limits.HELPER_INPUT_RESERVE_KEY) as caught:
-        runtime_limits.helper_input_reserve_bytes()
+    key = "OUROBOROS_HELPER_INPUT_RESERVE_BYTES"  # written out: the reader's constant would follow a mistaken rename
+    assert runtime_limits.HELPER_INPUT_RESERVE_KEY == key
+
+    def refusal(raw: str) -> str:
+        monkeypatch.setenv(key, raw)
+        with pytest.raises(ValueError) as caught:
+            runtime_limits.helper_input_reserve_bytes()
+        message = str(caught.value)
+        assert re.search(rf"\b{key}\b", message)
+        return message
+
+    message = refusal(value)
     if value.strip():
-        assert value not in str(caught.value)
+        assert value not in message
+    # A search says nothing about an echoed blank. The same words for an unlike value repeat neither of the two.
+    assert message == refusal("many")

@@ -445,7 +445,7 @@ supervisor/update_recovery.py — restores one exact commit, moves the stable br
 ouroboros/config.py — reads and writes the settings document; is the one import for settings, folders, Access and the PID lock (§7.1 "How a setting gets its value", §10)
 ouroboros/settings_defaults.py — lists every setting with the value of a new installation, and the retired ones (§7 "Default settings")
 ouroboros/settings_scales.py — defines the closed scales, such as effort and runtime mode (§6.7 "Reasoning effort, and what a room's choice reaches")
-ouroboros/runtime_limits.py — reads the numeric limits; a malformed value becomes the shipped one (§7 "Default settings")
+ouroboros/runtime_limits.py — reads the numeric limits; what a malformed value does differs by key (§7, §7.1)
 ouroboros/model_slots.py — tells which model, account, window and processing tier each role uses, and the order of fallbacks (§6.2 "Roles, accounts and context")
 ouroboros/review_model_routes.py — says how many reviewers of a panel must answer and builds a reviewer's exact target (§7 "Review pool")
 ouroboros/settings_integrity.py — gives each task a fixed view of the settings; `OUROBOROS_SETTINGS_SHA256` forbids writes (§7.1 "When a change takes effect")
