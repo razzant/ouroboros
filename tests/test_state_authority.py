@@ -259,6 +259,8 @@ def test_a_completed_cleanup_repeat_finishes_only_publication(root, monkeypatch,
     _write(root / "memory/identity.md", b"invented previous memory")
     note = root / "projects/example/knowledge/note.md"
     _write(note, b"invented project note")
+    opened = root / "opened_files/report.docx-0123456789ab/report.docx"
+    _write(opened, b"edited after Open")
     identity = state_initialization.request_runtime_reset(root, launch_protection=lambda: "local")
     assert _hand_off(root) == "reset_requested"
 
@@ -277,6 +279,7 @@ def test_a_completed_cleanup_repeat_finishes_only_publication(root, monkeypatch,
     receipt_data = witness[state_initialization._CLEANUP_DONE_KEY]
     assert receipt_data["initialization_id"] == identity and "memory" in receipt_data["deleted"]
     assert not (root / "memory/identity.md").exists()
+    assert opened.read_bytes() == b"edited after Open", "the dialog says that files opened from chat are not touched"
     assert registry.registry_path(root).exists() == published
     if published:
         prior = registry.registry_path(root).stat()

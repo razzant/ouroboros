@@ -248,6 +248,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/launcher_context_menu.py" = "D18"
 "ouroboros/standalone_page.py" = "D18"  # a page served before any asset: the builtin theme.js and ui.css inlined
 "ouroboros/desktop_notifications.py" = "D18"
+"ouroboros/desktop_files.py" = "D18"
 "ouroboros/desktop_media.py" = "D18"
 "ouroboros/desktop_renderer.py" = "D18"  # a Linux window whose page renderer ended
 "ouroboros/desktop_autostart.py" = "D18"
@@ -1705,6 +1706,7 @@ allowed = [
   "D18->D10",
   "D18->D12",
   "D18->D13",
+  "D18->D17",
   "D19->D14",
   "D19->D18",
   "D20->D04",
@@ -1856,7 +1858,6 @@ lazy_only = [
   "D18->D14",
   "D18->D15",
   "D18->D16",
-  "D18->D17",
   "D19->D04",
   "D19->D08",
   "D19->D20",
