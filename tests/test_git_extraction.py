@@ -148,8 +148,11 @@ def test_git_catalog_schema_bytes_and_handler_owners_are_stable():
     # says reviewers are told an earlier run's result, not PASSED. That sentence is the only change from 6cb2ada7….
     # An official update's resolution no longer needs the full suite (owner, 2026-12-23): full_tests in both aliases says
     # what it tests instead. That description is the only change from 010e62d5….
+    # R4 (2026-12-25): both aliases' opening says the two calls, what each takes and which paths, and leaves the panel rule
+    # to reviewers and reason; preflight_reviewer, author_disposition and continue_seats say their own facts once. Words
+    # only, the structure is unchanged from b43f96b9….
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "b43f96b9260306d6c07cac593eed25c8e7a3d3280d5884e7c47c8cfc7087fb54"
+        "982b7de76a79d3331678792a8099b875dd200a322fb43c5763cb2c1ceeeaeca4"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

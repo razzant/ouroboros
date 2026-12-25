@@ -1488,19 +1488,22 @@ def _review_change_tool_timeout_sec() -> Optional[float]:
 
 
 _DESCRIPTION = (
-    "Ask reviewers, other minds, to judge a change, this task's result or the whole system. It commits nothing: "
-    "changes of Ouroboros's own body land only through commit_reviewed, which asks its own panel. In any other "
-    "repository a review happens only when you call this. It runs no tests (tests.policy=NOT_RUN). subject says what "
-    "they read: worktree (the live files), index (what is staged), base..head (with base and head), result or system. A "
-    "new review freezes its subject and is one paid wave, recorded in the ledger; one about code counts in this work's "
-    "single paid allowance, shared with commit_reviewed (code_review_allowance). The same subject, surface, panel and ask "
-    "return the settled verdict for free (reused=true), even after a guide change; if that wave settled without one, they "
-    "buy a new wave. A message that reaches you while the reviewers read returns the call as pending: they go on, and a "
-    "saved wait can notify this task. A verdict never locks anything. subject=result asks whether this task's result does "
-    "what was asked. With Task review on Auto nobody asks this for you: ask when another mind's check could change what "
-    "you deliver or your human asks for one. surface=preflight is an early look by the one row you name in reviewers. "
+    "Ask reviewers, other minds, to judge this task's result, a change or the whole system. "
+    "subject=result: does this task's result do what was asked? They read the reply (by default your latest), the files "
+    "and effects the task produced, and what was asked. With Task review on Auto nobody does this for you: ask when "
+    "another mind's check could change what you deliver or your human asks for one. "
+    "subject=worktree (the live files), index (what is staged) or base..head (commits, with base and head): a change in a "
+    "repository. It commits nothing: changes of Ouroboros's own body land only through commit_reviewed, which asks its own "
+    "panel; in any other repository a review happens only when you call this. "
     "subject=system with surface=system is /review: one row reads the whole system against BIBLE.md, the call waits for "
-    "the report, and every call pays anew."
+    "the report, and every call pays anew. "
+    "goal, scope and author_questions tell the reviewers what it is for and what to look at. No tests are run "
+    "(tests.policy=NOT_RUN). A new review freezes its subject and is one paid wave, recorded in the ledger; one about code "
+    "counts in this work's single paid allowance, shared with commit_reviewed (code_review_allowance). The same subject, "
+    "surface, panel and ask return the settled verdict for free (reused=true), even after a guide change; if that wave "
+    "settled without one, they buy a new wave. A message that reaches you while the reviewers read returns the call as "
+    "pending: they go on, and a saved wait can notify this task. A verdict never locks anything. surface=preflight is an "
+    "early look by the one row you name in reviewers."
 )
 
 
