@@ -537,7 +537,7 @@ def _exception_provider_message(exc: Exception, safe_error: str = "") -> str:
     if isinstance(exc, ProviderStreamError) and (closed := exc.display_message):
         return closed
     engine = getattr(exc, "problem", None)  # an engine-typed problem's own message is its Logs diagnostic
-    return sanitize_tool_result_for_log(provider_answer(exc).innermost()[1] or str(
+    return mask_for_log(provider_answer(exc).innermost()[1] or str(
         (engine.get("message") if isinstance(engine, dict) else "") or safe_error or "").strip())[:600]
 
 
@@ -750,7 +750,7 @@ def _record_llm_call_error(
     if isinstance(error, ProviderStreamError) and error.stream_403_display_kind:
         display_fields["stream_403_display_kind"] = error.stream_403_display_kind
     display_message = private_batch or policy_words or getattr(error, "display_message", None)
-    display_error = sanitize_tool_result_for_log(display_message) if isinstance(display_message, str) and display_message else safe_error
+    display_error = mask_for_log(display_message if isinstance(display_message, str) and display_message else repr(error))
     custody_fields = attempt_custody_event_fields(error)
     public_custody = {key: value for key, value in custody_fields.items() if key != "provider_error_type"} if private_frame else custody_fields
     tier_conflict = getattr(error, "processing_refusal_conflict", False)
@@ -791,10 +791,10 @@ def _record_llm_call_error(
     if getattr(error, "code", "") == "connection_unavailable":
         observe_connection_unavailable(ctx.drive_logs.parent, ctx.model, error, use_local=bool(ctx.use_local))
     error_event = {
-        "ts": utc_now_iso(), "type": "llm_api_error", **identity, "error": mask_for_log(display_error),
+        "ts": utc_now_iso(), "type": "llm_api_error", **identity, "error": display_error,
         "error_kind": classification.kind, "retry_same_request": will_retry,
         "status_code": classification.status_code, "provider_code": display_code,
-        "provider_message": mask_for_log(provider_message), "use_local": ctx.use_local, "provider": err_provider,  # where it went
+        "provider_message": provider_message, "use_local": ctx.use_local, "provider": err_provider,  # where it went
         **({"connection": err_connection} if err_connection else {}),
         **({"response_provider": err_resp_provider} if err_resp_provider else {}),
         "requested_profile": ((getattr(error, "usage", {}) or {}).get("claudexor") or {}).get(

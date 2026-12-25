@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote, quote_plus, unquote
 
 from ouroboros.secret_masking import (
-    SCHEMA_KINDS, SCHEMA_MAPS, SCHEMA_NOTES, SECRET_TOKEN_PATTERNS, MaskingFailed, call_mask_walk, configured_secret_values,
+    SCHEMA_KINDS, SCHEMA_MAPS, SCHEMA_NOTES, SECRET_TOKEN_PATTERNS, call_mask_walk, configured_secret_values,
     UNVERIFIED_SETTING_REFERENCE as UNVERIFIED_SETTING_REFERENCE, known_value_echoes, masked_form_value,
     masked_setting_references, opaque_argument, opaque_field_names, redact_known_values, redact_pem_private_keys,
     unique_shown_key,
@@ -416,10 +416,10 @@ def mask_for_log(text: str, rules: Callable[..., str] = sanitize_tool_result_for
     kept = [key for key in _LOG_KEYS[1] if key in text]
     if not kept:
         return rules(text)
-    walk = call_mask_walk(text, kept)
     try:
+        walk = call_mask_walk(text, kept)
         return walk.finish(rules(text, walk=walk))
-    except MaskingFailed:  # the rules did not complete: what they do alone, and still a row
+    except Exception:  # a walk that does not complete costs no row: what the rules do alone, then the values
         return redact_known_values(rules(text), kept)
 
 
