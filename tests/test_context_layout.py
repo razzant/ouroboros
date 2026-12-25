@@ -1,5 +1,6 @@
 """Unit tests for the context_layout doc-layout SSOT (low/max)."""
 
+import re
 from pathlib import Path
 
 from ouroboros import context_layout as cl
@@ -204,6 +205,36 @@ def test_a_packet_index_says_the_reference_atlas_is_not_there_in_one_line():
     files["docs/ARCHITECTURE.md"] = b"# Body\n\nThe map.\n\n## Chapters\n\n- [Core](architecture/01-core.md)\n- [The web](architecture/02-web.md)\n"
     plain = load_reference_book(Path("unused"), "architecture", lambda path: files[path])
     assert cl.PACKET_ATLAS not in cl.book_navigation(plain, instructions=False)
+
+
+def test_a_change_packet_keeps_the_lines_of_the_chapter_it_touches_and_names_the_sections_of_the_rest():
+    """The real books through the reviewer's own caller; the touched paths may come as an iterator."""
+    from ouroboros.tools.governance_context import governance_context
+
+    touched = "docs/architecture/06-4-self-change-and-review.md"
+    index = governance_context(Path(__file__).resolve().parents[1], surface="triad", touched_paths=iter([touched]),
+                               usable_window_tokens=0, delivery="packet").navigation.split(cl.PACKET_CHANGE_INDEX, 1)[1]
+    assert re.search(r"(?m)^\d+-\d+ Governance delivery$", index)
+    assert not re.search(r"(?m)^\d+-\d+ Process custody$", index) and re.search(r"(?m)^Sections: .*; Process custody", index)
+
+
+def test_the_words_of_the_index_bind_only_the_reviews_that_read_it(monkeypatch):
+    """A result's packet carries no index of the books, so an edit of the index's words must not make a paid result
+    review unknown; the reviews of a change and of a skill, which read them, are asked anew."""
+    from ouroboros.tools import governance_context as gov
+    from ouroboros.tools.review_result import RESULT_LAYER
+
+    def material():
+        return {layer: gov.navigation_material(layer, gov.PACKET_DELIVERY) for layer in (gov.BODY_LAYER, gov.SKILL_LAYER, RESULT_LAYER)}
+
+    before = material()
+    assert before[RESULT_LAYER][-3:] == [cl.PACKET_INDEX, cl.PACKET_CHAPTER_DIR.format(folder="⟨folder⟩"), cl.PACKET_ATLAS]
+    for name, words in (("PACKET_CHANGE_INDEX", "Another legend."), ("PACKET_SECTIONS", "Parts: {titles}")):
+        monkeypatch.setattr(cl, name, words)
+        after = material()
+        assert after[RESULT_LAYER] == before[RESULT_LAYER]
+        assert all(after[layer] != before[layer] for layer in (gov.BODY_LAYER, gov.SKILL_LAYER)), name
+        before = after
 
 
 def test_a_legacy_revision_navigates_as_the_single_source_it_is():

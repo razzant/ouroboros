@@ -339,8 +339,8 @@ def book_navigation(book: ReferenceBook, *, instructions: bool = True, inline: s
 
 PACKET_INDEX = ("Indexes: `first-last title` per heading, inclusive lines of the file above; a heading within another's "
                 "range is its subheading. An introduction inlined above is not repeated.")
-# In a change's packet (``book_navigation``, ``lines_of``): said once, then one line for each chapter it does not touch.
-PACKET_SECTIONS_ONLY = "Of a chapter this change does not touch only the sections are named, without their lines."
+# The index of a change's or a skill's packet (``book_navigation``, ``lines_of``): one string, sent and bound whole.
+PACKET_CHANGE_INDEX = f"{PACKET_INDEX} A line `Sections:` names a chapter's outer headings without their lines."
 PACKET_SECTIONS = "Sections: {titles}"
 PACKET_CHAPTER_DIR = "Chapters in `{folder}/`:"
 PACKET_ATLAS = "Reference Atlas: not delivered in this packet; a seat without tools opens none of its documents."

@@ -304,7 +304,8 @@ def overview_book(
 
 
 BODY_MAP_ATLAS = "Reference Atlas"
-BODY_MAP_READER = 'Each path here reads with `read_file(root="system_repo", path=...)`, a listed name in place of `<name>`.'
+BODY_MAP_READER = ('Each chapter and Atlas address reads with `read_file(root="system_repo", path=...)`, a listed name in '
+                   'place of `<name>`.')
 #: What stands in the reader's place for an actor whose capability ceiling cannot follow the addresses (BIBLE P1: a
 #: disclosure names a source its reader can resolve, or says that it cannot).
 BODY_MAP_NO_READER = ("This task's capability ceiling holds no reader for these addresses: they say where each "

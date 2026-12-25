@@ -485,7 +485,7 @@ def test_promoted_self_body_requirement_reaches_the_contract_and_context_without
         assert child["task_contract"][field] is bool(flag)
         child_messages, _cap = build_llm_messages(env=env, memory=memory, task=child)
         child_content = child_messages[0]["content"]
-        assert "## Body map" in child_content[0]["text"] and "\n01-review: Review" in child_content[0]["text"]
+        assert "## Body map" in child_content[0]["text"] and "`docs/development/<name>.md`:\n01-review: Review" in child_content[0]["text"]
         assert "context_requires_development" not in child["task_contract"]  # no descendant inherits the requirement
         assert not any(block["text"].startswith("## DEVELOPMENT.md\n") for block in child_content)
     assert len(events) == len(host.pending) == 4 and not host.attempts
