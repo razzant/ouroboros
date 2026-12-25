@@ -21,7 +21,7 @@ Keep three layers current: **Structural** components, modules, endpoints, flows 
 - [6.6 Agent Core — Context Fitting & Caching](architecture/06-6-context-fitting-and-caching.md)
 - [6.7 Agent Core — Results & Routing](architecture/06-7-results-and-routing.md)
 - [6.13 Agent Core — My Own Life](architecture/06-13-my-own-life.md)
-- [6.14 Agent Core — What I Can Read](architecture/06-14-what-i-can-read.md)
+- [6.14 Agent Core — Files, Records & Web](architecture/06-14-files-records-and-web.md)
 - [7. Configuration (ouroboros/config.py)](architecture/07-configuration.md)
 - [8. Git Branching, CI, and Build](architecture/08-git-branching-ci-and-build.md)
 - [9. Shutdown & Process Cleanup](architecture/09-shutdown-and-process-cleanup.md)

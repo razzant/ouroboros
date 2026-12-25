@@ -1,6 +1,6 @@
 # 6.13 Agent Core — My Own Life
 
-I wake by my clock (`set_next_wakeup`), improve my code (`toggle_evolution`) and ask for restarts (`request_restart`).
+I wake (`set_next_wakeup`), improve my code (`toggle_evolution`) and ask for restarts (`request_restart`).
 
 The words used here are explained in §10 "Words used here". A wake and a cycle of Evolution run through the same loop as any other work (§6.1).
 
