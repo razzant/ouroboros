@@ -585,6 +585,12 @@ def _stop_rows(drive, event, task_id=ROOT):
             and row.get("event") == event]
 
 
+def _has_words(waiting_for):
+    """Logs says this reason in words of its own (``STOP_WAITS``), not by the host's name for it."""
+    page = (Path(__file__).parents[1] / "web" / "modules" / "cancel_presentation.js").read_text(encoding="utf-8")
+    return f"\n    {waiting_for}: 'Stop pending: " in page
+
+
 def test_a_stop_waiting_on_its_run_reports_one_unchanged_reason_and_raises_no_alarm(qenv, monkeypatch, caplog):
     """An accepted cancel still awaiting verification emits one wait, no false failure or empty snapshot."""
     import logging
@@ -646,7 +652,7 @@ def test_stop_reports_the_engine_observation_in_compact_logs(qenv, monkeypatch, 
         [failure_row] = _stop_rows(qenv.drive, "cascade_waiting")
         assert not engine.cancels, "no cancellation was accepted by the fixture"
         assert failure_row.get("reason", "") == reason
-        assert failure_row["waiting_for"] == waiting_for
+        assert failure_row["waiting_for"] == waiting_for and _has_words(waiting_for)
         assert ci.active_intent(qenv.drive, ROOT)["state"] == "requested"
         assert _noop_incidents(qenv.drive, ROOT) == [], "the observed engine problem has its own diagnosis"
         if failure in receipts:
@@ -777,9 +783,7 @@ def test_only_a_stop_waiting_on_a_producer_is_spared_the_alarm(tmp_path, caplog)
     rows = [json.loads(line) for line in _log_rows(tmp_path, "supervisor.jsonl")]
     assert [(row["type"], row["event"], row["task_id"], row["request_id"], row["control_id"], row["waiting_for"])
             for row in rows] == [("cancel_intent", "cascade_waiting", ROOT, "ci_press", "c1", part) for part in parts]
-    page = (Path(__file__).parents[1] / "web" / "modules" / "cancel_presentation.js").read_text(encoding="utf-8")
-    words = page.split("const STOP_WAITS = {", 1)[1].split("};", 1)[0]
-    assert [part for part in _PRODUCER_WAITS if f"\n    {part}: 'Stop pending: " not in words] == [], "Logs says each in words"
+    assert [part for part in _PRODUCER_WAITS if not _has_words(part)] == []
 
 
 def test_a_seen_presence_carrier_does_not_account_for_other_running_or_resumed_work(qenv, caplog):
