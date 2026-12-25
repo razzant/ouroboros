@@ -174,7 +174,7 @@ Whatever a stop holds needs a Resume; **Shutdown doors** says whose. After a Clo
 
 **Release after a Panic.** My human releases each hold of a Panic separately, or lets me decide: then my wakes of this generation may choose among the works held at that moment. Only a native dialog on the desktop gives this permission (`panic_choice.py`, [CLIENT_CONTRACT](../CLIENT_CONTRACT.md)), not switching my wakes on again. It lives only in this server's memory, so every new start ends it, also after an update or the next Panic. Turning off Consciousness, the switch for my wakes, ends it too, though a Resume already granted stands. Stops, missing sources, money and deadlines bind either way.
 
-**A remote start that nobody can confirm** keeps its permission to run on the other computer and the copy of the files staged for it. Proof that it never started closes the permission and lets the host remove the folder it staged itself (§6).
+**A remote start that nobody can confirm** keeps its permission to run on the other computer and the copy of the files staged for it. Proof that it never started closes the permission and lets the host remove the folder it staged itself (§6.9).
 
 **Work with a saved step** goes on from the exact checkpoint its record names by hash. While the archive index is busy or being rebuilt, the work waits, and the next Restart, planned or manual, names it again without reading the checkpoint (PERSISTENCE).
 
