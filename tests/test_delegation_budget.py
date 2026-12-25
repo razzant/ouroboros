@@ -47,7 +47,6 @@ def test_compose_subagent_text_surfaces_budget():
     )
     assert "[DELEGATION BUDGET]" in txt
     assert "depth_remaining=2" in txt
-    assert "mutating descendants permitted" in txt
     assert "build the whole game, delegate per subsystem" in txt
 
     # The cap on direct children counts every child ever admitted, so the child learns it before it plans.
@@ -60,6 +59,9 @@ def test_compose_subagent_text_surfaces_budget():
     assert "at most 1 direct child in your whole life" in one and "fan out" not in one
     # With no right left, nothing a child could do is offered: the call would refuse it (``check_delegation_admission``).
     writer = {"mode": "acting_subagent", "surface": "external_workspace"}
+    # Only an acting child can start a writer; a read-only one is refused every such call, so its right is not told.
+    assert "mutating descendants permitted" in said(writer, may_mutate=True)
+    assert "mutating descendants" not in said(None, may_mutate=True) and "mutating descendants" not in txt
     for constraint, none_left in product((None, writer), ({"depth_remaining": 0}, {"may_delegate": False})):
         spent = said(constraint, may_mutate=True, may_fan_out=True, max_children=3, **none_left)
         assert spent.endswith("\nYou may not delegate further via schedule_subagent."), spent

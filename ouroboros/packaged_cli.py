@@ -116,7 +116,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"ouroboros: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
-        return 130
+        if argv is not None:
+            return 130
+        sys.excepthook = lambda *_: None  # the inner command has said it; this one dies of the signal too (``cli.main``)
+        raise
 
 
 def _set_global_bytecode_suppression(data_dir: pathlib.Path) -> None:
@@ -300,6 +303,8 @@ def _run_inner_cli(runtime: PackagedRuntime, args: Sequence[str]) -> int:
     finally:
         if previous is not None:
             signal.signal(signal.SIGINT, previous)
+    if proc.returncode == -signal.SIGINT:  # the inner command died of Ctrl+C: this one ends as it did
+        raise KeyboardInterrupt
     return int(proc.returncode)
 
 

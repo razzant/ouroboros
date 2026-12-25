@@ -30,9 +30,8 @@ PROVIDER_SECRETS = (
     "CLOUDRU_FOUNDATION_MODELS_API_KEY", "CLOUDRU_FOUNDATION_MODELS_BASE_URL", "GIGACHAT_CREDENTIALS",
 )
 DOWNLOAD_ACTION = "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"
-UI_JOBS = ["scope", "ui-shard", "ui-manifest", "ui-smoke"]
-# The complete lane takes no selection: its jobs run whenever browsers are needed.
-FULL_LANE = "${{ needs.scope.outputs.run_browser == 'true' }}"
+UI_JOBS = ["ui-shard", "ui-manifest", "ui-smoke"]
+# The complete lane takes no selection: its jobs run on every call.
 # The single-scenario PARTIAL DIAGNOSTIC is a job of the push wrapper, its only selector.
 PARTIAL = ("ui-browser-push.yml", "ui-diagnostic")
 
@@ -98,9 +97,9 @@ def test_only_informational_steps_tolerate_errors_and_report_missing_uploads():
         assert "outputs.artifact-url == ''" in warning["if"]
         assert "summary.outcome != 'success'" in warning["if"]
         assert "::warning::" in warning["run"] and "$GITHUB_STEP_SUMMARY" in warning["run"]
-    # The coverage decision, the lane manifest and the lane verdict tolerate nothing:
+    # The lane manifest and the lane verdict tolerate nothing:
     # there a failed step is the result.
-    for jobname in ("scope", "ui-manifest", "ui-smoke"):
+    for jobname in ("ui-manifest", "ui-smoke"):
         job = _workflow("ui-browser.yml")["jobs"][jobname]
         assert "continue-on-error" not in job
         assert not any("continue-on-error" in step for step in job["steps"]), jobname
@@ -272,13 +271,13 @@ def test_manual_ui_selection_is_fixed_partial_and_never_a_paid_or_full_check():
     shared_text = (ROOT / ".github/workflows/ui-browser.yml").read_text(encoding="utf-8")
     shared = _workflow("ui-browser.yml")
     # The shared lane is the complete lane only: no input, so no caller can select a part
-    # of it, and no job of it is skipped whenever browsers run.
+    # of it, and no job of it is ever skipped.
     assert shared.get("on", shared.get(True)) == {"workflow_call": None}
     assert "inputs." not in shared_text and "PARTIAL DIAGNOSTIC UI" not in shared_text
     assert list(shared["jobs"]) == UI_JOBS
-    assert [shared["jobs"][name].get("if") for name in UI_JOBS] == [None, FULL_LANE, FULL_LANE, "${{ !cancelled() }}"]
+    assert [shared["jobs"][name].get("if") for name in UI_JOBS] == [None, None, "${{ !cancelled() }}"]
     assert [shared["jobs"][name]["name"] for name in UI_JOBS] == [
-        "ui-scope", "ui-shard (${{ matrix.shard }}/${{ strategy.job-total }})", "ui-manifest", "ui-smoke"]
+        "ui-shard (${{ matrix.shard }}/${{ strategy.job-total }})", "ui-manifest", "ui-smoke"]
     assert "with" not in _workflow("ci.yml")["jobs"]["ui-smoke"]
     shard, diagnostic = _steps("ui-browser.yml", "ui-shard"), _steps(*PARTIAL)
     full, partial = shard["ui_tests"], diagnostic["ui_diagnostic"]
@@ -745,7 +744,7 @@ def test_the_ui_shard_count_is_one_number_wherever_the_workflow_states_it():
 def test_full_lane_runs_as_twenty_guarded_shards_under_step_ceilings(tmp_path):
     job = _workflow("ui-browser.yml")["jobs"]["ui-shard"]
     steps = _steps("ui-browser.yml", "ui-shard")
-    assert job["needs"] == "scope" and job["if"] == FULL_LANE
+    assert "needs" not in job and "if" not in job
     assert job["strategy"] == {"fail-fast": False, "matrix": {"shard": list(range(1, 21))}}
     install, lane, tools = steps["install_browsers"], steps["ui_tests"], steps["browser_tools"]
     # The host lane and tools smoke both need sandboxed Chromium, even when only the tools smoke can run.
@@ -865,7 +864,7 @@ def test_every_shard_installs_the_digest_pinned_official_caddy_its_lane_needs(tm
 def test_lane_manifest_is_an_unsharded_collection_whose_upload_is_mandatory(tmp_path):
     jobs = _workflow("ui-browser.yml")["jobs"]
     job, steps = jobs["ui-manifest"], _steps("ui-browser.yml", "ui-manifest")
-    assert job["needs"] == "scope" and job["if"] == jobs["ui-shard"]["if"] and "strategy" not in job
+    assert not {"needs", "if", "strategy"} & set(job)
     for shard_only in ("--ui-browser-shard", "matrix", "playwright install", "--session-timeout"):
         assert shard_only not in str(job), shard_only
     collect, lane = steps["ui_manifest"], _steps("ui-browser.yml", "ui-shard")["ui_tests"]
@@ -899,24 +898,21 @@ def _pattern(name):
 def test_aggregator_reconciles_this_runs_shards_against_the_manifest_without_tolerance():
     jobs = _workflow("ui-browser.yml")["jobs"]
     job = jobs["ui-smoke"]
-    # Every need is a job that runs whenever browsers do: the aggregator, and through it
-    # the caller's `ui-smoke` result a release reads, never waits on an always-skipped job.
-    assert job["needs"] == ["scope", "ui-shard", "ui-manifest"]
+    # Every need is a job that runs on every call: the aggregator, and through it the
+    # caller's `ui-smoke` result a release reads, never waits on an always-skipped job.
+    assert job["needs"] == ["ui-shard", "ui-manifest"]
     assert job["if"] == "${{ !cancelled() }}" and job["timeout-minutes"] == 15
     verdict = _steps("ui-browser.yml", "ui-smoke")["verdict"]
     assert job["steps"][0] == verdict and "if" not in verdict
     assert "${{" not in verdict["run"], "every expression reaches the shell through env"
     assert verdict["env"] == {
-        "SCOPE_RESULT": "${{ needs.scope.result }}",
-        "RUN_BROWSER": "${{ needs.scope.outputs.run_browser }}",
         "SHARD_RESULT": "${{ needs.ui-shard.result }}",
         "MANIFEST_RESULT": "${{ needs.ui-manifest.result }}"}
-    assert jobs["scope"]["outputs"] == {"run_browser": "${{ steps.scope.outputs.run_browser }}"}
     proof = job["steps"][1:]
-    # Every proof step runs whenever browsers are needed, whatever the verdict step found:
+    # Every proof step runs whatever the verdict step found:
     # a red shard's unexecuted nodes are named, and a red session is refused by its proof.
     for step in proof:
-        assert step["if"] == FULL_LANE.replace("${{ ", "${{ !cancelled() && "), step
+        assert step["if"] == "${{ !cancelled() }}", step
     checkout, manifest, shards, reconcile = proof
     assert checkout["uses"].startswith("actions/checkout@")
     assert manifest["uses"] == shards["uses"] == DOWNLOAD_ACTION
@@ -939,8 +935,8 @@ def _verdict(tmp_path, **results):
     if bash is None:
         pytest.skip("workflow shell unavailable on this host")
     summary = tmp_path / "summary.md"
-    env = {**os.environ, "GITHUB_STEP_SUMMARY": str(summary), "SCOPE_RESULT": "success",
-           "RUN_BROWSER": "true", "SHARD_RESULT": "success", "MANIFEST_RESULT": "success", **results}
+    env = {**os.environ, "GITHUB_STEP_SUMMARY": str(summary),
+           "SHARD_RESULT": "success", "MANIFEST_RESULT": "success", **results}
     completed = subprocess.run(
         [bash, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c",
          _steps("ui-browser.yml", "ui-smoke")["verdict"]["run"]],
@@ -949,24 +945,21 @@ def _verdict(tmp_path, **results):
     return completed.returncode, completed.stdout, text
 
 
-SKIPPED_LANE = {"SHARD_RESULT": "skipped", "MANIFEST_RESULT": "skipped"}
-
-
-@pytest.mark.parametrize("results, path, green, said", [
-    ({}, "full", True, []),
-    ({"SHARD_RESULT": "failure"}, "full", False, ["ui-shard: failure"]),
-    ({"RUN_BROWSER": "false", **SKIPPED_LANE}, "documentation", True, []),
-], ids=["full-green", "shard-failed", "documentation-only"])
-def test_aggregator_verdict_shell_has_two_explicit_paths(tmp_path, results, path, green, said):
+@pytest.mark.parametrize("results, green, said", [
+    ({}, True, []),
+    ({"SHARD_RESULT": "failure"}, False, ["ui-shard: failure"]),
+    ({"MANIFEST_RESULT": "failure"}, False, ["ui-manifest: failure"]),
+    ({"SHARD_RESULT": "skipped", "MANIFEST_RESULT": "skipped"}, False, ["ui-shard: skipped", "ui-manifest: skipped"]),
+], ids=["full-green", "shard-failed", "manifest-failed", "nothing-ran"])
+def test_aggregator_verdict_is_green_only_when_every_job_was(tmp_path, results, green, said):
     code, stdout, summary = _verdict(tmp_path, **results)
     assert code == int(not green), stdout
     for text in said:
         assert text in summary, summary
     assert ("UI browser lane RED" in summary) is not green
     assert ("::error title=UI browser lane::" in stdout) is not green
-    assert ("event changes documentation only." in summary) is (path == "documentation")
     assert "PARTIAL DIAGNOSTIC" not in summary
-    if path == "full" and green:
+    if green:
         assert summary == "", "a green full lane is announced by the reconciliation, not by this step"
 
 

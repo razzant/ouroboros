@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import {
     WS, decide, decideServedPage, pageOwnedByCore, RECOVERY_HEALTHY_PROBE_LIMIT, SERVER_ANSWERS_EVENT,
-    WATCHDOG_CLOSE_CODE, watchdogCloseReason,
+    SIGNED_OUT_CODE, WATCHDOG_CLOSE_CODE, watchdogCloseReason,
 } from '../modules/ws.js';
 import { roomSocket } from '../modules/room_retire.js';
 
@@ -1085,7 +1085,33 @@ test('recovery: the marked page reloads into a new interface; the healthy-socket
 // ---------------------------------------------------------------------------
 // Signed out: the gate refuses the socket before accepting it, so the browser
 // reports only an ordinary close; the state probe's 401 is the legible fact.
+// An open socket whose sign-in ends is closed with a code of its own.
 // ---------------------------------------------------------------------------
+
+test('a socket closed because the sign-in ended asks once at once; only a 401 leaves, and any other close waits', async () => {
+    const signedOut = { ok: false, status: 401, body: { error: 'Authentication required.' } };
+    for (const [code, answer, asked, left] of [
+        [SIGNED_OUT_CODE, signedOut, 1, ['/auth/login?next=%2F']],
+        [SIGNED_OUT_CODE, { ok: false, status: 503, body: {} }, 1, []],  // the bridge has no address just now
+        [SIGNED_OUT_CODE, { body: { sha: 'abc' } }, 1, []],  // signed in again from another window
+        [SIGNED_OUT_CODE, { reject: true }, 1, []],
+        [1006, signedOut, 0, []],
+    ]) {
+        const env = installEnv([answer]);
+        const ws = new WS('ws://unused');
+        try {
+            ws.connect();
+            const [socket] = FakeSocket.instances;
+            socket.onclose({ code });
+            await settle(12);
+            socket.onclose({ code: SIGNED_OUT_CODE });  // an ended socket's late event asks nothing more
+            await settle(6);
+            assert.deepEqual([env.fetchCalls(), env.replaced], [asked, left], `${code} ${JSON.stringify(answer)}`);
+        } finally {
+            await teardown(ws);
+        }
+    }
+});
 
 test('a 401 recovery probe hands over to the gate sign-in once and stops probing', async () => {
     const env = installEnv([{ ok: false, status: 401, body: { error: 'Authentication required.' } }]);

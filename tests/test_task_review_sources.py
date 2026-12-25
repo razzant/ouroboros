@@ -329,7 +329,7 @@ def test_saved_skill_download_through_real_launcher_and_http(tmp_path, monkeypat
         assert pathlib.Path(result["path"]).read_bytes() == expected
         assert sizes and all(0 < size <= 1024 * 1024 for size in sizes)
         foreign = api.download_file_to_downloads("/api/tasks/foreign/reviews/skill/job?skill=weather&format=text", "foreign.txt")
-        assert foreign["ok"] is False and "404" in foreign["error"]
+        assert foreign["ok"] is False and "Review does not belong to this task." in foreign["error"], "in the server's own words"
     finally:
         server.should_exit = True
         thread.join(10)

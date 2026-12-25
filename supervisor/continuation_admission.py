@@ -13,8 +13,8 @@
 2. CLAIM on the predecessor before any effect (``claim_on_predecessor``): eligibility,
    complete owner sources, the author-stop money pre-check and binding (room from
    the predecessor's canonical Project binding, ``continuation_room``) precede the claim.
-   The claim takes predecessor custody without waiting and re-reads the result there.
-   Scratch retirement holds that same lock while accepting release. A failed write refuses
+   The claim takes its own lock (``owner_keep.claim_lock``) without waiting and re-reads the result there.
+   Whoever deletes something of the predecessor holds that same lock meanwhile. A failed write refuses
    with nothing done. The same nonce resumes its own claim and frozen room; another
    nonce is answered with the accepted successor.
 3. ADMISSION through the existing reservation and durable enqueue (queue row
@@ -688,7 +688,8 @@ def _author_stop_note(result: Dict[str, Any]) -> str:
 
 def _tree_note(q: Any, predecessor: str) -> str:
     """The predecessor's helper tree as one host fact: each member, its status and parent, and the reader of
-    its work order and final; its counters are not copied. A tree that cannot be read is named, never empty."""
+    its work order and final; its counters are not copied. A tree that cannot be read is named, never empty.
+    Without helpers of its own a predecessor that was a Continue itself names the task whose helpers it could decide."""
     from ouroboros.task_store import tree_facts
 
     try:
@@ -701,6 +702,8 @@ def _tree_note(q: Any, predecessor: str) -> str:
              for tid, row in sorted(census.members.items()) if tid != predecessor]
     named += [f"{tid} (record unreadable)" for tid, gap in sorted(census.unresolved.items())
               if gap.get("linked") and tid not in census.members]
+    if not named and (earlier := continuation_ancestry(q.DRIVE_ROOT, predecessor)[1:]):
+        return f"It had no helpers of its own; task {earlier[0]}, which it continued, may have had some."
     return ("Its helper tree when this Continue was admitted (host facts, not owner instructions): "
             f"{', '.join(named)}. get_task_result(task_id=<id>) returns each one's final, and with "
             "include_work_order_source=True its work order.") if named else ""

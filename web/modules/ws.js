@@ -54,6 +54,8 @@ const HEARTBEAT_MS = 15000;
 const WATCHDOG_TICK_MS = 10000;
 const WATCHDOG_SILENCE_MS = 3 * HEARTBEAT_MS;
 export const WATCHDOG_CLOSE_CODE = 4408;
+// The Telegram bridge closes an open socket with it when the window's sign-in has ended (skills/telegram, sidecar.py).
+export const SIGNED_OUT_CODE = 4401;
 // How long a hidden page that woke into that silence waits before judging: the frames received
 // while it slept are already in its receive buffer and need only its next turns.
 const WATCHDOG_WAKE_GRACE_MS = 2000;
@@ -368,6 +370,14 @@ export class WS {
         }, delay);
     }
 
+    /** One state read at once, beside the recovery's own: a message sent into its wait would leave with this page. */
+    async _leaveIfSignedOut(episode) {
+        try {
+            const { response } = await readState();
+            if (response.status === 401 && this._recoveryEpisode === episode && !this.isConnected()) openSignIn();
+        } catch { /* no answer: the recovery asks again in its own time */ }
+    }
+
     _startWatchdog(socket) {
         this._clearWatchdogTimer();
         let previousTick = Date.now();
@@ -610,8 +620,10 @@ export class WS {
             try { socket.close(); } catch {}
         };
 
-        socket.onclose = () => {
+        socket.onclose = (event) => {
+            const signedOut = this.ws === socket && event?.code === SIGNED_OUT_CODE;
             handleDisconnect();
+            if (signedOut) void this._leaveIfSignedOut(this._recoveryEpisode);
         };
 
         socket.onmessage = (e) => {

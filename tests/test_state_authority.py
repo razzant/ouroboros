@@ -1121,7 +1121,7 @@ def test_reset_keeps_what_belongs_to_the_installation_and_to_processes_that_outl
     for name in ("installation_scope.json", "process_ledger.jsonl", "owned_processes.json",
                  "server_process.json", SERVER_LOCK_NAME):
         kept[name] = _write(root / "state" / name, f"invented {name}".encode())
-    cleared = ("queue_snapshot.json", "migrations.json", "auth_secret.key", "network_password.digest", "skills/demo/enabled.json",
+    cleared = ("queue_snapshot.json", "migrations.json", "auth_secret.key", "skills/demo/enabled.json",
                "headless_tasks/invented/data/note.txt", "delegate_recovery/invented.json")
     for name in cleared:
         _write(root / "state" / name, b"the previous profile's")

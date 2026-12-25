@@ -1087,7 +1087,7 @@ and hue painted by `status_mark.js` and standing at rest too, §5).
 
 - **The shape says what the work does.** For projected work the server names it
   (`mark`, `ouroboros/gateway/work_status.py` `mark_of`); the client adds only the
-  four facts it alone knows (Room work status).
+  facts it alone knows (Room work status).
   - *moving* — three 4 px dots 3 px apart in the 1.15 s typing wave (each lifts 4 px and a little larger,
     150 ms after the one before, rising and falling continuously without a shared resting beat): work runs;
   - *still* — the same dots at 40 %: queued, or a wait that ends by itself;
@@ -2767,8 +2767,9 @@ device without one (new, or its storage blocked) shows Send until that read. Tex
 a file restores equal-width Send; empty Enter never calls. The dictation mic hides
 during the call and returns with the draft intact. The glass keeps the composer's
 fixed corner as it becomes a card; End remains visible in phone and keyboard
-views. A model without vision hides Show and says, “This voice engine does not
-accept images.” A hidden room's mark names and reopens it; docked, it clears the version's touch targets.
+views. Show is hidden where nothing can be captured (the Telegram mini app, the Linux desktop app, a
+browser with neither screen nor camera capture); a model without vision keeps it and has `vlm_query`
+describe the saved pictures. A hidden room's mark names and reopens it; docked, it clears the version's touch targets.
 
 Calls (beta) settings default to Gemini, with calls off independently of keys.
 Engine, model and voice choices come from loaded catalogs; an unavailable choice
@@ -4360,6 +4361,12 @@ action as it is drawn, whatever its label's length. Where that row cannot hold t
 action, the action takes the line under it and the name stays whole, ending in an ellipsis only at the host's buttons.
 The rail stays below. A room's bar is Telegram's row itself ("Telegram's shared row").
 
+**A window left open over a restart** never reconnects: each start of the bridge opens it at a new address, and what was
+not sent yet stays at the old one. After 25 seconds without an answer, counted only while the page is shown and the
+device is online, one notice says to copy it, close the window and open Ouroboros again from the bot. It is words alone:
+Telegram owns Close, and text is copied where it stands. The connection's return takes the notice away. Beside
+`Restarting the server…` Updates says to open it from the bot too (`web/modules/telegram_reopen.js`).
+
 Enforcement: `tests/test_design_system_gate_browser.py` visits every registered
 page and Settings' home and pages in WebKit and Chromium at 320, 360, 390, a Telegram-like
 390 × 780, 719, 720, 721, 1280 and short windows (no page scrolls sideways, coarse
@@ -4368,7 +4375,7 @@ scroll by touch); `tests/test_shell_layout_static.py`,
 `tests/test_shell_tokens_static.py`, `tests/test_pages_registry_static.py` and
 `tests/test_design_system_css_static.py` keep the one switch, the registry, the
 glyph set, the breakpoint ratchet and sentence case; `web/tests/layers.test.js`,
-`web/tests/drawer_drag.test.js` and `web/tests/host_telegram.test.js` pin the
+`web/tests/drawer_drag.test.js`, `web/tests/host_telegram.test.js` and `web/tests/telegram_reopen.test.js` pin the
 behaviour, and `tests/test_sidebar_short_window_browser.py` the rail and the short window's pinned head;
 `web/tests/page_places.test.js` and `tests/test_repaint_keeps_place_browser.py` hold the reading place through a repaint
 on every registered page, tab and Settings page.

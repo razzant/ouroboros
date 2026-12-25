@@ -6,8 +6,8 @@ import { domDouble } from './dom_double.js';
 // neighbours stubbed out, does not show.
 const { doc } = domDouble({ parseHtml: true });
 const disk = { 'clients.csv': 'name;phone\nAnna;1\nBoris;2\n', 'january.csv': 'January' };
-const links = { 'latest.csv': 'january.csv' };
-let reading = null, writing = null, why = [], most = Infinity, gone = '', during = '';
+const links = { 'latest.csv': 'january.csv' }, folders = [];
+let reading = null, writing = null, working = null, listing = null, why = [], most = Infinity, gone = '', during = '';
 const opened = [], storage = { getItem: () => null, setItem() {}, removeItem() {} };
 const win = Object.assign(doc.defaultView, {
     document: doc, window: doc.defaultView, localStorage: storage, sessionStorage: storage,
@@ -35,13 +35,16 @@ const win = Object.assign(doc.defaultView, {
         }
         if (what === 'delete' || what === 'transfer') {  // a big folder takes minutes: what the page says meanwhile
             const from = sent.path ?? sent.source_path, to = `copy of ${from}`;
-            during = status();
+            during = `${status()} ${pastes()}`;
+            await working?.();
             if (what === 'delete') delete disk[from]; else disk[to] = disk[from];
             return Response.json({ ok: true, path: to, display_path: `/me/${to}`, type: 'file' });
         }
+        if (what === 'list' && !folders.includes(path)) await listing?.();
+        if (what === 'list' && folders.includes(path)) return Response.json({ root_path: '/me', path, parent_path: '.', breadcrumb: [], entries: [] });
         const cut = disk[path]?.length > most ? ['size'] : why;
         return Response.json(what === 'list'
-            ? { root_path: '/me', path: '.', parent_path: '.', breadcrumb: [], entries: [...Object.keys(disk), ...Object.keys(links)].map((name) => ({ name, path: name, type: 'file', size: 9, is_symlink: name in links })) }
+            ? { root_path: '/me', path: '.', parent_path: '.', breadcrumb: [], entries: [...folders, ...Object.keys(disk), ...Object.keys(links)].map((name) => ({ name, path: name, type: folders.includes(name) ? 'dir' : 'file', size: 9, is_symlink: name in links })) }
             : { path, name: path, display_path: `/me/${path}`, size: disk[path].length, is_text: true, truncated: cut.includes('size'), read_only: cut, content: disk[path].slice(0, most) });
     },
 });
@@ -60,6 +63,11 @@ const page = doc.getElementById('page-files');
 page.classList.add('active');
 const at = (selector) => page.querySelector(selector), status = () => at('#files-preview-status').textContent;
 const row = (name) => page.querySelectorAll('.files-entry').find((entry) => entry.dataset.path === name);
+/** How many of the two ways to paste are open: the button, and the menu over the folder's empty space. */
+const pastes = () => {
+    at('#files-list').emit('contextmenu', { clientX: 1, clientY: 1 });
+    return [!at('#files-paste').disabled, !doc.querySelectorAll('.files-context-item').find((item) => item.dataset.action === 'paste').hidden].filter(Boolean).length;
+};
 const press = async (node) => { node.click(); await settle(); };
 const type = (from, to, inputType = 'insertText') => {
     at('.files-editor').value = at('.files-editor').value.replace(from, to);
@@ -284,14 +292,59 @@ test('a delete, a copy and a move say that they are under way, and then what the
         row('big.txt').emit('contextmenu', { clientX: 1, clientY: 1 });
         await press(doc.querySelectorAll('.files-context-item').find((item) => item.dataset.action === action));
     };
-    for (const [action, meanwhile, done] of [['copy', 'Copying big.txt…', 'Copied /me/copy of big.txt.'], ['move', 'Moving big.txt…', 'Moved /me/copy of big.txt.']]) {
+    for (const [action, meanwhile, done] of [['copy', 'Copying big.txt… 0', 'Copied /me/copy of big.txt.'], ['move', 'Moving big.txt… 0', 'Moved /me/copy of big.txt.']]) {
         await choose(action);
         await press(at('#files-paste'));
-        assert.deepEqual([during, status()], [meanwhile, done]);
+        assert.deepEqual([during, status()], [meanwhile, done], 'a second press would meet the name that the first one is taking');
     }
+    gone = 'transfer';  // refused: what was copied can be pasted again
+    await choose('copy');
+    await press(at('#files-paste'));
+    assert.deepEqual([status(), pastes()], ['Request failed: The disk is gone', 2]);
+    gone = '';
     await choose('delete');
     await press(doc.body.querySelector('[data-confirm-ok]'));
-    assert.deepEqual([during, status(), 'big.txt' in disk], ['Deleting big.txt…', 'File deleted: big.txt.', false]);
+    assert.deepEqual([during, status(), 'big.txt' in disk], ['Deleting big.txt… 2', 'File deleted: big.txt.', false]);
+});
+
+test('the list learns what a long copy brought, and what the person opened meanwhile stays open', async () => {
+    disk['big.txt'] = 'big';
+    folders.push('photos');
+    let answer = null;
+    const later = () => new Promise((next) => { answer = next; });
+    /** What the list and the editor show once big.txt is copied, `meanwhile` done while the copy was under way. */
+    const copy = async (meanwhile) => {
+        delete disk['copy of big.txt'];
+        await press(at('#files-refresh'));
+        row('big.txt').emit('contextmenu', { clientX: 1, clientY: 1 });
+        await press(doc.querySelectorAll('.files-context-item').find((item) => item.dataset.action === 'copy'));
+        working = meanwhile;
+        await press(at('#files-paste'));
+        await settle();
+        working = null;
+        return shown();
+    };
+    const shown = () => [Boolean(row('copy of big.txt')), at('.files-editor')?.value ?? null];
+    assert.deepEqual(await copy(() => press(row('january.csv'))), [true, disk['january.csv']], 'a file opened');
+    reading = later;
+    assert.equal((await copy(() => press(row('clients.csv'))))[0], true, 'a file still on its way');
+    answer(reading = null);
+    await settle();
+    assert.deepEqual(shown(), [true, disk['clients.csv']], 'and it opens');
+    const listed = async () => { await press(row('january.csv')); listing = later; };
+    await copy(listed);
+    await press(row('clients.csv'));
+    answer(listing = null);
+    await settle();
+    assert.deepEqual(shown(), [true, disk['clients.csv']], 'a file opened while the list was on its way');
+    await copy(listed);
+    await press(row('photos'));
+    answer(listing = null);
+    await settle();
+    assert.deepEqual(page.querySelectorAll('.files-entry').length, 1, 'another folder, opened before the list came: it holds the way back alone');
+    await press(page.querySelector('.files-entry'));
+    folders.length = 0;
+    delete disk['copy of big.txt'];
 });
 
 test('a browser has no program to open a file in: Download stands alone', async () => {

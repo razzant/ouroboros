@@ -838,7 +838,11 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] 
 
         if exit_code == RESTART_EXIT_CODE:
             log.info("Agent requested restart (exit code 42). Restarting...")
-            sync_existing_repo_from_bundle(_bootstrap_context())  # a deployment policy's packages are its administrator's: none synced
+            try:
+                sync_existing_repo_from_bundle(_bootstrap_context())
+            except Exception:  # such as the app's files replaced while it ran: the checkout to start is on disk already
+                log.warning("The managed checkout was not refreshed from the app; starting it as it is", exc_info=True)
+            # A deployment policy's packages are its administrator's: none synced.
             if not os.environ.get("OUROBOROS_DEPLOYMENT_POLICY", "").strip() and not install_deps(_bootstrap_context()):
                 # Retry dependency sync once before letting imports fail under the crash fuse.
                 log.error("Dependency install failed after the restart request; retrying once in %ds.",
@@ -1188,7 +1192,7 @@ def main(argv=()):
         decorate = None if windows_icon is None else lambda window: attach_windows_window_icon(window, windows_icon)
         attach_every_window(webview, decorate=decorate)
 
-    waited = False
+    waits = 0
     while not acquire_pid_lock():
         log.error("Another instance already running.")
         if other_copy := ("" if options.launch_intent == "automatic" or _headless else other_copy_line(PID_FILE, PORT_FILE, _bundle_dir())):
@@ -1200,12 +1204,12 @@ def main(argv=()):
             # between health probes; a final probe can overshoot this soft
             # deadline by its own urlopen timeout. The last port is best-effort.
             port = _read_port_file()
-            deadline = time.time() + 10.0
+            deadline = time.time() + (1.0 if _external_ui else 10.0)  # there the lock itself is asked again and again
             while time.time() < deadline and not _wait_for_server(port, timeout=1.0):
                 time.sleep(0.5)
                 port = _read_port_file()
-            if _external_ui and not waited and time.time() >= deadline:
-                waited = True  # nothing served there: a Stop was ending that launcher, and this Start is the newer word
+            if _external_ui and waits < 20 and time.time() >= deadline:
+                waits += 1  # nothing served there: a Stop is ending that launcher, and this Start is the newer word
                 continue
             existing_url = f"http://127.0.0.1:{port}"
             print(f"Ouroboros is already running at {existing_url}", file=sys.stderr)

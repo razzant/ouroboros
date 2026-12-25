@@ -7,6 +7,7 @@ a cached name match is never a semantic binding.
 from __future__ import annotations
 
 import ast
+import contextlib
 import functools
 import hashlib
 import json
@@ -17,11 +18,11 @@ import subprocess
 import time
 import unicodedata
 from collections import Counter
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Iterable, List
 
 from ouroboros import work_domain
-from ouroboros.code_import_candidates import import_specs, is_import_node
+from ouroboros.code_import_candidates import import_specs, is_import_node, literal_branches
 from ouroboros.utils import atomic_write_json, utc_now_iso
 
 CODE_INTELLIGENCE_SCHEMA_VERSION = 5
@@ -48,6 +49,7 @@ _SENSITIVE_EXTENSIONS = {".json", ".env", ".key", ".pem", ".p12", ".pfx", ".crt"
 _MAX_INDEX_FILE_BYTES = 2_000_000
 _MAX_ENUMERATION_PATHS = 20_000
 _MAX_ENUMERATION_SECONDS = 45.0
+NAME_MISSES = ("name_absent", "name_not_declared")  # Read for one outline name that they cannot give: no facts, no limit.
 # Bound optional imports separately from source/files; overflow requests a source parse, never a truncated answer.
 _MAX_LOCAL_IMPORT_FACTS = 2000
 _MAX_LOCAL_IMPORT_CHARS = 128_000
@@ -126,9 +128,12 @@ class CodeInventory:
     coverage: Dict[str, int]
     nested_roots: List[str] = field(default_factory=list)
     enumeration_limits: List[str] = field(default_factory=list)
+    name: str = ""  # The one outline name its files were read for; NAME_MISSES say nothing about another.
 
     def to_json(self) -> Dict[str, object]:
-        return asdict(self)  # recursive: files, symbols and import facts become plain JSON values
+        """Plain JSON values; facts are flat, so copying their fields replaces a recursive ``asdict``."""
+        return {**vars(self), "files": [{**vars(file), **{key: [vars(fact).copy() for fact in getattr(file, key)]
+                for key in ("symbols", "call_sites", "import_facts")}} for file in self.files]}
 
 
 def inventory_cache_path(repo_root: pathlib.Path, drive_root: pathlib.Path) -> pathlib.Path:
@@ -145,11 +150,9 @@ def prune_stale_code_intel_roots(
 ) -> Dict[str, Any]:
     """Age-prune workspace roots whose inventory went stale (CPL4-C14).
 
-    The root-dir key is a one-way path hash, so liveness cannot be probed —
-    the ``inventory.json`` mtime is the signal (an active root rewrites it on
-    every index). Pure derived cache: a pruned root costs one full re-index,
-    never data. Fail-soft per entry; a root whose inventory is missing ages
-    by the directory's own mtime.
+    The root-dir key is a one-way path hash, so liveness cannot be probed — the ``inventory.json``
+    mtime, its last rewrite, is the signal. Pure derived cache: a pruned root costs one full re-index,
+    never data. Fail-soft per entry; a root whose inventory is missing ages by the directory's own mtime.
     """
     import shutil
 
@@ -243,16 +246,11 @@ def load_cached_inventory(repo_root: pathlib.Path, drive_root: pathlib.Path) -> 
     files = [_file_from_json(item) for item in raw.get("files") or []]
     if any(fact is None for fact in files):
         return None
-    raw_cov = raw.get("coverage")
-    coverage = ({str(k): int(v or 0) for k, v in raw_cov.items()} if isinstance(raw_cov, dict)
-                else dict(Counter(file.disposition for file in files)))
     return CodeInventory(
         schema_version=CODE_INTELLIGENCE_SCHEMA_VERSION,
         repo_root=str(raw.get("repo_root") or work_domain.settle(repo_root)),
-        git_head=str(raw.get("git_head") or ""),
-        created_at=str(raw.get("created_at") or ""),
-        files=files,
-        coverage=coverage,
+        git_head=str(raw.get("git_head") or ""), created_at=str(raw.get("created_at") or ""),
+        files=files, coverage=dict(Counter(file.disposition for file in files)),
         nested_roots=list(raw.get("nested_roots") or []),
         enumeration_limits=list(raw.get("enumeration_limits") or []),
     )
@@ -283,8 +281,8 @@ def _enumerate_files(
     """Enumerate Git-visible files, expanding embedded repositories on demand.
 
     Nested roots supply their own ignores, with visibility checked before entry and no directory-link traversal.
-    Filesystem fallback discloses its missing ignores. Bounds count visited entries/time, not matches;
-    scope selects the initial root so unrelated entries spend no budget.
+    Filesystem fallback discloses its missing ignores and a folder it cannot list. Bounds count visited entries/time,
+    not matches; scope selects the initial root so unrelated entries spend no budget.
     """
     root = work_domain.settle(repo_root)
     selected = root / pathlib.PurePosixPath(str(scope or "").replace("\\", "/"))
@@ -345,7 +343,7 @@ def _enumerate_files(
 
     if selected != root:
         if not permitted(selected):
-            return [], [], []
+            return [], [], ["enumeration_entries_not_admitted"]  # a refused scope is not an empty one
         # Check each directory before inspecting its Git marker. A scoped walk
         # inside a nested repo still reports that repo, even without visiting
         # the ancestor in its listing. Never enter through a directory symlink.
@@ -353,7 +351,7 @@ def _enumerate_files(
         for part in selected_parts:
             directory /= part
             if not permitted(directory):
-                return [], [], []
+                return [], [], ["enumeration_entries_not_admitted"]
             if (work_domain.kind(directory) == "link") and (directory != selected or work_domain.is_dir(directory)):
                 return [], [], ["directory_symlinks_not_followed"]
             if work_domain.is_dir(directory) and work_domain.exists(directory / ".git"):
@@ -399,8 +397,8 @@ def _enumerate_files(
             continue
         # os.walk does not follow directory symlinks. Prune before descending,
         # including caller-invisible roots and nested repos with their own rules.
-        for dirpath, dirnames, filenames in (work_domain.walk(directory) if work_domain.is_work(directory)
-                                           else os.walk(directory, followlinks=False)):
+        walk = work_domain.walk if work_domain.is_work(directory) else os.walk
+        for dirpath, dirnames, filenames in walk(directory, onerror=lambda _e: limits.add("directory_read_error")):
             if not budget():
                 break
             current = pathlib.Path(dirpath)
@@ -616,21 +614,20 @@ def _ts_callee_leaf(node: Any) -> Any:
 
 
 def _treesitter_facts(text: str, lang: str, *, raw: bytes | None = None,
-                      import_facts: _ImportFacts | None = None):
-    """Structural facts via tree-sitter, also used for partial Python imports.
-
-    Returns (symbols, imports, syntax_error, calls), or None without a parser.
-    """
+                      import_facts: _ImportFacts | None = None, name: str = ""):
+    """Structural facts via tree-sitter, also used for partial Python imports: (symbols, imports, syntax_error,
+    calls), or None without a parser. With ``name`` only the branches holding it are walked: the symbols of
+    that name are all there, the other facts are not."""
     grammar = "python" if lang == "python" else _TS_LANGUAGES.get(lang)
-    if not grammar:
-        return None
-    parser = _ts_parser(grammar)
+    parser = _ts_parser(grammar) if grammar else None
     if parser is None:
         return None
+    raw = raw if raw is not None else text.encode("utf-8", "replace")
     try:
-        tree = parser.parse(raw if raw is not None else text.encode("utf-8", "replace"))
+        tree = parser.parse(raw)
     except Exception:
         return None
+    branches = literal_branches(raw, name)
     symbols: List[SymbolFact] = []
     calls: List[CallSiteFact] = []
     imports: List[str] = []
@@ -671,7 +668,7 @@ def _treesitter_facts(text: str, lang: str, *, raw: bytes | None = None,
             spec = (node.text.decode("utf-8", "replace").splitlines() or [""])[0].strip()[:200]
             if spec:
                 imports.append(spec)
-        stack.extend((child, child_enclosing, child_ancestors) for child in reversed(node.children))
+        stack.extend((child, child_enclosing, child_ancestors) for child in branches(node))
     syntax_error = "syntax error" if root.has_error else ""
     symbols.sort(key=lambda s: (s.line_start, s.name))
     calls.sort(key=lambda c: (c.line, c.enclosing, c.name))
@@ -688,7 +685,8 @@ def _path_fact(repo_root: pathlib.Path, path: pathlib.Path) -> FileFact:
         except ValueError:
             return FileFact(str(path), "", 0, _language(path), 0, disposition="path_escape")
     try:
-        work_domain.settle(path).relative_to(work_domain.settle(repo_root))
+        if not (target := work_domain.settle(path)).is_relative_to(repo_root):  # an escape, or an unsettled root
+            target.relative_to(work_domain.settle(repo_root))
     except (OSError, ValueError):
         return FileFact(rel, "", 0, _language(path), 0, disposition="path_escape")
     if _is_sensitive_inventory_path(rel):
@@ -702,7 +700,7 @@ def _path_fact(repo_root: pathlib.Path, path: pathlib.Path) -> FileFact:
 
 
 def _file_fact(repo_root: pathlib.Path, path: pathlib.Path, *,
-               raw: bytes | None = None, digest: str = "") -> FileFact:
+               raw: bytes | None = None, digest: str = "", name: str = "") -> FileFact:
     admitted = _path_fact(repo_root, path)
     if admitted.disposition != "not_parsed":
         return admitted
@@ -742,7 +740,7 @@ def _file_fact(repo_root: pathlib.Path, path: pathlib.Path, *,
             import_facts_method=import_method,
         )
     if admitted.language in _TS_LANGUAGES:
-        ts = _treesitter_facts(text, admitted.language, raw=raw, import_facts=local_imports)
+        ts = _treesitter_facts(text, admitted.language, raw=raw, import_facts=local_imports, name=name)
         if ts is not None:
             symbols, ts_imports, syntax_error, calls = ts
             # JS/TS keep their dedicated import + route extraction (route detection
@@ -759,7 +757,7 @@ def _file_fact(repo_root: pathlib.Path, path: pathlib.Path, *,
                 syntax_error=syntax_error, symbols=symbols, imports=imports,
                 routes=routes, call_sites=calls,
                 import_facts=local_imports.rows,
-                import_facts_complete=local_imports.complete,
+                import_facts_complete=local_imports.complete and not name,
                 import_facts_method=f"tree-sitter/{_TS_LANGUAGES[admitted.language]}",
             )
     # A known code language without grammar/tree-sitter, or an unknown suffix: no outline parser
@@ -768,15 +766,20 @@ def _file_fact(repo_root: pathlib.Path, path: pathlib.Path, *,
     return FileFact(rel, digest, len(raw), admitted.language, token_est, disposition=f"structural_unavailable:{admitted.language}")
 
 
-def _name_absent(name: str, raw: bytes, language: str) -> bool:
-    """True when bytes due an outline parse cannot hold symbol ``name``: tree-sitter names are
-    their slices; Python AST names, NFKC identifiers between ASCII delimiters, stay whole in
-    the text's NFKC. Binary, undecodable and non-outline files keep their ordinary parse."""
+def _name_miss(name: str, raw: bytes, language: str) -> str:
+    """The ``NAME_MISSES`` disposition of bytes due an outline parse that cannot give symbol ``name``, else "".
+    Tree-sitter names are their slices. Python AST names, NFKC identifiers between ASCII delimiters, stay whole
+    in the text's NFKC, where all but constants follow ``def`` or ``class``. Other files keep their parse."""
     if b"\0" in raw[:4096] or (language != "python" and language not in _TS_LANGUAGES):
-        return False
+        return ""
     text = raw.decode("utf-8", "replace")
-    return text.encode("utf-8") == raw and name not in text and (
-        language != "python" or text.isascii() or name not in unicodedata.normalize("NFKC", text))
+    if text.encode("utf-8") != raw:
+        return ""
+    spelled = unicodedata.normalize("NFKC", text) if language == "python" else text
+    if name not in text and name not in spelled:
+        return "name_not_declared" if b"\0" in raw else "name_absent"  # A late NUL is for an occurrence scan to report.
+    lead = r"(?<!\w)" if name.isupper() else r"(?:def|class)\W+"
+    return "" if language != "python" or re.search(lead + re.escape(name) + r"(?!\w)", spelled) else "name_not_declared"
 
 
 def _is_sensitive_inventory_path(rel_path: str) -> bool:
@@ -791,19 +794,10 @@ def _is_sensitive_inventory_path(rel_path: str) -> bool:
 
 def _is_excluded_inventory_path(path: pathlib.Path, excluded_paths: list[pathlib.Path]) -> bool:
     try:
-        resolved = work_domain.settle(path)
+        resolved = work_domain.settle(path) if excluded_paths else path
     except Exception:
         return False
-    for excluded in excluded_paths:
-        if resolved == excluded:
-            return True
-        try:
-            if work_domain.is_dir(excluded):
-                resolved.relative_to(excluded)
-                return True
-        except Exception:
-            continue
-    return False
+    return any(resolved.is_relative_to(excluded) for excluded in excluded_paths)
 
 
 def build_code_inventory(
@@ -817,28 +811,29 @@ def build_code_inventory(
     parse: bool = True,
     name: str = "",
 ) -> CodeInventory:
-    """Current inventory facts; ``parse=False`` lists admitted paths only, never cached. ``name`` leaves
-    files whose current bytes cannot hold that outline name unparsed (``name_absent``), likewise uncached."""
+    """Current inventory facts; ``parse=False`` lists admitted paths only, never cached. ``name`` parses only
+    files whose current bytes can give that outline name (``_name_miss`` marks the others), likewise uncached."""
     root = work_domain.settle(repo_root)
     deadline = time.monotonic() + _MAX_ENUMERATION_SECONDS
-    cached = load_cached_inventory(root, drive_root) if drive_root is not None and parse else None
-    cached_by_path = {file.path: file for file in (cached.files if cached else [])}
-    excluded_paths = [
-        work_domain.settle(pathlib.Path(path).expanduser())
-        for path in (exclude_paths or [])
-    ]
-    filtered = pathlib.PurePosixPath(str(scope or "").replace("\\", "/")) != pathlib.PurePosixPath(".")
+    excluded_paths = [work_domain.settle(pathlib.Path(path).expanduser()) for path in (exclude_paths or [])]
+    narrow = filtered = bool(name or pathlib.PurePosixPath(str(scope or "").replace("\\", "/")).parts)
 
     def visible(path: pathlib.Path) -> bool:
         nonlocal filtered
-        allowed = (not _is_excluded_inventory_path(path, excluded_paths)
-                   and (path_allowed is None or path_allowed(path)))
+        allowed = not _is_excluded_inventory_path(path, excluded_paths) and (path_allowed is None or path_allowed(path))
         filtered |= not allowed
         return allowed
 
     paths, nested_roots, enumeration_limits = _enumerate_files(root, scope=scope, path_allowed=visible)
-    walked = None if any("limit" in note for note in enumeration_limits) else {
-        path.relative_to(root).as_posix() for path in paths}
+    mapped = drive_root is not None and parse
+    cached = load_cached_inventory(root, drive_root) if mapped and not narrow else None
+    cached_by_path = {file.path: file for file in (cached.files if cached else [])}
+    # A narrow view outlines anew until that could have paid for loading the map: 32 of its bytes for each byte outlined.
+    spare, store = 0, inventory_cache_path(root, drive_root) if mapped and narrow else None
+    with contextlib.suppress(OSError):  # the map is optional: collected or unreadable by now, it is no map
+        spare = store.stat().st_size if store else 0
+    cut = any("limit" in note for note in enumeration_limits)
+    walked = {path.relative_to(root).as_posix() for path in paths}
     files = []
     for path in paths:
         if time.monotonic() >= deadline:
@@ -846,46 +841,51 @@ def build_code_inventory(
             break
         if not work_domain.is_file(path) and not (work_domain.kind(path) == "link"):
             continue
-        rel = path.relative_to(root).as_posix()
-        # This pass's bytes and, when present, its hash feed the parser; after OSError the earlier read retry remains.
-        raw, cached_file = None, cached_by_path.get(rel)
-        admitted = _path_fact(root, path) if cached_file is not None or (parse and name) else None
-        if admitted is not None and admitted.disposition == "not_parsed":
-            try:
-                raw = work_domain.read_bytes(path, limit=_MAX_INDEX_FILE_BYTES + 1)
-            except work_domain.WorkDomainUnsettled:
-                raise
-            except OSError:
-                pass
-        cache_comparable = (cached_file is not None and raw is not None
-                            and len(raw) <= _MAX_INDEX_FILE_BYTES and cached_file.language == admitted.language
-                            and (cached_file.disposition != "indexed"
-                                 or cached_file.language == "python" or cached_file.language in _TS_LANGUAGES))
-        if cache_comparable and cached_file.sha256 == (digest := hashlib.sha256(raw).hexdigest()):
-            files.append(cached_file)
-        elif parse and name and raw is not None and len(raw) <= _MAX_INDEX_FILE_BYTES and _name_absent(name, raw, admitted.language):
-            files.append(replace(admitted, disposition="name_absent"))
-        else:
-            files.append(_file_fact(root, path, raw=raw, digest=digest if cache_comparable else "") if parse else _path_fact(root, path))
+        admitted = _path_fact(root, path)
+        if not parse or admitted.disposition != "not_parsed":
+            files.append(admitted)
+            continue
+        raw, digest = None, ""  # this pass's bytes and hash feed the parser, which checks containment again before facts
+        try:
+            raw = work_domain.read_bytes(path, limit=_MAX_INDEX_FILE_BYTES + 1)
+        except work_domain.WorkDomainUnsettled:
+            raise
+        except OSError:  # the parser reads once more: this view admits the path again first, or omits it as the walk does
+            if not visible(path):
+                enumeration_limits.append("enumeration_entries_not_admitted")
+                continue
+        outlined = admitted.language == "python" or admitted.language in _TS_LANGUAGES
+        if raw is not None and len(raw) <= _MAX_INDEX_FILE_BYTES:
+            if name and (miss := _name_miss(name, raw, admitted.language)):
+                files.append(replace(admitted, disposition=miss))
+                continue
+            digest = hashlib.sha256(raw).hexdigest()
+            if outlined and spare > 0 and (spare := spare - 32 * len(raw)) <= 0:
+                cached_by_path = {file.path: file for file in getattr(load_cached_inventory(root, drive_root), "files", ())}
+        known = cached_by_path.get(admitted.path)
+        if not (known is not None and digest and known.sha256 == digest and known.language == admitted.language
+                and (known.disposition == "indexed") == outlined):
+            known = _file_fact(root, path, raw=raw, digest=digest, name=name)
+        files.append(known)
     inventory = CodeInventory(
-        schema_version=CODE_INTELLIGENCE_SCHEMA_VERSION,
-        repo_root=str(root),
-        git_head=_git_head(root),
-        created_at=utc_now_iso(),
-        files=files,
-        coverage=dict(Counter(file.disposition for file in files)),
-        nested_roots=nested_roots,
-        enumeration_limits=enumeration_limits,
+        schema_version=CODE_INTELLIGENCE_SCHEMA_VERSION, repo_root=str(root), git_head=_git_head(root),
+        created_at=utc_now_iso(), files=files, coverage=dict(Counter(file.disposition for file in files)),
+        nested_roots=nested_roots, enumeration_limits=enumeration_limits, name=name,
     )
     stored, seen = inventory, {file.path for file in files}
     if cached is not None and any("limit" in note for note in enumeration_limits):
-        # A bounded refresh keeps unvisited cached facts in the disposable cache only:
-        # every reuse rechecks path and hash, and a complete refresh drops deletions.
-        tail = [f for f in cached.files if f.path not in seen and (walked is None or f.path in walked)]
+        # Facts of unvisited files stay in the map only: each reuse rechecks path and hash, a complete rewrite drops deletions.
+        tail = [f for f in cached.files if f.path not in seen and (cut or f.path in walked)]
         kept = sorted([*files, *tail], key=lambda f: f.path)
         stored = replace(inventory, files=kept, coverage=dict(Counter(f.disposition for f in kept)))
-    # A caller-scoped view must not replace the shared full-source cache.
-    if persist and parse and not name and drive_root is not None and not filtered and stored != cached:
+    # An older map is slower, never wrong, and rewriting it costs more than outlining 1% of the source again: it stays
+    # until that share of the outlined bytes is new or gone. When it or this pass was cut by time, any new outline is
+    # stored at once, or later passes would spend their time on it again. A caller-scoped view must not replace it.
+    short = any("inventory_time_limit" in note for some in (cached or stored, stored) for note in some.enumeration_limits)
+    old, new, both = (sum(file.size for file in some if file.disposition == "indexed") for some in (
+        cached_by_path.values(), stored.files, [file for file in stored.files if file is cached_by_path.get(file.path)]))
+    worn = short and new > both or (max(old, new) - both) * 100 >= max(old, new)
+    if persist and mapped and not filtered and worn and stored != cached:
         atomic_write_json(inventory_cache_path(root, pathlib.Path(drive_root)), stored.to_json(), trailing_newline=True)
         from ouroboros.maintenance_retirement import artifact_changed
         artifact_changed(drive_root)

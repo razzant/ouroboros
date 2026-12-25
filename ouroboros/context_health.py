@@ -20,7 +20,7 @@ from collections import Counter
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional
 
 from ouroboros.jsonl_tail import cached_tail_objects
-from ouroboros.utils import read_text
+from ouroboros.utils import read_text, resolve_path_allow_missing
 from ouroboros.store import StoreError
 from ouroboros.context_timing import timed_section
 
@@ -366,15 +366,16 @@ class _Slim(NamedTuple):
     patch_captured: Any = None
 
 
-def _kept(kept: Optional[List[Any]], select) -> Optional[List[Any]]:
-    """``kept`` extended by ``select()``; None once a selection failed for any run, so its block names none."""
-    if kept is None:
-        return None
+def _cause(exc: Exception) -> str:
+    return f"{type(exc).__name__}: {' '.join(str(exc).split())[:200]}"
+
+
+def _keep(kept: List[Any], run_id: str, select: Callable[[], List[Any]], gaps: List[str]) -> None:
+    """``kept`` extended by ``select()`` over one run; a run it fails for is left out alone and named in ``gaps``."""
     try:
         kept.extend(select())
-    except Exception:
-        return None
-    return kept
+    except Exception as exc:
+        gaps.append(f"run {run_id}: {_cause(exc)}")
 
 
 def _slim(predicate: Callable[..., List[Any]], custody_root: Any, state: Mapping[str, Any],
@@ -581,25 +582,24 @@ def build_health_invariants(env: Any, task_id: str = "", active_root: str = "",
     # every settled run nor each block's own copy (I18); their predicates and order
     # decide. Both filters must remain independent per run: this pass asks them of each
     # run alone and keeps what the lines print: the
-    # reader's own and unattributed runs whole, another task's slimmed (#4646); a predicate
-    # that fails for any run empties its block. A read that fails is said as such, with
-    # the addressed reader, and those blocks are skipped: each would otherwise replay every
+    # reader's own and unattributed runs whole, another task's slimmed (#4646); a run a
+    # predicate fails for is left out of its block alone. A read that fails is said as such,
+    # with the addressed reader, and those blocks are skipped: each would otherwise replay every
     # row for itself, and an empty replay proves no absence of obligations. Containment
-    # faults keep their own read.
+    # faults keep their own read. One line says all that failed.
     custody_root = getattr(env, "drive_root", None) or env.drive_path("state").parent
-    custody_gap = ""
+    custody_gap, gaps = "", []
     own: Dict[str, Any] = {}
-    unread: Optional[List[Any]] = []
-    patches: Optional[List[Any]] = []
+    unread: List[Any] = []
+    patches: List[Any] = []
 
     def keep(run_id: str, run: Any) -> None:
-        nonlocal unread, patches
         if task_id and run.task_id == task_id:
             own[run_id] = run
         state = {run_id: run}
-        unread = _kept(unread, lambda: _slim(settled_unread_outputs, custody_root, state, task_id))
-        patches = _kept(patches, lambda: _slim(undisposed_patches, custody_root, state, task_id,
-                                               "target_root", "patch_captured"))
+        _keep(unread, run_id, lambda: _slim(settled_unread_outputs, custody_root, state, task_id), gaps)
+        _keep(patches, run_id, lambda: _slim(undisposed_patches, custody_root, state, task_id,
+                                             "target_root", "patch_captured"), gaps)
 
     try:
         from ouroboros.delegate_custody import settled_unread_outputs, undisposed_patches
@@ -608,15 +608,24 @@ def build_health_invariants(env: Any, task_id: str = "", active_root: str = "",
         visit_health_runs(custody_root, task_id, keep)
     except Exception as exc:
         log.debug("Selected custody read failed", exc_info=True)
-        custody_gap = f"{type(exc).__name__}: {str(exc)[:200]}"
-    if custody_gap:
+        custody_gap = _cause(exc)
+        gaps[:] = [custody_gap]
+        for kept in (own, unread, patches):
+            kept.clear()
+    faults: List[Dict[str, Any]] = []
+    try:
+        from ouroboros.delegate_custody import open_containment_faults
+
+        faults = open_containment_faults(custody_root)
+    except Exception as exc:
+        log.debug("The read of runs that may still be live failed", exc_info=True)
+        gaps.append(_cause(exc))
+    if gaps:
         checks.append(
-            f"WARNING: CUSTODY UNAVAILABLE — the delegated-run obligations could not be read ({custody_gap}); "
+            f"WARNING: CUSTODY UNAVAILABLE — the delegated-run obligations could not be read ({'; '.join(dict.fromkeys(gaps))}); "
             "nothing here proves their absence. Read them with query_data(op='sql', db='current', "
             "query=\"SELECT run_id, task_id, state FROM custody_runs WHERE state='held' OR output_unread=1\")."
         )
-        own.clear()
-        unread = patches = None
 
     foreign: Dict[str, Dict[str, List[str]]] = {}  # exact source for one line covering all foreign owners
 
@@ -624,7 +633,7 @@ def build_health_invariants(env: Any, task_id: str = "", active_root: str = "",
         return foreign.setdefault(owner, {"unread": [], "patches": [], "yours": []})
 
     try:
-        for run in unread or ():
+        for run in unread:
             # Owner doctrine D7, made load-bearing: a delegated result that was paid for
             # and never read to EOF is the launched-never-collected class. Not CRITICAL —
             # nothing is live and nothing is mutating — but it stays visible until the
@@ -647,11 +656,11 @@ def build_health_invariants(env: Any, task_id: str = "", active_root: str = "",
         from ouroboros.config import get_subagent_projects_root
         from ouroboros.launch_roots import WorkRootUnavailable
 
-        try:
-            projects_root = pathlib.Path(get_subagent_projects_root()).expanduser().resolve()
-        except WorkRootUnavailable:  # undecided: no folder is "yours" through it; every warning still shows
+        try:  # undecided or not to be resolved: no folder is "yours" through it; every warning still shows
+            projects_root = resolve_path_allow_missing(pathlib.Path(get_subagent_projects_root()).expanduser())
+        except (WorkRootUnavailable, RuntimeError):
             projects_root = None
-        for run in patches or ():
+        for run in patches:
             # C1: a settled mutating run's work lives in its private snapshot (and its
             # captured patch, once one exists) until someone explicitly applies or
             # rejects it. The GC preserves the material, but preserved-and-invisible is
@@ -680,10 +689,10 @@ def build_health_invariants(env: Any, task_id: str = "", active_root: str = "",
             if owner:
                 foreign_work(owner)["patches"].append(str(run.run_id or "?"))
                 if active_root and str(run.target_root or "").strip():
-                    target = pathlib.Path(run.target_root).expanduser().resolve()
-                    active = pathlib.Path(active_root).expanduser().resolve()
-                    if target == active or (target.is_relative_to(active) and projects_root is not None
-                                            and active.is_relative_to(projects_root)):
+                    target, active = (resolve_path_allow_missing(pathlib.Path(folder).expanduser())  # None: no match, no more
+                                      for folder in (run.target_root, active_root))
+                    if target and active and (target == active or (target.is_relative_to(active) and projects_root is not None
+                                                                   and active.is_relative_to(projects_root))):
                         foreign_work(owner)["yours"].append(str(run.run_id))
                 continue
             decide_clause = (
@@ -701,21 +710,15 @@ def build_health_invariants(env: Any, task_id: str = "", active_root: str = "",
     if foreign:
         checks.append(_foreign_work_line(getattr(env, "budget_drive_root", None) or custody_root, foreign))
 
-    try:
-        from ouroboros.delegate_custody import open_containment_faults
-
-        drive_root = getattr(env, "drive_root", None) or env.drive_path("state").parent
-        for fault in open_containment_faults(drive_root):
-            # An overpowered mutating run we asked to stop and could not verify stopped
-            # is an incident, not a tool-result string. It stays CRITICAL until a
-            # terminal receipt or a settlement clears it.
-            checks.append(
-                f"CRITICAL: DELEGATED RUN MAY STILL BE LIVE — run {fault.get('run_id') or '?'} "
-                f"({fault.get('reason') or 'unverified'}), owner task "
-                f"{fault.get('task_id') or '?'}, since {fault.get('ts') or '?'}"
-            )
-    except Exception:
-        pass
+    for fault in faults:
+        # An overpowered mutating run we asked to stop and could not verify stopped
+        # is an incident, not a tool-result string. It stays CRITICAL until a
+        # terminal receipt or a settlement clears it.
+        checks.append(
+            f"CRITICAL: DELEGATED RUN MAY STILL BE LIVE — run {fault.get('run_id') or '?'} "
+            f"({fault.get('reason') or 'unverified'}), owner task "
+            f"{fault.get('task_id') or '?'}, since {fault.get('ts') or '?'}"
+        )
 
     try:
         stray_note = _stray_server_note(env)

@@ -42,6 +42,7 @@ from scripts.post_merge_bisect import (  # noqa: E402
 from scripts.post_merge_window import (  # noqa: E402
     carried_records, choose_window, gap_text, listed_runs, merge_records, prior_window, read_handoff, records,
 )
+from ouroboros.preflight_inventory import IDS_DIFFER, failed_reports  # noqa: E402
 from ouroboros.update_qualification import POST_MERGE_RUNS, actions_pages  # noqa: E402
 from tests.ci_verdicts import expected_failures, final, platform_name, session_unavailable, valid  # noqa: E402
 
@@ -51,8 +52,9 @@ LINT_ARGS = ("check", "--select", "F", "--output-format", "json", "--exit-zero")
 SIZE_DECLARATIONS = (r"^[[:space:]]*@pytest\.mark\.size_ratchet([^[:alnum:]_]|$)",
                      r"^[[:space:]]*pytestmark[[:space:]]*[:=].*pytest\.mark\.size_ratchet([^[:alnum:]_]|$)")
 ZERO_SHA = "0" * 40
-# Retry, probe and re-check sessions keep the per-test bound of the selected passes
-# (ouroboros/preflight_runner.py SERIAL_PASS_FLAGS). On Linux SIGALRM fails only the hung test;
+# Retry, probe and re-check sessions keep the per-test bound of the ordinary passes
+# (ouroboros/preflight_runner.py SERIAL_PASS_FLAGS; on Windows post-merge.yml gives the selected ones
+# more, which these steps have no time for). On Linux SIGALRM fails only the hung test;
 # on Windows the thread method ends the session, whose journal still names the test that was
 # running. Either way a hang ends as a named failure instead of the job's timeout, and a module
 # that does not import leaves the other ids running.
@@ -252,6 +254,13 @@ def _failure_phases(session: dict) -> dict[str, dict[str, str]]:
     for nodeid in session["running"]:
         found.setdefault(nodeid, {})["unfinished"] = "was running when the session ended"
     return found
+
+
+def _seen_failing(session: dict) -> dict[str, dict[str, str]]:
+    """What a pass saw fail or crash before it broke off; a test that was only running then has run again since."""
+    seen = {nodeid: {phase: why for phase, why in phases.items() if phase != "unfinished"}
+            for nodeid, phases in _failure_phases(session).items()}
+    return {nodeid: phases for nodeid, phases in seen.items() if phases}
 
 
 def candidates(session: dict) -> dict[str, str]:
@@ -666,7 +675,24 @@ def size_findings(session: dict | None) -> tuple[dict[str, str] | None, list[str
     return found, problems
 
 
-def _selected_pass(outcome, inventory, session, red) -> tuple[int, str]:
+def rounds(inventories, label):
+    """A pass and each round it went on in after a test took its worker with it (`run_tests.py`, `_goes_on`), by label."""
+    while label:
+        yield label
+        label = (inventories.get(label) or {}).get("went_on")
+
+
+def _handed_on(inventories, inventory) -> tuple[list, list]:
+    """Of a pass that went on, the test its worker died under and what it left, as its next round collected that."""
+    if "went_on" not in inventory:
+        return [], []
+    left = (inventories.get(inventory["went_on"]) or {}).get("expected")
+    return failed_reports({"": inventory})["worker_lost"], left if isinstance(left, list) else []
+
+
+def _selected_pass(outcome, inventory, session, red, killers=(), left=()) -> tuple[int, str]:
+    """How many calls a pass of the selected run made, one that never came back included, and why it measured nothing. Each
+    test it collected ended in it, took its worker with it (`killers`) or was collected by the round it went on in (`left`)."""
     if problem := inventory.get("problem"):
         return 0, f"inventory: {problem}"
     if outcome == "skipped":
@@ -677,8 +703,8 @@ def _selected_pass(outcome, inventory, session, red) -> tuple[int, str]:
     if not (type(inventory.get("collection_reports")) is int and inventory["collection_reports"] > 0
             and all(isinstance(ids, list) and all(isinstance(node, str) for node in ids) for ids in (expected, ended))):
         return 0, "has no completed collection inventory"
-    if len(set(expected)) != len(expected) or Counter(expected) != Counter(ended):
-        return 0, "inventory: expected and executed test ids differ (missing or duplicate execution)"
+    if len(set(expected)) != len(expected) or Counter(expected) != Counter([*ended, *killers, *left]):
+        return 0, f"inventory: {IDS_DIFFER}"
     status = inventory.get("exitcode")  # the selected CLI checked the child process against this status
     if (type(status) is not int or (session["final"] and status != session["exit"])
             or status not in ((0, 1) if expected else (0, 5))
@@ -688,7 +714,12 @@ def _selected_pass(outcome, inventory, session, red) -> tuple[int, str]:
     if not expected and (session["collection_skips"] or "skipped" in inventory.get("collectors", ())):
         return 0, "collected no tests after a collector skipped"
     if session["final"]:
-        calls = _parent_calls(session) if session["collected"] == len(expected) else None
+        whole = session
+        if killers:  # each test that ended owes its reports; what a killer or a test that ran beside it left is no whole one
+            broken = {*session["running"], *(row["nodeid"] for row in session["rows"] if row["phase"] == "crash")}
+            whole = {**session, "running": [], "collected": len(ended),
+                     "rows": [row for row in session["rows"] if row["nodeid"] not in broken]}
+        calls = _parent_calls(whole) if session["collected"] == len(expected) else None
     elif expected:  # its phase journal stays a diagnostic: a lost export leaves the pass unmeasured, never re-proven
         return 0, "has no valid results.json, so whether its tests ran whole is unmeasured (read its phase journal)"
     elif "collectors" not in inventory:
@@ -700,6 +731,7 @@ def _selected_pass(outcome, inventory, session, red) -> tuple[int, str]:
         calls = 0  # The collector and process finished, and no test owed a phase report.
     if calls is None:
         return 0, "is missing selected test reports or its collected count disagrees with the inventory"
+    calls += len(killers)
     if expected and not calls:
         if all(row["outcome"] == "skipped" for row in session["rows"] if row["phase"] == "setup" and not row.get("is_subtest")):
             return 0, f"skipped all {len(expected)} collected test(s) in setup before their call"
@@ -707,11 +739,25 @@ def _selected_pass(outcome, inventory, session, red) -> tuple[int, str]:
     return calls, ""
 
 
+def unfinished(evidence: Path, label: str) -> str:
+    """Why this check could not count the pass `label` of the selected run recorded in `evidence`, with each round it went on
+    in, "" when it could."""
+    selection = _read_json(Path(evidence) / "selection.json") or {}
+    inventories = selection.get("inventory") or {}
+    for name in reversed([*rounds(inventories, label)]):  # one that did not end is why the pass before it does not add up
+        inventory = inventories.get(name) or {}
+        session = read_session(Path(evidence) / name, session_id=inventory.get("session"))
+        if why := _selected_pass((selection.get("outcomes") or {}).get(name), inventory, session, _failure_phases(session),
+                                 *_handed_on(inventories, inventory))[1]:
+            return why
+    return ""
+
+
 def classify(evidence: Path, *, run=run_pytest, node=run_node_lane, lint=None, size=None,
              read_source=working_source, checkpoint=lambda record: None) -> dict:
     """FAILED and FLAKY of the selected run after exactly one more execution of each red.
 
-    A worker crash of the parallel pass keeps its test FAILED though the retry passes. The serial pass has no workers:
+    A test that took its worker with it (the parallel pass) is FAILED without a retry. The serial pass has no workers:
     a test it left running (a Windows timeout ends that session) is `unfinished`, and FLAKY when its retry passes.
     `lint()` and `size()` are the deterministic gates of this leg (None: not on this leg), whose
     findings are FAILED without a retry; `size()` answers one size session (`size_session`).
@@ -727,7 +773,7 @@ def classify(evidence: Path, *, run=run_pytest, node=run_node_lane, lint=None, s
         return record
     record["base"] = selection.get("base")
     record["selection"] = {key: selection.get(key) for key in ("tier", "file_count", "available", "node", "outcome", "outcomes",
-                                                               "deferred_full", "node_tests")}  # None: the whole lane
+                                                               "deferred_full", "node_tests", "shared", "machines")}  # None: the whole lane
     outcomes_by_lane = selection["outcomes"] if isinstance(selection.get("outcomes"), dict) else {}
     inventories = selection["inventory"] if isinstance(selection.get("inventory"), dict) else {}
     found = {}  # id -> (pass, why)
@@ -737,9 +783,11 @@ def classify(evidence: Path, *, run=run_pytest, node=run_node_lane, lint=None, s
         outcome = outcomes_by_lane.get(label)
         inventory = inventories[label] if isinstance(inventories.get(label), dict) else {}
         session = read_session(evidence / label, session_id=inventory.get("session"))
-        red = _failure_phases(session)
+        killers, left = _handed_on(inventories, inventory)
+        red = _seen_failing(session) if left else _failure_phases(session)
         shared |= _shared(session)
-        confirmed = outcome == "failure" and session["exit"] == 1 and _parent_calls(session) is not None
+        count, problem = _selected_pass(outcome, inventory, session, red, killers, left)
+        confirmed = outcome == "failure" and session["exit"] == 1 and (not problem or _parent_calls(session) is not None)
         for nodeid, phases in red.items():
             original_phases.setdefault(nodeid, set()).update(phases)
             if confirmed:
@@ -747,17 +795,20 @@ def classify(evidence: Path, *, run=run_pytest, node=run_node_lane, lint=None, s
             found.setdefault(nodeid, (label, ", ".join(phases.values())))
         expected, executed = inventory.get("expected", []), inventory.get("executed", [])
         if all(isinstance(ids, list) and all(isinstance(item, str) for item in ids) for ids in (expected, executed)):
-            if missing := set(expected) - set(executed) - set(red):
+            if missing := set(expected) - {*executed, *red, *killers, *left}:
                 record["not_run"][label] = sorted(missing)
         else:
-            inventory = {"problem": "invalid test ids"}
-        count, problem = _selected_pass(outcome, inventory, session, red)
+            problem = "inventory: invalid test ids"
         if problem:
             record["problems"].append(f"the {label} pass {problem}")
         else:
             calls[label] = count
         if not session["final"] and outcome in ("success", "failure"):
             record.setdefault("diagnostics_incomplete", []).append(label)
+    for folder, label in (selection.get("cut") or {}).items():  # a pass that broke off on another machine and ran again here
+        for nodeid, phases in _seen_failing(read_session(evidence / folder)).items():
+            original_phases.setdefault(nodeid, set()).update(phases)
+            found.setdefault(nodeid, (label, ", ".join(phases.values()) + " on the machine that began this pass"))
     if problem := selection.get("node_problem"):
         record["problems"].append(problem)
     elif selection.get("node") == "failure":
@@ -789,8 +840,9 @@ def classify(evidence: Path, *, run=run_pytest, node=run_node_lane, lint=None, s
         found.update({nodeid: ("size", why) for nodeid, why in (sized or {}).items()})
     checkpoint({**record, "complete": False, "flaky": [], "failed": [
         {"id": nodeid, "pass": label, "why": why, "retry": "not run"} for nodeid, (label, why) in sorted(found.items())]})
-    ids = sorted(nodeid for nodeid in found if nodeid != NODE_LANE and not nodeid.startswith((LINT_PREFIX, SIZE_PREFIX)))
-    status = {}
+    # A test that took its worker with it would take the retry's one process too, and with it the answer for every other red.
+    status = dict.fromkeys((nodeid for nodeid in found if "crash" in original_phases.get(nodeid, ())), "not run, as it ends its process")
+    ids = sorted(nodeid for nodeid in found if nodeid not in status and nodeid != NODE_LANE and not nodeid.startswith((LINT_PREFIX, SIZE_PREFIX)))
     if ids:
         directory = evidence / "retry"
         session = fresh_pytest_export(directory, lambda: run(ids, directory), read_session)
@@ -840,8 +892,7 @@ def classify(evidence: Path, *, run=run_pytest, node=run_node_lane, lint=None, s
     status.update({nodeid: "failed" for nodeid in found if nodeid.startswith((LINT_PREFIX, SIZE_PREFIX))})  # deterministic
     for nodeid, (label, why) in sorted(found.items()):
         row = {"id": nodeid, "pass": label, "why": why, "retry": status.get(nodeid, "unknown")}
-        flaky = row["retry"] == "passed" and "crash" not in original_phases.get(nodeid, ())  # no retry excuses a crash
-        record["flaky" if flaky else "failed"].append(row)  # only a pass is a pass
+        record["flaky" if row["retry"] == "passed" else "failed"].append(row)  # only a pass is a pass
     return record
 
 
@@ -986,10 +1037,17 @@ def command_attribute(args) -> int:
     unresolved = [{"id": row["id"], "verdict": "unattributed", "why": f"retry: {row.get('retry', 'unknown')}"}
                   for row in failed if row.get("retry") != "failed"]
     sized = classification.get("size") or {}  # each probe measures as the check did: same base, same mode
-    record = {"format": 1, "base": args.base, "head": args.head, "max_probes": args.max_probes, "notes": [],
-              "probes": [], "verdicts": unresolved + [{"id": nodeid, "verdict": "unattributed",
-                                          "why": "the attribution did not finish"} for nodeid in ids]}
-    _write_json(evidence / "attribution.json", record)  # what a killed step leaves behind
+    record = {"format": 1, "base": args.base, "head": args.head, "max_probes": args.max_probes, "probes": []}
+    found = {nodeid: {"id": nodeid, "verdict": "unattributed", "why": "the attribution did not finish"} for nodeid in ids}
+
+    def save(rows=()):  # what a killed step leaves behind
+        found.update((row["id"], row) for row in rows)
+        differ = [probe["sha"][:12] for probe in record["probes"] if probe["dependencies_differ"]]
+        record["notes"] = [f"dependencies differ (uv.lock) at {', '.join(differ)}: those probes ran the head's environment, "
+                           "so their attribution is approximate"] if differ else []
+        _write_json(evidence / "attribution.json", {**record, "verdicts": unresolved + list(found.values())})
+
+    save()
     if not ids:
         return 0
     chain = first_parent_chain(args.base, args.head)
@@ -998,16 +1056,13 @@ def command_attribute(args) -> int:
     prober = Prober(evidence, work, args.head, size=lambda tree, directory, modules: size_session(
         directory, base=sized.get("base") or args.base, mode=sized.get("mode") or "block", cwd=tree,
         modules=modules))
+    record["probes"] = prober.records
     try:
-        record["verdicts"] = unresolved + bisect(chain, ids, prober, max_probes=args.max_probes)
+        save(bisect(chain, ids, prober, max_probes=args.max_probes, checkpoint=save))
     finally:
-        record["probes"] = prober.records
         shutil.rmtree(work, ignore_errors=True)
-        if differ := [probe["sha"][:12] for probe in prober.records if probe["dependencies_differ"]]:
-            record["notes"].append(f"dependencies differ (uv.lock) at {', '.join(differ)}: those probes ran the "
-                                   "head's environment, so their attribution is approximate")
-        _write_json(evidence / "attribution.json", record)
-    for verdict in record["verdicts"]:
+        save()
+    for verdict in (*unresolved, *found.values()):
         print(f"post-merge: {verdict['id']}: {verdict['verdict']} {verdict.get('culprit', '')}".rstrip())
     return 0
 
@@ -1031,11 +1086,13 @@ def same_run_verdicts(evidence: Path, ids, *, head: str, system: str, run_id: st
             continue
         names = {row["nodeid"] for row in session["rows"]}
         seen_in_passes.update(wanted & names)
+        if went_on := "went_on" in inventory and not unfinished(evidence, label):
+            session = {**session, "running": [], "unfinished_starts": 0}  # what ran beside the crash ran again in its next round
         whole, bad = _ran_whole(session)
         # Inventory validates counts and exit; only the public reports identify the tests after redaction.
         expected = set()
         if (run_id and attempt and inventory.get("session") and not session["unfinished_starts"]
-                and not _selected_pass(outcome, inventory, session, candidates(session))[1]):
+                and (went_on or not _selected_pass(outcome, inventory, session, candidates(session))[1])):
             covered[label] = session["collection_skips"]
             expected = _exact_xfails(session) if wanted & bad else set()
         passed |= whole if label in covered or _tells_tests_apart(session) else set()
@@ -1043,10 +1100,13 @@ def same_run_verdicts(evidence: Path, ids, *, head: str, system: str, run_id: st
         broken = {node.split("::", 1)[0] for node in session["collection"]}
         spoiled.update(bad - expected, _shared(session), (node for node in wanted if node.split("::", 1)[0] in broken))
         reported |= names
+    ran = {node.split("::", 1)[0] for node in reported}
+    for folder in (selection.get("cut") or ()) if isinstance(selection, dict) else ():  # red once in this run: its row stays
+        spoiled.update(seen := _seen_failing(read_session(evidence / folder)))
+        reported.update(seen)
     settled = {node: "passed" if node in passed else "xfailed" for node in sorted(wanted & (passed ^ xfailed) - spoiled)
                if node not in xfailed or ({"parallel", "serial", *outcome_by_pass} <= covered.keys() and seen_in_passes[node] == 1
                    and not any(_inside(node, scope) for skips in covered.values() for scope in skips))}
-    ran = {node.split("::", 1)[0] for node in reported}
     kept = [node for node in sorted(wanted - settled.keys()) if node in reported or (
         not recheck_unselected and (module := node.split("::", 1)[0]) not in ran and working_source(module) is not None)]
     return {**settled, **dict.fromkeys(kept, "kept")}
@@ -1260,6 +1320,11 @@ def render_summary(evidence: Path, merged=(), web: str = "", system: str = "linu
                  + (" A full escalation was deferred to the release matrix: this leg ran the contract floor and what the "
                     "other changes select."
                     if selection.get("deferred_full") else ""))
+    if shared := selection.get("shared"):
+        left = [f"{label} ({_cell(why)})" for label, why in shared.items() if why]
+        lines.append(f"The parallel pass was shared by {selection.get('machines')} machines in {len(shared)} parts, dealt out one "
+                     "by one: the first failure of a test is in the log of the machine that ran its part. "
+                     + (f"Left to this machine: {', '.join(left)}." if left else "They finished every part."))
     if calls := selection.get("calls"):
         lines.append("Pytest calls: " + ", ".join(f"{label} {count}" if count else f"{label} empty"
                                                  for label, count in calls.items()) + ".")

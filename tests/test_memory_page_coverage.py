@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import random
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -728,9 +729,17 @@ def _long_main(count):
 
 
 def _in(period, entries):
-    after, before = parse_deadline_ts(period["from"]), parse_deadline_ts(period["to"])
-    return [entry for entry in entries
-            if (moment := parse_deadline_ts(entry[1].get("ts"))) is not None and after <= moment <= before]
+    after, before = (parse_deadline_ts(period.get(edge)) for edge in ("from", "to"))
+    return [entry for entry in entries if (moment := parse_deadline_ts(entry[1].get("ts"))) is not None
+            and (after is None or after <= moment) and (before is None or moment <= before)]
+
+
+def _pages(count):
+    """The reads a walk over ``count`` stamps takes: pages double up to the largest, and a short one is the last."""
+    size, pages = cc._PROBES, 1
+    while count >= size:
+        count, size, pages = count - size, min(size * 2, cc._STAMP_PAGE), pages + 1
+    return pages
 
 
 def test_a_late_period_reads_main_stamps_in_stored_order(tmp_path, decodes, stamp_lookups):
@@ -878,7 +887,7 @@ def test_a_period_in_main_with_many_small_chats_uses_bounded_scalar_pages(tmp_pa
     statements = _stamp_statements(monkeypatch)
     decodes.clear()
     assert list(cc.iter_room_rows(tmp_path, "1", period=period)) == expected
-    assert statements == [cc._ORDERED_STAMPS] * (len(rows) // cc._PROBES + 1)
+    assert statements == [cc._ORDERED_STAMPS] * _pages(len(rows)) and len(statements) == 3
     assert len(decodes) == len(expected)
 
 
@@ -926,10 +935,8 @@ def test_a_period_in_mixed_main_probes_only_the_projects_in_each_page(tmp_path, 
     statements = _stamp_statements(monkeypatch)
     decodes.clear()
     assert list(cc.iter_room_rows(tmp_path, "1", period=period, upper=upper)) == expected
-    pages = (len(rows) + cc._PROBES - 1) // cc._PROBES
-    assert statements == [cc._ORDERED_STAMPS] * pages
-    # Each reserved chat has one contiguous run, and at most one run straddles a page boundary.
-    assert len(bridge_keys) <= pages and sum(bridge_keys) <= len(projects) + pages - 1
+    assert statements == [cc._ORDERED_STAMPS] * _pages(len(rows)) and len(statements) == 6
+    assert bridge_keys == [16]  # the reserved chats of the period's own 80 rows; no other page is asked about its rooms
     assert len(decodes) == len(expected)
 
 
@@ -965,9 +972,10 @@ def test_a_period_resamples_main_after_each_full_indexed_page(tmp_path, monkeypa
     _dialogue.confirm_first_use(tmp_path)
     monkeypatch.setattr(projects_registry, "list_reserved_projects", lambda *_a, **_k: projects)
     monkeypatch.setattr(cc, "_PROBES", size)
+    monkeypatch.setattr(cc, "_STAMP_PAGE", 2 * size)  # one doubling: the order of the two walks alone
     rows = [{"chat_id": projects[0]["chat_id"], "ts": _stamp(0), "direction": "out", "text": f"prefix {i}"}
             for i in range(size)]
-    for i in range(5 * size if dense_suffix else 18 * 2 * size):
+    for i in range(5 * size if dense_suffix else 20 * 2 * size):
         chat = projects[i % len(projects)]["chat_id"]
         own = i % 4 < 3 if dense_suffix else i % (2 * size) == 2 * size - 1
         row = {"chat_id": 1 if own else chat, "ts": _stamp(0), "direction": "out", "text": f"suffix {i}"}
@@ -979,7 +987,7 @@ def test_a_period_resamples_main_after_each_full_indexed_page(tmp_path, monkeypa
     _dialogue.seed(tmp_path, live={"chat": rows})
     _dialogue.import_all(tmp_path)
     expected = _whole(tmp_path, 1)
-    assert len(expected) == (5 * size if dense_suffix else 18)
+    assert len(expected) == (5 * size if dense_suffix else 20)
 
     bridge_counts, probe, transaction = [], ds._probe_seqs, ds.transaction
     active = 0
@@ -1018,6 +1026,101 @@ def test_a_period_resamples_main_after_each_full_indexed_page(tmp_path, monkeypa
         assert all(count <= size for count in bridge_counts if count != len(projects))
     else:
         assert statements == [ordered, indexed] * 3
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_a_period_answers_as_the_whole_room_whatever_pages_its_walk_takes(tmp_path, monkeypatch, seed):
+    """#3742: over pages growing from three stamps, stretches dense and sparse in Main, rows stored late and every stamp
+    form, a dated read is its room's whole read less the rows of other times, from any row on and with either end
+    open. ``stamp_matches`` is any function that answers for every room's stamps, an empty one and those of moments no
+    calendar holds in UTC among them: one that names no time window selects the same way."""
+    from ouroboros.projects_registry import create_project
+    from tests._store_shared import seed_result
+
+    _dialogue.confirm_first_use(tmp_path)
+    project, place, rng = create_project(tmp_path, "one-room"), (1 << 40) + 7, random.Random(seed)
+    room = int(project["chat_id"])
+    opening = {"ts": _stamp(100), "chat_id": 1, "direction": "in", "text": "an opening", "client_message_id": "opening"}
+    rows = [opening]
+    for index in range(260):
+        chat = rng.choice((1, 1, 1, None, 501, place, room) if index % 90 < 45 else (room, room, room, room, -42, place, 1))
+        stamp = _stamp(index - rng.choice((0, 0, 0, 90)), rng.choice(_FORMS))
+        if index % 13 == 0:
+            stamp = ("", "0001-01-01T00:00:00+01:00", "9999-12-31T23:00:00-02:00")[index % 3]
+        row = {"ts": stamp, "direction": "out", "text": f"row {index}", **({} if chat is None else {"chat_id": chat}),
+               **rng.choice(({}, {"task_id": "t-child"}, {"task_id": "t-keep"}))}
+        if chat == place:
+            row.update(source="presence:slack", presence_provenance={"place_id": "p"})
+        elif chat == room and index % 3 == 0:
+            row.update(direction="in", source="skill:telegram", client_message_id=f"tg:{room}:{index}")
+        elif chat == room and index % 3 == 1:
+            row["logical_room_chat_id"] = 1
+        rows.append(row)
+    _dialogue.seed(tmp_path, live={"chat": rows})
+    _dialogue.import_all(tmp_path)
+    seed_result(tmp_path, "t-child", {"status": "completed", "chat_id": 1, "parent_task_id": "t-keep",
+                                      "root_task_id": "t-keep"})
+    _bindings(tmp_path, project, {"t-keep": _owner_ref(opening)})
+    whole = {chat: _whole(tmp_path, chat) for chat in (1, room, place, 501)}
+    for name, size in (("_PROBES", 3), ("_STAMP_PAGE", 12), ("_FIRST_ROWS", 2)):
+        monkeypatch.setattr(cc, name, size)
+    for chat, entries in whole.items():
+        for period in ({"from": _stamp(90), "to": _stamp(140)}, {"from": _stamp(200, "+03:00")}, {"to": _stamp(40, "naive")},
+                       {"from": _stamp(9000)}):
+            expected = _in(period, entries)
+            assert list(cc.iter_room_rows(tmp_path, str(chat), period=period)) == expected, (chat, period)
+            if later := expected[len(expected) // 2:]:
+                assert list(cc.iter_room_rows(tmp_path, str(chat), period=period, from_addr=later[0][0])) == later
+        for accepts in (lambda stamp: stamp.endswith("Z"), lambda stamp: not stamp[:1].isdigit()):
+            selected = [row["text"] for _address, row, _pos in entries if accepts(row["ts"])]
+            assert [entry.row["text"] for entry in cc.room_rows(tmp_path, chat, stamp_matches=accepts)] == selected
+    assert min(map(len, whole.values())) > 2 and len(whole[1]) > 60 and len(whole[room]) > 60  # not an empty comparison
+
+
+@pytest.mark.parametrize("dated", [True, False], ids=["period", "whole-room"])
+def test_a_room_read_asks_the_lineage_of_a_pages_tasks_together(tmp_path, monkeypatch, dated):
+    """#3742: only the task store knows that every other task of these rows belongs to a Project. Main asks for a page's
+    tasks and their parent at once, not one by one, and never for a row outside the period or a place arrival, which is its
+    room's whatever its task. While that shared read cannot answer, the rule still asks for each row, so the reply keeps
+    the same rows."""
+    from ouroboros import projects_registry
+    from tests._store_shared import seed_result
+
+    _dialogue.confirm_first_use(tmp_path)
+    project = projects_registry.create_project(tmp_path, "one-room")
+    opening = {"ts": _stamp(0), "chat_id": 1, "direction": "in", "text": "an opening", "client_message_id": "opening"}
+    rows = [{"ts": _stamp(index), "chat_id": 1, "direction": "out", "text": f"row {index}", "task_id": f"t-{index // 2}"}
+            for index in range(1, 80)]
+    arrivals = [{"ts": _stamp(index), "chat_id": (1 << 40) + 7, "direction": "in", "type": "place_arrival",
+                 "source": "presence:telegram", "text": f"arrival {index}", "task_id": f"t-arrival-{index}"}
+                for index in range(5, 80, 8)]
+    late = {"ts": _stamp(900), "chat_id": 1, "direction": "out", "text": "another day", "task_id": "t-other"}
+    _dialogue.seed(tmp_path, live={"chat": [opening, *sorted([*rows, *arrivals], key=lambda row: row["ts"]), late]})
+    _dialogue.import_all(tmp_path)
+    for number in range(40):
+        above = {"parent_task_id": "t-bound", "root_task_id": "t-bound"} if number % 2 else {}
+        seed_result(tmp_path, f"t-{number}", {"status": "completed", "chat_id": 1, **above})
+    _bindings(tmp_path, project, {"t-bound": _owner_ref(opening)})
+    expected = ["an opening", *(row["text"] for row in rows if int(row["task_id"][2:]) % 2 == 0)]
+    if not dated:
+        expected.append("another day")
+    real = projects_registry._read_lineage
+
+    def read(lineage):
+        asked = []
+        with monkeypatch.context() as patch:
+            patch.setattr(projects_registry, "_TASK_LINEAGE", {})
+            patch.setattr(projects_registry, "_ROOM_ANSWERS", {})
+            patch.setattr(projects_registry, "_read_lineage", lambda root, ids, **kwargs: asked.append(sorted(ids)) or (
+                lineage(root, ids, **kwargs)))
+            shown = cc.iter_room_rows(tmp_path, "1", period={"from": _stamp(0), "to": _stamp(100)} if dated else None)
+            return [row["text"] for _address, row, _pos in shown], asked
+
+    shown, asked = read(real)
+    assert shown == expected and len(asked) <= 4, asked  # two pages of bodies, a generation of tasks and their parent each
+    assert set().union(*asked) - {"t-bound"} == {f"t-{number}" for number in range(40)} | (set() if dated else {"t-other"})
+    alone, retried = read(lambda root, ids, **kwargs: real(root, ids, **kwargs) if len(ids) == 1 else None)
+    assert alone == expected and len(retried) > 40
 
 
 def test_a_rooms_end_behind_another_rooms_rows_takes_few_reads(tmp_path, monkeypatch, decodes):
