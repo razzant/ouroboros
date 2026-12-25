@@ -22,6 +22,7 @@ import pytest
 
 from ouroboros import extension_plugin_api
 from ouroboros.extension_registry_state import _StagedSupervisedTask
+from tests._telegram_bridge import _closed_base
 from tests.test_telegram_api_base_loopback import (
     _BotServer,
     _RefusingServer,
@@ -90,7 +91,9 @@ async def _poll(plugin, api, condition) -> None:
 
 
 def _cursor(state) -> dict:
-    return json.loads((state / "poll_offset.json").read_text(encoding="utf-8"))
+    """The saved position; before the first save, which a test may look ahead of, there is none."""
+    saved = state / "poll_offset.json"
+    return json.loads(saved.read_text(encoding="utf-8")) if saved.exists() else {"offset": None}
 
 
 def _texts(received) -> list[str]:
@@ -803,7 +806,7 @@ def test_an_update_whose_outcome_is_unknown_is_never_delivered_again(tmp_path, m
             state, api = _state(tmp_path, TELEGRAM_API_BASE=server.origin)
             server.push(_owner_message("first"))
             server.push(_owner_message("second"))
-            await _poll(plugin, api, lambda: len(accepted) == 1 and len(server.methods("getUpdates")) >= 4)
+            await _poll(plugin, api, lambda: len(accepted) == 1 and _cursor(state)["offset"] == 12)
             return server, state
 
     server, state = asyncio.run(scenario())
@@ -813,10 +816,10 @@ def test_an_update_whose_outcome_is_unknown_is_never_delivered_again(tmp_path, m
     assert len(server.methods("sendMessage")) == 1, "the owner is told once that the update failed"
 
 
-def test_a_panic_already_received_goes_while_an_earlier_update_waits_and_only_once(tmp_path, monkeypatch):
-    """The host does not record the owner's first message twice; the owner's /panic later in the same batch (past
-    the per-poll limit of one) reaches the host's Panic door at once and once, a stranger's /panic never does, and
-    the other messages keep their order and the held update's id. The Panic door here is an inert recorder."""
+def test_a_panic_already_received_goes_before_an_earlier_update_and_only_once(tmp_path, monkeypatch):
+    """The owner's /panic, received past the per-poll limit of one, reaches the host's Panic door first and once, a
+    stranger's /panic never does. After the next start the words before it start nothing, and those after it keep
+    their id while the host refuses them twice. The Panic door here is an inert recorder."""
     plugin, _api_mod, _notifier = _load()
     monkeypatch.setattr(plugin, "_HONOR_ENV_PROXIES", False)
     monkeypatch.setattr(plugin, "_NOT_ACCEPTED_RETRY_SEC", 0.01)
@@ -830,18 +833,17 @@ def test_a_panic_already_received_goes_while_an_earlier_update_waits_and_only_on
             for update in (_owner_message("first"), _owner_message("second"), stranger, _owner_message("/panic"),
                            _owner_message("third")):
                 server.push(update)
-            await _poll(plugin, api, lambda: len(accepted) == 3 and len(server.methods("getUpdates")) >= 8)
-            return server, state
+            await _poll(plugin, api, lambda: bool(posts))
+            assert {form["offset"] for form in server.methods("getUpdates")} == {"0"}, "the cursor stays"
+            await _poll(plugin, api, lambda: len(accepted) == 1 and _cursor(state)["offset"] == 15)  # the next start
+            return server
 
-    server, state = asyncio.run(scenario())
-    texts = [post["text"] for post in posts]
-    assert texts[:3] == ["first", "/panic", "first"], "the Panic went while the first message was held"
-    assert texts == ["first", "/panic", "first", "first", "second", "third"], "once each, the rest in order"
-    assert len({post["client_message_id"] for post in posts if post["text"] == "first"}) == 1, "the same id"
-    assert [posts[i]["client_message_id"] for i in (3, 4, 5)] == accepted
+    server = asyncio.run(scenario())
+    assert [post["text"] for post in posts] == ["/panic", "third", "third", "third"]
+    assert len({post["client_message_id"] for post in posts[1:]}) == 1 and accepted == [posts[1]["client_message_id"]]
     assert all(post["chat_id"] == 42 for post in posts), "a stranger's /panic is never delivered"
-    assert [form["offset"] for form in server.methods("getUpdates")][:3] == ["0", "0", "0"], "the cursor stays"
-    assert _cursor(state)["offset"] == 15
+    assert [form["text"] for form in server.methods("sendMessage") if form["chat_id"] == "42"] == [
+        plugin._LOCALIZED_TEXTS["en"]["before_panic"]]
 
 
 @pytest.mark.parametrize("remember_early", [True, False], ids=["fixed", "mutation-control"])
@@ -888,18 +890,229 @@ def test_d3_lost_panic_answer_survives_rotation_inside_retried_batch(tmp_path, m
             respond = server.respond
             server.respond = lambda method, path, form: respond(method, path.replace(rotated_token, _TOKEN, 1), form)
             state, api = _state(tmp_path, TELEGRAM_API_BASE=server.origin, TELEGRAM_MAX_UPDATES_PER_POLL=1)
-            for text in ("first", "second", "third", "/panic", "fourth"):
+            for text in ("/panic", "first", "second", "third", "fourth"):
                 server.push(_owner_message(text))
             await _poll(plugin, api, lambda: "fourth" in posts and _cursor(state)["offset"] == 15)
 
     asyncio.run(scenario())
     assert len(rotations) == 1
     assert [text for text in posts if text != "/panic"] == ["first", "first", "second", "third", "fourth"]
-    assert posts[:3] == ["first", "/panic", "first"]
+    assert posts[0] == "/panic"
     if remember_early:
         assert posts.count("/panic") == 1, posts
     else:
         assert posts.count("/panic") > 1, posts  # the same assertion above fails with the early record disabled
+
+
+@pytest.mark.parametrize("host,lines", [
+    ("takes it", ["before_panic"]), ("stops unsaved", ["panic_unconfirmed", "before_panic"]),
+    ("takes it later", ["panic_waits", "panic_taken", "before_panic"]), ("fails", ["panic_unconfirmed", "before_panic"]),
+    ("takes it later, on a full disk", ["panic_waits", "panic_taken"])])
+def test_a_panic_sent_while_an_update_is_being_handled_does_not_wait_for_it(tmp_path, monkeypatch, host, lines):
+    """A file on its way, a slow host: the reader asks on from the same position, so the Panic is heard within a
+    moment. It ends the batch before it is asked, the unfinished update unconfirmed: that one starts nothing later, after
+    the next start or where nobody knows what became of the Panic, and the phone is told so. One not taken yet is asked
+    again, before anything else, until it is taken; the phone hears that once it is saved here, or cannot be."""
+    plugin, _, _ = _load()
+    monkeypatch.setattr(plugin, "_HONOR_ENV_PROXIES", False)
+    monkeypatch.setattr(plugin, "_NOT_ACCEPTED_RETRY_SEC", 0.01)
+    reader = sys.modules[f"{_PACKAGE}.lib.telegram_poll_binding"]
+    monkeypatch.setattr(reader, "_PANIC_PEEK_SEC", 0.02)
+    posts, saved, polls, say, later, full = [], [], [], reader._say_under, "later" in host, "full" in host
+
+    def no_space(*_args):
+        raise OSError("fixture: no space left")
+
+    if full:
+        monkeypatch.setattr(plugin.PollCursor, "save", no_space)
+
+    async def scenario():
+        async def say_under(client, update, lang, key):
+            if key == "panic_taken":
+                saved.append(bool(_cursor(state).get("early")))
+                polls.append(len(server.methods("getUpdates")))
+                await asyncio.sleep(0.1)
+            await say(client, update, lang, key)
+
+        monkeypatch.setattr(reader, "_say_under", say_under)
+        host_answers = asyncio.Event()
+
+        async def host_post(_api, path, payload):
+            if path != "/chat/inject":
+                return 404, {}
+            posts.append(payload["text"])
+            if payload["text"] == "/panic":
+                answer = {"stops unsaved": (503, {"ok": False, "code": "panic_unconfirmed"}), "fails": (500, {})}
+                if later and posts.count("/panic") < 3:
+                    return 503, {"ok": False, "code": "not_accepted"}
+                return answer.get(host, (202, {"ok": True}))
+            if len(posts) == 1:
+                await host_answers.wait()
+            return 202, {"ok": True, "status": "queued"}
+
+        monkeypatch.setattr(plugin, "_host_post", host_post)
+        async with _CloudServer(first_update_id=10) as server:
+            state, api = _state(tmp_path, TELEGRAM_API_BASE=server.origin)
+            server.push(_owner_message("read this file"))
+            poller = asyncio.create_task(plugin._poller(api))
+            try:
+                await _until(lambda: posts == ["read this file"])
+                server.push(_owner_message("/panic"))
+                await _until(lambda: posts.count("/panic") == asks)
+                assert {form["offset"] for form in server.methods("getUpdates")} == {"0"}, "nothing was confirmed"
+                if host != "fails":
+                    await _until(lambda: len(server.methods("sendMessage")) == len(lines) - (not full))
+                    asked = polls[0] if polls else len(server.methods("getUpdates"))
+                    await asyncio.sleep(0.2)
+                    assert len(server.methods("getUpdates")) == asked, "a stopping app is given nothing more"
+                else:
+                    await _until(lambda: _cursor(state)["offset"] == 12)
+            finally:
+                poller.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await poller
+            if host != "fails" and not full:  # the next start
+                await _poll(plugin, api, lambda: _cursor(state)["offset"] == 12)
+            return [form["text"] for form in server.methods("sendMessage")]
+
+    asks = 3 if later else 1
+    said = asyncio.run(scenario())
+    assert posts == ["read this file", *["/panic"] * asks] and saved == [not full] * later
+    assert said == [plugin._LOCALIZED_TEXTS["en"][line] for line in lines]
+
+
+def test_a_panic_sent_now_does_not_wait_for_the_line_an_earlier_one_gets(tmp_path, monkeypatch):
+    """One sent before this start stops nothing and is told so; Telegram may take that line slowly."""
+    plugin, _, _ = _load()
+    monkeypatch.setattr(plugin, "_HONOR_ENV_PROXIES", False)
+    monkeypatch.setattr(sys.modules[f"{_PACKAGE}.lib.telegram_poll_binding"], "_PANIC_PEEK_SEC", 0.02)
+    posts, _accepted = _scripted_host(monkeypatch, plugin, [])
+    earlier, told = _owner_message("/panic"), []
+    earlier["message"]["date"] = 1
+
+    async def scenario():
+        async def send_message(_client, _chat_id, text, *_args, **_kwargs):
+            told.append(text)
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(plugin.TelegramClient, "send_message", send_message)
+        async with _CloudServer(first_update_id=10) as server:
+            _saved, api = _state(tmp_path, TELEGRAM_API_BASE=server.origin)
+            server.push(earlier)
+
+            def asked():
+                if told and len(server.queue) == 1:
+                    server.push(_owner_message("/panic"))
+                return bool(posts)
+
+            await _poll(plugin, api, asked)
+
+    asyncio.run(scenario())
+    assert told == [plugin._LOCALIZED_TEXTS["en"]["panic_earlier"]] and [post["text"] for post in posts] == ["/panic"]
+
+
+@pytest.mark.parametrize("door", ["closed", "silent", "refuses"])
+@pytest.mark.parametrize("owner", ["known", "unsaved", "unknown", "another"])
+def test_a_panic_its_host_service_does_not_answer_reaches_the_process_it_runs_in(tmp_path, monkeypatch, owner, door):
+    """An ordinary restart closes that service before this reader stops, and a busy server loop answers late. The
+    process's own emergency door then hears the same owner, at once; a stop it could not save is said. While nobody knows
+    the owner the phone hears that nothing is stopped yet, and it is asked again. A refusal of the service's own, as
+    after my human took this skill's permission back, stands."""
+    from ouroboros import server_control
+
+    plugin, _, _ = _load()
+    monkeypatch.setattr(plugin, "_HONOR_ENV_PROXIES", False)
+    monkeypatch.setattr(plugin, "_NOT_ACCEPTED_RETRY_SEC", 0.01)
+    words, stopped = plugin._LOCALIZED_TEXTS["en"], threading.Event()
+    monkeypatch.setattr(server_control, "_restart_stop_requested", False)
+    monkeypatch.setattr(server_control, "_PANIC_INPUTS", {})
+    monkeypatch.setattr("ouroboros.config.resolve_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("ouroboros.panic_source.record_source", lambda *_a, **_k: None)
+    if owner == "unsaved":
+        def full_disk(_root):
+            raise OSError("fixture: no space left")
+
+        monkeypatch.setattr(server_control, "_write_panic_flag", full_disk)
+    process_door = server_control.PanicIngress(stopped.set, tmp_path)
+    if owner != "unknown":
+        pair = 77 if owner == "another" else 42
+        process_door.observe_owner({"initialization_id": "i", "owner_external_id": pair, "owner_external_chat_id": pair})
+    monkeypatch.setattr("supervisor.message_bus.try_get_bridge", lambda: types.SimpleNamespace(panic=process_door))
+    if door != "closed":
+        async def host_post(*_args, **_kwargs):
+            if door == "refuses":
+                return 403, {"error": "permission denied"}
+            raise httpx.ReadTimeout("no answer")
+
+        monkeypatch.setattr(plugin, "_host_post", host_post)
+    stops = owner in ("known", "unsaved") and door != "refuses"
+
+    async def scenario():
+        async with _CloudServer(first_update_id=10) as server:
+            state, api = _state(tmp_path, TELEGRAM_API_BASE=server.origin)
+            monkeypatch.setenv("OUROBOROS_HOST_SERVICE_PORT", _closed_base().rsplit(":", 1)[1])
+            server.push(_owner_message("delete the old branches"))
+            server.push(_owner_message("/panic"))
+            if stops:
+                await _poll(plugin, api, lambda: stopped.is_set() and len(server.methods("sendMessage")) == (owner == "unsaved"))
+            await _poll(plugin, api, lambda: _cursor(state)["offset"] == 12 or door == "closed" and not stops
+                        and len(server.methods("getUpdates")) >= 4)
+            return [form["text"] for form in server.methods("sendMessage")]
+
+    said = asyncio.run(scenario())
+    assert stopped.is_set() is stops and server_control._restart_stop_requested is stops
+    assert said == ([words["before_panic"]] if stops and owner == "known" else
+                    [words["panic_waits"]] if door == "closed" and not stops else
+                    [words["panic_unconfirmed"], words["before_panic"]])
+
+
+def test_words_the_host_was_not_there_to_take_are_delivered_when_it_is(tmp_path, monkeypatch):
+    """An ordinary restart closes the host's door before this reader stops: a refused connection carried nothing."""
+    plugin, _, _ = _load()
+    monkeypatch.setattr(plugin, "_HONOR_ENV_PROXIES", False)
+    monkeypatch.setattr(plugin, "_NOT_ACCEPTED_RETRY_SEC", 0.01)
+    monkeypatch.setattr(plugin, "_NOT_ACCEPTED_TOLD_SEC", 0.02)
+    posts = []
+
+    async def host_post(_api, _path, payload):
+        posts.append(payload["text"])
+        return 202, {"ok": True, "status": "queued"}
+
+    async def scenario():
+        async with _CloudServer(first_update_id=10) as server:
+            state, api = _state(tmp_path, TELEGRAM_API_BASE=server.origin)
+            monkeypatch.setenv("OUROBOROS_HOST_SERVICE_PORT", _closed_base().rsplit(":", 1)[1])
+            server.push(_owner_message("are you back?"))
+            await _poll(plugin, api, lambda: len(server.methods("getUpdates")) >= 6)
+            assert {form["offset"] for form in server.methods("getUpdates")} == {"0"}
+            monkeypatch.setattr(plugin, "_host_post", host_post)
+            await _poll(plugin, api, lambda: _cursor(state)["offset"] == 11)
+            return [form["text"] for form in server.methods("sendMessage")]
+
+    assert asyncio.run(scenario()) == [plugin._LOCALIZED_TEXTS["en"]["message_waits"]], "a long wait is said, once"
+    assert posts == ["are you back?"]
+
+
+def test_a_progress_index_that_cannot_be_saved_fails_no_accepted_message(tmp_path, monkeypatch):
+    """Which bubble Silent Mode edits next is cosmetic: the words were taken, and the phone hears no failure."""
+    plugin, _, _ = _load()
+    monkeypatch.setattr(plugin, "_HONOR_ENV_PROXIES", False)
+    _posts, accepted = _scripted_host(monkeypatch, plugin, [])
+    index = sys.modules[f"{_PACKAGE}.lib.telegram_state"]
+
+    def full_disk(*_args):
+        raise OSError("fixture: no space left")
+
+    async def scenario():
+        async with _CloudServer(first_update_id=10) as server:
+            state, api = _state(tmp_path, TELEGRAM_API_BASE=server.origin)
+            index._set_silent_msg(api, "", 42, 7)
+            monkeypatch.setattr(index, "_save_editable_state", full_disk)
+            server.push(_owner_message("first"))
+            await _poll(plugin, api, lambda: _cursor(state)["offset"] == 11)
+            return server.methods("sendMessage")
+
+    assert asyncio.run(scenario()) == [] and len(accepted) == 1
 
 
 def test_d7_held_reply_keeps_its_row_and_native_card_after_restart_at_server_alias(tmp_path, monkeypatch):
@@ -967,8 +1180,9 @@ def test_a2_reply_panic_is_unconfirmed_only_when_the_host_says_not_accepted(tmp_
             update = _owner_message("/panic")
             update["message"]["reply_to_message"] = {"message_id": 8}
             server.push(update)
-            await _poll(plugin, api, lambda: len(posts) >= 2 and _cursor(state)["offset"] == 11)
-            assert [form["offset"] for form in server.methods("getUpdates")][:2] == ["0", "0"]
+            await _poll(plugin, api, lambda: len(posts) >= 2)
+            assert {form["offset"] for form in server.methods("getUpdates")} == {"0"}
+            await _poll(plugin, api, lambda: _cursor(state)["offset"] == 11)  # the next start
 
     asyncio.run(scenario())
     assert len(posts) == 2 and posts[0] == posts[1] and posts[0]["text"] == "/panic"

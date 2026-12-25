@@ -20,6 +20,7 @@ from ouroboros.contracts.skill_manifest import (
 from ouroboros.marketplace.clawhub import (
     _coerce_str_list,
     _extract_metadata_openclaw as _extract_metadata_block,
+    skill_name,
 )
 from ouroboros.marketplace.install_specs import install_specs_hash, normalize_install_specs
 from ouroboros.skill_grant_follow import REQUESTED_WHEN_HELD
@@ -52,11 +53,8 @@ class AdapterResult:
 
 
 def sanitize_clawhub_slug(slug: str) -> str:
-    cleaned = (slug or "").strip()
-    if not cleaned:
-        return "_clawhub_skill"
-    cleaned = cleaned.replace("/", "__").replace("\\", "__")
-    cleaned = _NAME_SAFE_RE.sub("_", cleaned)
+    """The local name of a registry skill: its own name, without the author in front of it."""
+    cleaned = _NAME_SAFE_RE.sub("_", skill_name(slug).strip())
     cleaned = cleaned.strip("._")
     if not cleaned:
         return "_clawhub_skill"
