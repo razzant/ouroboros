@@ -643,9 +643,12 @@ def test_the_forced_rail_never_replaces_a_helpers_final_with_the_fallback_for_a_
     monkeypatch.setattr(loop, "call_llm_with_retry", forced_model)
     from ouroboros.loop_messages import owner_source_sha256
     corpus = owner_source_sha256(registry._ctx)
-    text, _usage, returned_trace = loop._forced_final_answer(
+    text, usage, returned_trace = loop._forced_final_answer(
         ctx, prompt="finalize", fallback_text="fallback", reason_code="round_limit",
         single_semantic_turn=rail == "one_turn")
+    read = rail == "two_turns"  # a reply that is the last one goes without the row, and says so to whoever gets it
+    assert ("UNREAD WORDS" in str(usage.get("terminal_host_notice"))) is not read
+    assert returned_trace["delivery_candidate"]["owner_source_current"] is read
     assert calls == (2 if rail == "two_turns" else 1) and text == f"forced draft {calls}"
     assert "Resume the task" not in text and "blind resend" not in text
     assert returned_trace["forced_finalization"].get("source") not in {"late_owner_directive_requires_resume",

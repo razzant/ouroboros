@@ -1161,14 +1161,16 @@ def _assign_before_capacity():
                 from supervisor.restart_retention import returned_before_body
                 from supervisor.restart_returns import its_places_alone
 
-                seed = bool((returned_before_body(task) or {}).get("seed_return"))  # D5: its given-back attempt never put
+                returned = returned_before_body(task) or {}
+                seed = bool(returned.get("seed_return"))  # D5: its given-back attempt never put
                 retry_lineage = bool(
                     int(task.get("_attempt") or 1) > 1 and not seed
                     or task.get("original_task_id") or task.get("timeout_retry_from")
                 )
                 ends = its_places_alone(task, _pool().DRIVE_ROOT)  # nobody could press Resume there: it ends, as at its start
                 replay_safe = not ends and (
-                    (task.get("admitted_dispatch") == "none" or _unsent(task) is not None or seed)  # never put here
+                    (task.get("admitted_dispatch") == "none" or _unsent(task) is not None or seed  # never put here
+                     or "dispatch_mark" in returned)  # or its one body called no model before the limit
                     and int(cost_fields.get("total_rounds") or 0) == 0
                     and not bool(cost_fields.get("ledger_integrity_degraded"))
                     and not retry_lineage

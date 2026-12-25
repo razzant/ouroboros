@@ -84,7 +84,7 @@ D07 = ["docs/architecture/06-3-delegation-and-subagents.md", "docs/DELEGATED_ADM
 D08 = ["docs/architecture/05-supervisor-loop.md", "docs/architecture/05-1-holding-stopping-finishing.md"]
 D09 = ["docs/architecture/05-1-holding-stopping-finishing.md", "docs/architecture/09-shutdown-and-process-cleanup.md", "docs/architecture/05-supervisor-loop.md"]
 D10 = ["docs/architecture/08-git-branching-ci-and-build.md", "docs/architecture/06-4-self-change-and-review.md"]
-D11 = ["docs/architecture/04-server-api-endpoints.md", "docs/architecture/03-web-ui-pages-and-buttons.md", "docs/CLIENT_CONTRACT.md"]
+D11 = ["docs/architecture/04-server-api-endpoints.md", "docs/architecture/04-socket.md", "docs/architecture/03-web-ui-pages-and-buttons.md", "docs/architecture/03-web-ui-rooms-and-chat.md", "docs/architecture/03-web-ui-settings-and-accounts.md", "docs/CLIENT_CONTRACT.md"]
 D12 = ["docs/architecture/07-configuration.md"]
 D13 = ["docs/architecture/06-1-loop-tools-and-safety.md", "docs/architecture/10-key-invariants.md"]
 D14 = ["docs/architecture/13-external-skills-layer.md", "docs/CREATING_SKILLS.md", "docs/WIDGET_HOST_PROTOCOL.md"]
@@ -93,15 +93,15 @@ D16 = ["docs/architecture/06-2-model-calls-and-budget.md", "docs/USAGE_STORE.md"
 D17 = ["docs/architecture/06-7-results-and-routing.md", "docs/architecture/06-5-planning-memory-and-skills.md", "docs/PERSISTENCE.md"]
 D18 = ["docs/architecture/01-high-level-architecture.md", "docs/architecture/02-startup-onboarding-flow.md", "docs/DEPLOYMENT.md"]
 D19 = ["docs/architecture/11-frozen-contracts-v1.md", "docs/CLIENT_CONTRACT.md"]
-D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
+D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/architecture/12-places-links-and-meetings.md"]
 # A folder's row speaks for a file that has no domain yet: a plan can name one before it is written.
 "supervisor/" = ["docs/architecture/05-supervisor-loop.md"]
 "ouroboros/contracts/" = ["docs/architecture/11-frozen-contracts-v1.md", "docs/CLIENT_CONTRACT.md"]
 "ouroboros/gateway/" = ["docs/architecture/04-server-api-endpoints.md", "docs/CLIENT_CONTRACT.md"]
 "ouroboros/gateways/" = ["docs/architecture/06-3-delegation-and-subagents.md"]
-"web/" = ["docs/architecture/03-web-ui-pages-and-buttons.md", "docs/DESIGN.md", "docs/CLIENT_CONTRACT.md"]
+"web/" = ["docs/architecture/03-web-ui-pages-and-buttons.md", "docs/architecture/03-web-ui-rooms-and-chat.md", "docs/architecture/03-web-ui-settings-and-accounts.md", "docs/DESIGN.md", "docs/CLIENT_CONTRACT.md"]
 "prompts/" = ["docs/development/02-naming-and-boundaries.md", "docs/development/04-core-governance-artifacts.md"]
-"skills/" = ["docs/architecture/13-external-skills-layer.md", "docs/CREATING_SKILLS.md"]
+"skills/" = ["docs/architecture/13-external-skills-layer.md", "docs/architecture/13-live-calls-and-built-in-skills.md", "docs/CREATING_SKILLS.md"]
 "android/" = ["docs/architecture/01-high-level-architecture.md", "docs/ANDROID_INSTALL.md", "docs/ANDROID_RECOVERY.md"]
 "scripts/" = ["docs/architecture/08-git-branching-ci-and-build.md", "docs/development/14-build-and-ci.md"]
 "devtools/" = ["docs/architecture/01-high-level-architecture.md"]
@@ -145,7 +145,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/tools/vcs_read.py" = ["docs/architecture/06-14-files-records-and-web.md", "docs/architecture/08-git-branching-ci-and-build.md", "docs/architecture/06-4-self-change-and-review.md"]
 "ouroboros/tools/git_vcs_ops.py" = ["docs/architecture/06-14-files-records-and-web.md", "docs/architecture/08-git-branching-ci-and-build.md", "docs/architecture/06-4-self-change-and-review.md"]
 "ouroboros/git_shell_policy.py" = ["docs/architecture/06-14-files-records-and-web.md", "docs/architecture/06-1-loop-tools-and-safety.md", "docs/architecture/10-key-invariants.md"]
-"ouroboros/server_restart.py" = ["docs/architecture/06-13-my-own-life.md", "docs/architecture/04-server-api-endpoints.md", "docs/architecture/03-web-ui-pages-and-buttons.md", "docs/CLIENT_CONTRACT.md"]
+"ouroboros/server_restart.py" = ["docs/architecture/06-13-my-own-life.md", "docs/architecture/04-server-api-endpoints.md", "docs/architecture/04-socket.md", "docs/architecture/03-web-ui-pages-and-buttons.md", "docs/architecture/03-web-ui-rooms-and-chat.md", "docs/architecture/03-web-ui-settings-and-accounts.md", "docs/CLIENT_CONTRACT.md"]
 "ouroboros/tools/followup.py" = ["docs/architecture/06-13-my-own-life.md", "docs/architecture/05-supervisor-loop.md", "docs/architecture/05-1-holding-stopping-finishing.md"]
 "ouroboros/owner_citation.py" = ["docs/architecture/06-1-loop-tools-and-safety.md", "docs/architecture/06-7-results-and-routing.md", "docs/architecture/06-5-planning-memory-and-skills.md", "docs/PERSISTENCE.md"]
 
@@ -298,6 +298,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/archive_reader.py" = "D05"
 "ouroboros/artifact_directories.py" = "D05"
 "ouroboros/artifact_storage.py" = "D05"
+"ouroboros/previous_versions.py" = "D05"  # what a person's file held before a file tool changed it
 "ouroboros/artifacts.py" = "D05"
 "ouroboros/chat_uploads.py" = "D05"
 "ouroboros/betterleaks_runtime.py" = "D14"
@@ -1265,6 +1266,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/tools/review_checklist.py" = "D06"
 "ouroboros/tools/review_checkout.py" = "D06"
 "ouroboros/tools/governance_context.py" = "D06"
+"ouroboros/tools/book_matches.py" = "D06"  # which sections of the reference books speak about a set of files
 "ouroboros/tools/review_context_atlas.py" = "D06"
 "ouroboros/tools/review_helpers.py" = "D06"
 "ouroboros/tools/review_file_pack.py" = "D06"
@@ -1632,7 +1634,6 @@ allowed = [
   "D09->D17",
   "D09->D18",
   "D10->D04",
-  "D10->D05",
   "D10->D06",
   "D10->D08",
   "D10->D12",
@@ -1640,7 +1641,6 @@ allowed = [
   "D10->D16",
   "D10->D17",
   "D10->D18",
-  "D10->D19",
   "D11->D01",
   "D11->D02",
   "D11->D03",
@@ -1807,11 +1807,13 @@ lazy_only = [
   "D09->D20",
   "D10->D01",
   "D10->D03",
+  "D10->D05",
   "D10->D07",
   "D10->D09",
   "D10->D11",
   "D10->D14",
   "D10->D15",
+  "D10->D19",
   "D12->D01",
   "D12->D04",
   "D12->D05",

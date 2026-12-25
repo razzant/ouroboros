@@ -199,16 +199,6 @@ READ_ONLY_PARALLEL_TOOLS: frozenset[str] = frozenset({
     "get_task_result", "list_projects", "memory_read", "search_ui_translations",
 })
 
-# The known pure reads: a failed one stays in a card's details instead of warning that no review checked the result
-# (owner 06.11, A; _outcome_tool_errors.warns_without_review). Every parallel-safe read, plus reads that cannot run in
-# parallel. A tool not named here stays loud unless its leftover is details-only (a command that ran and failed, a call
-# refused before running: _outcome_tool_errors).
-# Note: inspect_route stays in PURE_READ_TOOLS (not INERT_READ_TOOLS / READ_ONLY_PARALLEL_TOOLS)
-# because refresh_catalog=True performs an outbound HTTP fetch to public OpenRouter /endpoints.
-PURE_READ_TOOLS: frozenset[str] = READ_ONLY_PARALLEL_TOOLS | frozenset({
-    "inspect_route", "browse_page", "view_image", "github_read", "knowledge_read", "youtube_transcript", "workpad_read",
-})
-
 # The legacy pool, frozen history and not a property of a tool: a response of more than one call, every one named
 # here, ran whole in the pool before calls ran in segments and still runs exactly so (``legacy_pool_response``);
 # naming a read in the sets above never changes which responses do.
@@ -233,6 +223,16 @@ INERT_READ_TOOLS: frozenset[str] = frozenset({
     "vcs_read", "get_task_result", "list_projects", "memory_read", "search_ui_translations", "inspect_subagent",
     "knowledge_read", "knowledge_list", "workpad_read", "journal_read", "tree_read", "peek_task", "live_roots",
     "memory_map", "list_skills", "youtube_transcript", "compare_subagent_patches",
+})
+
+# The known pure reads: a failed one stays in a card's details instead of warning that no review checked the result
+# (owner 06.11, A; _outcome_tool_errors.warns_without_review). Every parallel-safe and every inert read, plus reads that
+# are neither. A tool not named here stays loud unless its leftover is details-only (a command that ran and failed, a
+# call refused before running: _outcome_tool_errors).
+# Note: inspect_route is named here and in neither set above because refresh_catalog=True performs an outbound HTTP
+# fetch to public OpenRouter /endpoints.
+PURE_READ_TOOLS: frozenset[str] = READ_ONLY_PARALLEL_TOOLS | INERT_READ_TOOLS | frozenset({
+    "inspect_route", "browse_page", "view_image", "github_read",
 })
 
 

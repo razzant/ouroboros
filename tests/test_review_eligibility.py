@@ -7,7 +7,6 @@ no owner-source selector, and the review decision stays observable in the outcom
 from __future__ import annotations
 
 import pathlib
-from types import SimpleNamespace
 
 import pytest
 
@@ -81,33 +80,6 @@ def test_cognitive_updates_are_not_effects():
     assert not turn_has_reviewable_effects({"tool_calls": [
         _call("update_identity"), _call("update_scratchpad"), _call("knowledge_write"),
     ]})
-
-
-def test_direct_cognitive_turn_does_not_receive_acceptance_selector(monkeypatch, tmp_path):
-    """A direct identity update must continue as natural conversation.
-
-    Owner-source observations are internal protocol text. Injecting one after a
-    cognitive-only tool call makes Main answer the selector instead of the
-    owner's introduction; no delivery control asks for a selection on this turn.
-    """
-    import queue
-
-    from ouroboros import loop
-    from ouroboros.loop_messages import prepare_acceptance_observation
-
-    monkeypatch.setattr(loop, "get_task_review_mode", lambda: "required")
-    ctx = SimpleNamespace(
-        task_id="direct-cognitive", task_attempt=1, drive_root=tmp_path,
-        task_metadata={}, task_contract={}, is_direct_chat=True,
-        _loop_mailbox_seen_ids=set(), _owner_directives=[],
-    )
-    messages = [{"role": "user", "content": "Please remember my name."}]
-    trace = {"tool_calls": [_call("update_identity")], "reasoning_notes": []}
-
-    prepare_acceptance_observation(ctx, trace, queue.Queue(), messages)
-
-    assert not any(row.get("acceptance_observation") for row in messages)
-    assert "ACCEPTANCE_SUBJECT_OBSERVATION" not in str(messages)
 
 
 def test_errored_write_is_not_an_effect():

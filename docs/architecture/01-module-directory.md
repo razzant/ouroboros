@@ -299,6 +299,7 @@ ouroboros/ — agent core and shared runtime (§6)
   force_remove.py, unindexed.py — permission-granting `force_rmtree`; `.noindex` names
   body_candidate.py, body_adoption.py, body_switch.py — own-body authoring and restart-bound adoption before body imports (§6 Own-body candidates; §2)
   artifacts.py, artifact_storage.py, artifact_directories.py — `artifact_store/`, clones, ZIPs, `.scratch_manifest.json` hashes, output audit (§6)
+  previous_versions.py — what a person's file held before a file tool changed it: kept in the task's store, named in the tool's answer (§6)
   chat_uploads.py, confined_files.py — owner uploads (`data/uploads`, byte-proven kind); confined handle walks/opens (§4; §12)
   retention.py — GC retention dates (§6)
   workspace_preflight.py, session_scratch.py, session_scratch_allocation.py, session_scratch_removal.py — session facts, locked prep, custody (§6)
@@ -491,7 +492,7 @@ ouroboros/ — agent core and shared runtime (§6)
     endpoint_index.py — `HTTP_ENDPOINTS`/`HTTP_SHAPES`/`WS_SHAPES` (routers own Route objects)
     schema.py — JSON Schema ingress validation; `contract_document` (`GET /api/contract`; §11)
     router.py — Starlette `/api/*`+`/ws` collector (§4)
-    ws.py — WS manager, extension WS dispatch, broadcast (§4 WebSocket protocol)
+    ws.py — WS manager, extension WS dispatch, broadcast (§4.1 WebSocket protocol)
     call_ws.py, host_call.py, call_contracts.py — owner/companion calls, media contract (§12)
     state.py, state_publication.py — `/api/health`, `/api/contract`, versioned `/api/state` (§4)
     reply_preparation.py — active awaited replies (no store/scheduler/public census; §6)
@@ -532,8 +533,8 @@ ouroboros/ — agent core and shared runtime (§6)
     marketplace.py, skill_sources.py, skill_my_skills.py, skill_source_contracts.py — ClawHub, sources, My skills (§13)
     mcp.py — `MCPManager` HTTP (§6)
     sign_in.py, sign_in_contracts.py — owner service sign-in HTTP (§13)
-    claudexor_accounts.py — daemon status/login/account proxies; status reads never wake it (§3 Agent accounts)
-    claudexor_quota.py — daemon refresh/reset and receipt proxies (§3 Agent accounts)
+    claudexor_accounts.py — daemon status/login/account proxies; status reads never wake it (§3.2 Agent accounts)
+    claudexor_quota.py — daemon refresh/reset and receipt proxies (§3.2 Agent accounts)
     claudexor_credits.py — owner consent proxy, not dispatch (§4)
     claudexor_passive.py, claudexor_contracts.py — passive quota HTTP (docs/PASSIVE_QUOTA_READ.md)
     engine_connections.py, engine_connection_contracts.py — connected computers (§4)
@@ -550,7 +551,7 @@ ouroboros/ — agent core and shared runtime (§6)
     registry_core.py, registry_guards.py, registry_guard_process.py, tool_context.py — load/dispatch, capability/resource/update/skill guards, process admission, `ToolContext`/`BrowserState` (contracts/tool_context.py) (§6 Safety and runtime mode)
     core.py — `read_file`, `list_files`, `write_file`, `edit_text`, `send_photo`, `send_video`, `send_file`, `send_links`, `show_card`, `search_code`, `escalate`, `forward_to_worker`
     cards.py — `show_card` (stored before `send_card`; §4)
-    core_file_tools.py, core_secret_paths.py, core_artifacts.py — file reads/lists (opt-in bounded tree), delegated action/runtime-secret helpers, human artifact delivery (§6 Credential mutation and diagnostic redaction)
+    core_file_tools.py, core_secret_paths.py, core_artifacts.py — file reads/lists (opt-in bounded tree), where a file tool may write and runtime-secret helpers, human artifact delivery (§6 Credential mutation and diagnostic redaction)
     core_task_mail.py — `forward_to_worker` mailbox delivery; `ended_work_facts` also serves `tell_task`
     secret_hitl.py — `showSecretHitl` (§11.1)
     shell.py — `run_command`/`run_script` (§9)
@@ -593,7 +594,7 @@ ouroboros/ — agent core and shared runtime (§6)
     owner_delivery.py — live/sticky `pending_events`, room and stored-file receipts
     recent_tasks.py — read-only context recovery
     query_code.py — `query_code` (Code navigation)
-    edit_ops.py — `apply_patch`/`edit_batch` syntax/diff backing `write_file`, diff pulse
+    edit_ops.py — `edit_text`/`edit_batch` counted replacements and `apply_patch`; landing and receipts shared with `write_file` in `git_repo_edit.py`
     verify.py — `verify_and_record`: guarded checks and verification receipts (§6 Tool capability and execution)
     services.py, kept_service_outputs.py — background services, outside-stop capture (§9)
     git_pr.py — five non-core PR tools
@@ -628,6 +629,7 @@ ouroboros/ — agent core and shared runtime (§6)
     review_checklist.py — layered `docs/CHECKLISTS.md` (`## Header`), `checklist_fingerprint` (§6 Change review on any root)
     review_context_atlas.py — `repository_index` (no file bodies) (§6 The coupling question)
     governance_context.py — tiered governance (omitted inline bodies have explicit disposition) (§6 Governance delivery)
+    book_matches.py — which sections of my two books speak about a set of files (§6 Governance delivery)
     review_helpers.py — governance loading, checklist slicing, prompt-size SSOT, density cap
     review_binary_context.py — staged/parent Git object metadata
     scope_window.py — scope sizing (fallbacks stay disclosed, never review authority)

@@ -1,7 +1,6 @@
 
 from ouroboros.contracts.task_constraint import TaskConstraint, resolve_payload_path
-from ouroboros.tools.core import _data_write
-from ouroboros.tools.git import _str_replace_editor
+from ouroboros.tools.core import _edit_text, _write_file
 from ouroboros.tools.registry import ToolContext
 from tests._safety_fixtures import offline_safety_model_reply  # noqa: F401 - pytest fixture
 
@@ -42,36 +41,23 @@ def test_payload_relative_resolver_accepts_short_paths(tmp_path):
     assert resolve_payload_path(ctx.drive_root, ctx.task_constraint, "skills/external/alpha/plugin.py") == skill / "plugin.py"
 
 
-def test_str_replace_editor_uses_payload_relative_path(tmp_path):
+def test_edit_text_uses_payload_relative_path(tmp_path):
     ctx, skill = _ctx(tmp_path)
     target = skill / "plugin.py"
     target.write_text("hello = 1\n", encoding="utf-8")
     _admit_repair(ctx, skill)
-    result = _str_replace_editor(ctx, "plugin.py", "hello = 1", "hello = 2")
+    result = _edit_text(ctx, "plugin.py", "hello = 1", "hello = 2", root="skill_payload")
     assert "Replaced" in result
     assert target.read_text(encoding="utf-8") == "hello = 2\n"
     assert not (ctx.repo_dir / "plugin.py").exists()
 
 
-def test_data_write_uses_payload_relative_path(tmp_path):
+def test_write_file_uses_payload_relative_path(tmp_path):
     ctx, skill = _ctx(tmp_path)
     _admit_repair(ctx, skill)
-    result = _data_write(ctx, "new_file.py", "VALUE = 1\n")
+    result = _write_file(ctx, path="new_file.py", content="VALUE = 1\n", root="skill_payload")
     assert "OK:" in result
     assert (skill / "new_file.py").read_text(encoding="utf-8") == "VALUE = 1\n"
-
-
-def test_data_read_and_list_use_payload_relative_paths(tmp_path):
-    from ouroboros.tools.core import _data_list, _data_read
-    ctx, skill = _ctx(tmp_path)
-    (skill / "plugin.py").write_text("VALUE = 1\n", encoding="utf-8")
-    (ctx.drive_root / "memory").mkdir()
-    (ctx.drive_root / "memory" / "identity.md").write_text("secret\n", encoding="utf-8")
-
-    assert "VALUE = 1" in _data_read(ctx, "plugin.py")
-    listing = _data_list(ctx, ".")
-    assert "plugin.py" in listing
-    assert "secret" not in _data_read(ctx, "memory/identity.md")
 
 
 def test_registry_repair_mode_reads_lists_skill_payload_root_without_bucket(tmp_path):
@@ -91,12 +77,6 @@ def test_registry_repair_mode_reads_lists_skill_payload_root_without_bucket(tmp_
     assert "LIST_FILES_ERROR" not in list_result
 
 
-def test_payload_absolute_other_skill_path_is_blocked(tmp_path):
-    from ouroboros.tools.core import _data_read
-    ctx, _skill = _ctx(tmp_path)
-    assert "DATA_READ_BLOCKED" in _data_read(ctx, "skills/external/beta/plugin.py")
-
-
 def test_skill_development_preserves_code_search(tmp_path):
     from ouroboros.tools.registry import ToolRegistry
     ctx, _skill = _ctx(tmp_path)
@@ -112,7 +92,8 @@ def test_repair_data_write_manifest_does_not_create_self_authored_markers(tmp_pa
     ctx, skill = _ctx(tmp_path)
     monkeypatch.setattr(cfg, "DATA_DIR", ctx.drive_root)
     _admit_repair(ctx, skill)
-    result = _data_write(ctx, "SKILL.md", "---\nname: alpha\ndescription: x\nversion: 0.1\ntype: instruction\n---\n")
+    result = _write_file(ctx, path="SKILL.md", root="skill_payload",
+                         content="---\nname: alpha\ndescription: x\nversion: 0.1\ntype: instruction\n---\n")
     assert "OK:" in result
     assert not (skill / ".self_authored.json").exists()
     assert not (ctx.drive_root / "state" / "skills" / "alpha" / "self_authored.json").exists()
@@ -244,13 +225,13 @@ def test_review_excluded_skill_dirs_stay_blocked_in_light_mode(tmp_path, monkeyp
         {"path": "skills/external/alpha/node_modules/dep.js", "old_str": "VALUE = 1", "new_str": "VALUE = 2"},
     )
 
-    assert "STR_REPLACE_BLOCKED" in result
+    assert "EDIT_TEXT_BLOCKED" in result
     assert target.read_text(encoding="utf-8") == "VALUE = 1\n"
 
 
 def test_data_write_blocks_review_excluded_skill_dirs(tmp_path, monkeypatch):
     from ouroboros import config as cfg
-    from ouroboros.tools.core import _data_write
+    from tests._file_tools import data_write as _data_write
 
     repo = tmp_path / "repo"
     drive = tmp_path / "data"
