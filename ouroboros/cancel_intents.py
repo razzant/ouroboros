@@ -44,6 +44,7 @@ from ouroboros.cancel_retry_lineage import (
     validated_retry_chain as _validated_retry_chain,
     validated_retry_root as _validated_retry_root,
 )
+from ouroboros.process_custody import current_custody_session_id
 from ouroboros.utils import append_jsonl, update_json_locked, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -67,6 +68,7 @@ CLAIM_STALE_SEC = 180.0
 
 INTENT_REQUESTED = "requested"
 INTENT_CLAIMED = "claimed"
+_CLAIM_KEYS = ("claim_owner", "claim_pid", "claim_session", "claimed_at")
 
 # Cancel SCOPE: a cascade intent must be re-fed as a cascade, not as a single
 # cancel — a watchdog replay of the root alone would leave descendants live.
@@ -886,9 +888,8 @@ def claim_intent(drive_root: Any, task_id: str, *, owner: str,
     ``claim_refused: True`` so the caller can restore custody and let the real
     owner — or the watchdog, once the claim is ABANDONED — finish.
 
-    An ABANDONED claim (its process is gone, or it aged past ``CLAIM_STALE_SEC``)
-    is taken over and the generation is bumped, which is exactly what makes the
-    old holder's late ``settle``/``release`` a no-op (see ``expected_generation``).
+    An ABANDONED claim is taken over and the generation is bumped, which is exactly what
+    makes the old holder's late ``settle``/``release`` a no-op (see ``expected_generation``).
     Returns None when no active intent exists, or when ``only_if`` rejects the
     current row in this same write: an exact parked Close takes no claim of an
     ordinary Stop that replaced it (``_close_replaced`` keeps its request id).
@@ -921,6 +922,7 @@ def claim_intent(drive_root: Any, task_id: str, *, owner: str,
         row["state"] = INTENT_CLAIMED
         row["claim_owner"] = str(owner or "")
         row["claim_pid"] = int(os.getpid())
+        row["claim_session"] = current_custody_session_id()
         row["claimed_at"] = utc_now_iso()
         row["generation"] = int(row.get("generation") or 0) + 1
         intents[tid] = row
@@ -1016,9 +1018,8 @@ def release_claim(
         row = dict(row)
         row["state"] = INTENT_REQUESTED
         row["last_error"] = str(error or "")[:500]
-        row.pop("claim_owner", None)
-        row.pop("claim_pid", None)
-        row.pop("claimed_at", None)
+        for key in _CLAIM_KEYS:
+            row.pop(key, None)
         intents[tid] = row
         released.update(row)
         return _encode_intents(intents)
@@ -1093,9 +1094,8 @@ def settle_intent(
                 released = dict(row)
                 released["state"] = INTENT_REQUESTED
                 released["last_error"] = "cascade settle deferred to postcondition"
-                released.pop("claim_owner", None)
-                released.pop("claim_pid", None)
-                released.pop("claimed_at", None)
+                for key in _CLAIM_KEYS:
+                    released.pop(key, None)
                 intents[tid] = released
                 cascade_deferred["_claim_released"] = True
                 return _encode_intents(intents)
@@ -1206,15 +1206,13 @@ def claim_is_stale(intent: Dict[str, Any], *, now: Optional[float] = None) -> bo
 def claim_is_abandoned(intent: Dict[str, Any], *, now: Optional[float] = None) -> bool:
     """Whether a claimed intent has no live owner left.
 
-    ABANDONED (GR3-2) means the claimant pid is provably DEAD, or the claim is
-    age-stale while liveness is UNKNOWN (pid missing/unparseable, or the probe
-    raised). A claimant the probe just proved ALIVE is NEVER abandoned — age
-    alone must not let a second custody steal a live claim and double-settle;
-    the live owner settles or releases, and a genuinely wedged live claimant is
-    the fenced write's problem, not the watchdog's. A demonstrably dead
-    claimant is taken over immediately (waiting out ``CLAIM_STALE_SEC`` would
-    keep a worker slot marked ``reaping`` — skipped by assignment and by the
-    crash detector — for three minutes).
+    ABANDONED (GR3-2) means the claimant pid is provably DEAD, or is this process's own on
+    a claim this server generation did not make (a container's next server is PID 1
+    again), or the claim is age-stale while liveness is UNKNOWN (pid missing/unparseable,
+    or the probe raised). A claimant the probe just proved ALIVE is otherwise NEVER
+    abandoned: age alone must not let a second custody steal a live claim and
+    double-settle; a wedged live claimant is the fenced write's problem. A dead one is taken
+    over at once, or its worker slot stays ``reaping``, given no work, for ``CLAIM_STALE_SEC``.
     """
     if not isinstance(intent, dict) or intent.get("state") != INTENT_CLAIMED:
         return False
@@ -1222,6 +1220,8 @@ def claim_is_abandoned(intent: Dict[str, Any], *, now: Optional[float] = None) -
         pid = int(intent.get("claim_pid") or 0)
     except (TypeError, ValueError):
         pid = 0
+    if pid == os.getpid() and intent.get("claim_session") != current_custody_session_id():
+        return True  # this process names itself in every claim it makes, so it never made this one
     if pid > 0:
         try:
             from ouroboros.platform_layer import pid_is_alive
