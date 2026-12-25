@@ -61,57 +61,80 @@ def test_the_server_tunes_its_interpreter_at_start(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "DATA_DIR", tmp_path)
     monkeypatch.delenv("OUROBOROS_LAUNCH_INTENT", raising=False)
     monkeypatch.setattr(server, "verify_settings_integrity", serving)  # the first step past the process setup
+    asked = []
+    monkeypatch.setattr(server_entrypoint, "go_before_ordinary_work", lambda: asked.append(True))
     with pytest.raises(Serving):
         server.main()
     assert sys.getswitchinterval() == pytest.approx(0.001)
     assert gc.get_threshold() == (20_000, 7, 3), "the young generation's threshold rises with it, the older keep theirs"
-    assert threading.getprofile() is None, "a test's server stays an ordinary process, and so does this one"
+    assert asked == [True], "the last of the three: its place among the processes of a Mac (#6466)"
 
 
-_RISEN_SERVER = '''
+def test_every_thread_of_the_server_rises_as_it_begins_and_a_refusal_changes_nothing(monkeypatch, caplog):
+    """A plain thread, one whose class has its own ``run`` (the web server's pool) and an executor's rise once each and
+    do their work. A test's server never asks, and one the system refuses says so and starts as before."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ouroboros import platform_darwin_abi, server_entrypoint
+
+    class OwnRun(threading.Thread):
+        def run(self):
+            done.append("own run")
+
+    risen, done, begin = [], [], threading.Thread._bootstrap_inner
+    monkeypatch.setattr(threading.Thread, "_bootstrap_inner", begin)  # put back at the end
+    monkeypatch.setattr(platform_darwin_abi, "IS_DARWIN", True)
+    monkeypatch.setattr(platform_darwin_abi, "rise_before_ordinary_work", lambda: lambda: risen.append(threading.current_thread()))
+    monkeypatch.setenv("OUROBOROS_PYTEST_ACTIVE", "1")
+    server_entrypoint.go_before_ordinary_work()
+    assert threading.Thread._bootstrap_inner is begin, "a test's server"
+    monkeypatch.delenv("OUROBOROS_PYTEST_ACTIVE")
+    with monkeypatch.context() as refused:
+        refused.setattr(platform_darwin_abi, "rise_before_ordinary_work", lambda: None)
+        server_entrypoint.go_before_ordinary_work()
+    assert threading.Thread._bootstrap_inner is begin and "could not go before ordinary processes" in caplog.text
+    server_entrypoint.go_before_ordinary_work()
+    threads = [threading.Thread(target=done.append, args=("plain",)), OwnRun()]
+    for thread in threads:
+        thread.start()
+        thread.join(30)
+    with ThreadPoolExecutor(1) as pool:
+        assert pool.submit(done.append, "pool").result(30) is None
+    assert done == ["plain", "own run", "pool"] and len(risen) == 3
+
+
+_SERVER_IN_LITTLE = '''
 import concurrent.futures, os, subprocess, sys, threading, time
+if sys.argv[1] == "the app's": del os.environ["OUROBOROS_PYTEST_ACTIVE"]  # conftest marks every child of a test
+wanted = int(sys.argv[2])
 from ouroboros.server_entrypoint import go_before_ordinary_work
-if sys.argv[1] != "a test's": del os.environ["OUROBOROS_PYTEST_ACTIVE"]  # conftest marks every child of a test
-mark = (lambda *event: None) if sys.argv[1] == "profiled" else None
-if mark: threading.setprofile(mark)
 go_before_ordinary_work()
-seen = []
-first = threading.Thread(target=lambda: (seen.append(sys.getprofile()), time.sleep(60)), daemon=True)
-first.start()
+here, over = threading.Barrier(3), threading.Event()
+def stay():
+    here.wait(60)
+    over.wait(120)
+threading.Thread(target=stay, daemon=True).start()
 pool = concurrent.futures.ThreadPoolExecutor(1)
-pool.submit(time.sleep, 60)
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+pool.submit(stay)
+child = subprocess.Popen([sys.executable, "-S", "-c", "import time; print(flush=True); time.sleep(120)"], stdout=subprocess.PIPE)
+child.stdout.readline()
+here.wait(60)
 def classes(pid):
     rows = subprocess.run(["ps", "-M", "-o", "pri", "-p", str(pid)], capture_output=True, text=True).stdout.splitlines()[1:]
-    return sorted({int("".join(filter(str.isdigit, row.split()[-1]))) for row in rows if row.split()})
-for _ in range(50):  # a thread that holds a lock another waits for is lent a higher place for a moment
-    found = [classes(os.getpid()), classes(child.pid)]
-    if found in ([[37], [31]], [[31], [31]]): break
+    return sorted(int("".join(filter(str.isdigit, row.split()[-1]))) for row in rows if row.split())
+for _ in range(100):  # a thread just run, or lent a place by one that waits for it, stands elsewhere for a moment
+    found = (classes(os.getpid()), classes(child.pid))
+    if found == ([wanted] * 3, [31]): break
     time.sleep(0.1)
-child.kill(); child.wait()
-print(found, threading.getprofile() is mark, [entry is mark for entry in seen], flush=True)
-os._exit(0)
+child.kill(); child.wait(); over.set()
+print(*found, flush=True)
 '''
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the class is XNU's")
-@pytest.mark.parametrize(("server", "expected"), [
-    ("the app's", "[[37], [31]] False [True]"),  # before ordinary processes (31), behind windows (46)
-    ("a test's", "[[31], [31]] True [True]"),
-    ("profiled", "[[31], [31]] True [True]"),
-])
-def test_the_servers_threads_go_before_ordinary_processes_and_its_children_do_not(server, expected):
-    """All threads of a Mac's server rise, a pool's too, and a process it starts stays ordinary (#6466). A profiler
-    that was there first keeps its place, and a server a test starts stays ordinary."""
-    out = subprocess.run([sys.executable, "-c", _RISEN_SERVER, server], env={**os.environ, "PYTHONPATH": str(REPO)},
-                         capture_output=True, text=True, timeout=60)
-    assert out.stdout.strip() == expected, out.stderr
-
-
-def test_a_system_without_the_class_starts_as_before(monkeypatch):
-    from ouroboros import platform_darwin_abi, server_entrypoint
-
-    monkeypatch.delenv("OUROBOROS_PYTEST_ACTIVE", raising=False)
-    monkeypatch.setattr(platform_darwin_abi, "IS_DARWIN", False)
-    server_entrypoint.go_before_ordinary_work()
-    assert threading.getprofile() is None
+@pytest.mark.parametrize(("whose", "place"), [("the app's", 37), ("a test's", 31)])
+def test_a_macs_server_stands_before_ordinary_processes_and_its_children_do_not(whose, place):
+    """As the system itself places them: 31 is an ordinary process, a window's threads stand at 46 (#6466)."""
+    out = subprocess.run([sys.executable, "-c", _SERVER_IN_LITTLE, whose, str(place)],
+                         env={**os.environ, "PYTHONPATH": str(REPO)}, capture_output=True, text=True, timeout=180)
+    assert out.stdout.strip() == f"{[place] * 3} [31]", (out.stdout, out.stderr)

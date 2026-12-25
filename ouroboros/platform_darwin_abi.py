@@ -86,19 +86,19 @@ def rise_before_ordinary_work():
 
     XNU holds all threads of a process without an application's role to the ordinary class, whatever class they ask
     for; the role, which a process may take for itself, lifts that ceiling. The thread asks first, so that no window's
-    class it already had is let through. A child has neither the role nor the class.
+    class it already had is let through. A child process has no such role and stays ordinary.
     """
     if not IS_DARWIN:
         return None
-    import ctypes
-
     try:
+        import ctypes
+
         library = ctypes.CDLL(None)
+        take_role = library.task_policy_set
         rise = functools.partial(library.pthread_set_qos_class_self_np, _QOS_CLASS_USER_INITIATED, 0)
-        role = ctypes.c_int(_TASK_DEFAULT_APPLICATION)
-        task = ctypes.c_uint.in_dll(library, "mach_task_self_")
-        refused = rise() or library.task_policy_set(task, _TASK_CATEGORY_POLICY, ctypes.byref(role), 1)
-    except (AttributeError, ValueError):  # a system without one of these names
+        task, role = ctypes.c_uint.in_dll(library, "mach_task_self_"), ctypes.c_int(_TASK_DEFAULT_APPLICATION)
+        refused = rise() or take_role(task, _TASK_CATEGORY_POLICY, ctypes.byref(role), 1)
+    except Exception:
         return None
     return None if refused else rise
 

@@ -516,30 +516,28 @@ def tune_server_process() -> None:
 
 def go_before_ordinary_work() -> None:
     """On a Mac the server's threads go before ordinary processes, whoever started them (tests, builds, file walks, other
-    agents), and behind the windows of other applications (#6466). On 25 Dec 2026 eighteen cores with a load of 121 to
-    273 gave the supervisor's loop 21 s of processor time in 2,408 s, and messages waited up to 40 minutes; beside a load
-    of 30 a server in little now gets 0.96 of a core instead of 0.65, its loop half as late. All threads rise, not a
-    chosen few: they share one interpreter, and one that waits for the lock is as late as the ordinary thread that holds
-    it. ``threading`` runs a profile function in each new thread before the thread's own first line; ours takes itself
-    out and raises that thread (one started before this call or by C code stays ordinary; a profiler that is there
-    already keeps its place). Workers, helpers, tools and the tests they start are processes of their own and stay
-    ordinary. Under pytest nothing rises: a test's server must not go before the app a person uses. No setting."""
-    if os.environ.get("OUROBOROS_PYTEST_ACTIVE") == "1" or threading.getprofile() is not None:
+    agents), and behind the windows of other applications (#6466). All of them rise, not a chosen few: they share one
+    interpreter, and one that waits for the lock is as late as the ordinary thread that holds it. Each Python thread
+    started from here on rises as it begins; one started before, or by C code, stays ordinary. Workers, helpers, tools
+    and the tests they start are processes of their own and stay ordinary, and so does a server that a test starts: it
+    must not go before the app a person uses. No setting."""
+    if os.environ.get("OUROBOROS_PYTEST_ACTIVE") == "1":
         return
     from ouroboros import platform_darwin_abi
 
-    rise = platform_darwin_abi.rise_before_ordinary_work()
-    if rise is None:
+    begin = getattr(threading.Thread, "_bootstrap_inner", None)  # every thread's, also one whose class has its own run
+    rise = begin and platform_darwin_abi.rise_before_ordinary_work()
+    if not rise:
         if platform_darwin_abi.IS_DARWIN:
             log.warning("The server could not go before ordinary processes; it waits for the processor as they do")
         return
 
-    def first_step(*_event) -> None:
-        sys.setprofile(None)
+    def begin_risen(thread) -> None:
         rise()
+        begin(thread)
 
-    threading.setprofile(first_step)
-    log.info("Server threads go before ordinary processes")
+    threading.Thread._bootstrap_inner = begin_risen
+    log.info("The server goes before ordinary processes")
 
 
 def shorten_switch_interval() -> None:
