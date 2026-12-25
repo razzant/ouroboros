@@ -1311,6 +1311,35 @@ def test_an_unasked_body_leaves_the_next_sends_rows_their_room(tmp_path, case):
             assert 0 < _shown_chars(_view_json(content)) < _shown_chars(_view_json(filled[cid]))
 
 
+@pytest.mark.parametrize("case", ["log", "page", "beside-chosen"])
+def test_a_result_gives_up_nothing_for_rows_no_cut_can_make_room_for(tmp_path, case):
+    """More is needed for the next send's rows than every body this batch may cut would leave. That send is refused
+    either way and older words pay for it, so the fresh, unread result stays as a caller that prices nothing shows it."""
+    reserve, content = 2_000, _scene(lines=60)
+
+    def rows():
+        fresh = _page("fresh", content)[1] if case == "page" else _row("fresh", "run_command", content, args={"cmd": ["x"]})
+        chosen = _row("chosen", "read_file", "chosen line\n" * 900, args={"path": "m.py", "max_lines": 900})
+        return [chosen, fresh] if case == "beside-chosen" else [fresh]
+
+    earlier, probe = [{"role": "user", "content": "x" * 200_000}], []
+    _deliver(_page_ctx(tmp_path, "probe"), rows(), measured_fit(reserve=reserve, calls=probe), list(earlier))
+    whole = probe[0]["estimated_input_tokens"]
+    size = whole - measured_fit()([*earlier], [])["estimated_input_tokens"]
+
+    def shown(name, tail):
+        messages, trace = _deliver(_page_ctx(tmp_path, name), rows(),
+                                   measured_fit(window=whole + reserve + 100, reserve=reserve, tail=tail), list(earlier))
+        return messages[-1]["content"], trace
+
+    plain, _trace = shown("unpriced", None)
+    kept, trace = shown("priced", 2 * size)
+    assert "RESULT_VIEW_JSON=" not in plain and kept == plain
+    assert trace["tool_result_delivery"][0]["status"] == "minimum_view_unfit", "the refusal ahead is on the receipt"
+    cut, _trace = shown("cut", size // 8)  # where a cut does make the room, it is made
+    assert "RESULT_VIEW_JSON=" in cut
+
+
 @pytest.mark.parametrize("case", ["small", "within-share", "chosen", "chosen-and-tiny", "unknown-window"])
 def test_a_batch_that_cannot_fill_the_window_asks_for_no_price(tmp_path, case):
     """That price measures the whole request again and reads the task, wallet, settings and room stores. A small result

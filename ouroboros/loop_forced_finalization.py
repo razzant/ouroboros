@@ -569,7 +569,7 @@ def _deliver_forced_late_results(ctx: _RoundLimitContext, llm_trace: Dict[str, A
         from ouroboros.late_tool_results import deliver_late_results
         from ouroboros.native_task_wait import deliver_owed
 
-        return deliver_owed(ctx) | deliver_late_results(ctx.messages, tools_ctx, llm_trace, ctx.drive_logs,
+        return deliver_owed(ctx, last=True) | deliver_late_results(ctx.messages, tools_ctx, llm_trace, ctx.drive_logs,
                                                         _loop()._append_or_merge_user_message)
     return False
 

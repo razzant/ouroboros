@@ -27,11 +27,10 @@ Two policies share the machinery:
     unasked page of a successful file read (its producer's typed ``read_view``)
     that the eighth cut may take the room a known window still holds beside
     every settled form and the rows the caller's next send adds (priced by the
-    measurement's ``send_tail``). Any other unasked body leaves those rows their
-    room too, or that send is refused. A caller or route that prices none keeps
-    the eighth. A host-store read, a read of an exact source still awaited or an inline terminal keeps the
-    batch on its original share and envelopes: a larger minimum could credit that answer or source as read before
-    a send. Other cut file pages warn up front.
+    measurement's ``send_tail``). Any other unasked body of a crowded batch leaves those rows their room too, where a cut
+    can make it. A caller or route that prices none keeps the eighth. A host-store read, a read of an exact source still
+    awaited or an inline terminal keeps the batch on its original share and envelopes: a larger minimum could credit that
+    answer or source as read before a send. Other cut file pages warn up front.
 """
 
 from __future__ import annotations
@@ -353,8 +352,8 @@ def _body_delta(before: Mapping[str, Any], after: Mapping[str, Any], *,
 
 
 def _send_tail(measurement: Dict[str, Any]) -> Optional[int]:
-    """The rows the caller's next send adds after this measured candidate (Main: its seal, facts and clock rows),
-    priced once per candidate by the measurement's ``send_tail``; None where the caller or its route prices none."""
+    """The rows the caller's next send adds after this measured candidate (Main: its seal, facts, changed works and clock
+    rows), priced once per candidate by the measurement's ``send_tail``; None where the caller or its route prices none."""
     if "send_tail_tokens" not in measurement:
         price = measurement.get("send_tail")
         quote = price() if callable(price) else None
@@ -803,9 +802,8 @@ def _measured_frame(
         return measure(candidate)
 
     ordinary = {i for i in range(count) if requests[i] is None and i not in pages} if can_quote and pages else set()
-    # Where no page may grow, the next send's rows count against the window alone, and only if unasked bodies could hold
-    # their room: a cut can shorten one, and the batch, its share at most, outweighs the room it leaves. A price asks
-    # for another measurement of the whole request and several store reads: no small result with room to spare pays it.
+    # Where no page may grow, the next send's rows count against the window alone, and only for a batch that takes more
+    # than half of its room: a price measures the whole request again and reads several stores.
     taken = delta(minimum, whole) if wants else min(delta(minimum, whole), unsolicited_allowance)
     crowded = (can_quote and not pages and taken > room - taken
                and any(body_chars[i] for i in range(count) if requests[i] is None))
@@ -904,6 +902,8 @@ def _measured_frame(
             over = physical if low_input_only or not body else total - boundary
             if (rollback or price_batch and over <= 0 and body <= unsolicited_allowance
                     and not any(shown[i][1] for i in deferred)) and (tail := _send_tail(fit)) is not None:
+                if physical + tail > 0 and _tokens(empty) + reserve + (_send_tail(empty) or 0) > capacity:
+                    tail = 0  # even emptied, this batch leaves those rows no room: a cut would only lose its text
                 physical += tail
                 body = max(0, _body_delta(empty, fit, density=fit["send_density"])) if pages else body
                 if not rollback:

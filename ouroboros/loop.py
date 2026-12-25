@@ -716,9 +716,9 @@ def _record_transcript_prefix(ctx, messages, round_idx, accumulated_usage,
 
 def _measure_tool_result_batch(ctx, messages, schemas, *, round_id, next_send=None, trial_money=None):
     """Measure on the adopted route, including a same-round fallback or rebind. For Main's own batch or a woken wait's
-    result (``next_send``: its round) ``send_tail`` prices, when asked, the rows the next send adds after ``messages``;
-    not on GigaChat, whose adapter re-encodes each result's text (``llm_gigachat._gigachat_function_result``) where
-    this canonical count does not follow it."""
+    result (``next_send``: the round before that send) ``send_tail`` prices, when asked, the rows the send adds after
+    ``messages``; not on GigaChat, whose adapter re-encodes each result's text
+    (``llm_gigachat._gigachat_function_result``) where this canonical count does not follow it."""
     plan = getattr(ctx, "context_fit_plan", None)
     fit = _measure_main_context_view(
         plan, messages, schemas, getattr(ctx, "active_context_mode", "max"),
@@ -754,9 +754,13 @@ def _next_send_tail(limit: _RoundLimitContext, messages: list, measured: int, tr
                                    "round_idx": limit.round_idx + 1, "refused_density": None,
                                    "fallback_trial": None, "unsent_max": None, "_pending_trace_calls": pending_calls,
                                    "_batch_money_usage": trial_money if trial_money is not None else {}})
-        rows = list(messages)
-        maybe_append_roster_note(copy.copy(slot), rows, limit.drive_root)  # on a copy: a priced change is not a told one
-        sent = _measure_trial_candidate(trial, rows)
+        memo = trial._batch_money_usage  # this batch's own: one look at the running works prices all its candidates
+        if "_works_row" not in memo:
+            rows = list(messages)
+            if not isinstance(getattr(slot, "_pending_compaction", None), dict):  # a fold holds that row back one round
+                maybe_append_roster_note(copy.copy(slot), rows, limit.drive_root)  # a copy: priced is not told
+            memo["_works_row"] = rows[len(messages):]
+        sent = _measure_trial_candidate(trial, [*messages, *memo["_works_row"]])
         if sent is None:
             return None
         cost = sent.measurement

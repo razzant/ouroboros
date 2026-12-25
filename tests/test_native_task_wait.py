@@ -521,9 +521,11 @@ def test_a_huge_result_is_cut_over_its_canonical_source_which_outlives_the_drive
     assert result.text.count("retained original Ω") == 2000 and "a later, different record" not in result.text
 
 
-def test_a_huge_result_leaves_the_request_that_carries_it_room_for_its_own_rows(tmp_path):
+@pytest.mark.parametrize("last", [False, True], ids=["ordinary", "forced"])
+def test_a_huge_result_leaves_the_request_that_carries_it_room_for_its_own_rows(tmp_path, monkeypatch, last):
     """The owed result joins the request about to go out, whose facts and clock rows follow it. Cut to the window's
-    last tokens, it got that very request refused by its size."""
+    last tokens, it got that very request refused by its size. A forced last request adds none of those rows and
+    nothing after it can read what a cut left out: there the result keeps all the room there is."""
     from dataclasses import replace
 
     from ouroboros import loop
@@ -539,11 +541,20 @@ def test_a_huge_result_leaves_the_request_that_carries_it_room_for_its_own_rows(
     limit = _RoundLimitContext(messages, SimpleNamespace(), ctx.context_fit_plan.model, "high", 1, tmp_path / "logs",
                                "parent", 2, None, {"execution_id": "e"}, "task", False, None, drive_root=tmp_path,
                                tools=SimpleNamespace(_ctx=ctx), llm_trace={"tool_calls": []}, tool_schemas=[])
-    assert deliver_owed(limit) and "RESULT_VIEW_JSON=" in _notices(messages)[0]
+    price, rounds = loop._next_send_tail, []
+    monkeypatch.setattr(loop, "_next_send_tail", lambda before, *a, **kw: rounds.append(before.round_idx) or price(before, *a, **kw))
+    if last:
+        from ouroboros.loop_forced_finalization import _deliver_forced_late_results
+
+        assert _deliver_forced_late_results(limit, limit.llm_trace)
+    else:
+        assert deliver_owed(limit)
+    assert "RESULT_VIEW_JSON=" in _notices(messages)[0]
+    assert set(rounds) == (set() if last else {1}), "the priced round is the one about to go out"
     fit = loop._measure_tool_result_batch(ctx, messages, [], round_id="e:round:2")
     left = fit["capacity_total_tokens"] - fit["response_reserve_tokens"] - fit["estimated_input_tokens"]
-    rows, _density = loop._next_send_tail(limit, list(messages), fit["estimated_input_tokens"])
-    assert 0 < rows <= left < 2 * rows
+    rows, _density = price(replace(limit, round_idx=1), list(messages), fit["estimated_input_tokens"])
+    assert (0 <= left < rows) if last else (0 < rows <= left < 2 * rows)
 
 
 def test_stop_ends_a_faulted_delivery_hold_and_keeps_the_duty_unsent(tmp_path, monkeypatch):
