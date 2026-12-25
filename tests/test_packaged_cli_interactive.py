@@ -108,6 +108,10 @@ def test_packaged_inner_keeps_caller_distinct_from_managed_repo(tmp_path, monkey
     monkeypatch.setattr(packaged_cli.subprocess, "run", inner)
     assert packaged_cli._run_inner_cli(runtime, []) == 0
     assert signal.getsignal(signal.SIGINT) is old_sigint
+    monkeypatch.setattr(packaged_cli.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=-signal.SIGINT))
+    with pytest.raises(KeyboardInterrupt):  # Ctrl+C while the session waited for the server: no exit code of its own
+        packaged_cli._run_inner_cli(runtime, [])
+    assert signal.getsignal(signal.SIGINT) is old_sigint
 
 
 @pytest.mark.parametrize("interactive, rooted_windows", [
