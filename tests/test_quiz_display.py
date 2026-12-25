@@ -266,7 +266,7 @@ def test_send_quiz_accepts_a_long_question_through_the_shared_validator(monkeypa
         options=[{"label": "L" * 121}, {"label": "No"}],
         assumption="continuing", task_id="task-quiz",
     )
-    assert not ok and "at most 120 characters" in error
+    assert not ok and "a button holds at most 120" in error
 
 
 def test_send_quiz_refuses_invalid_payload_and_missing_ids(monkeypatch, tmp_path):

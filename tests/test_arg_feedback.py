@@ -125,18 +125,18 @@ def test_one_refusal_of_a_question_names_every_fault_of_the_call(tmp_path):
     assert refused.text.endswith("The quiz was not sent.") and ctx.event_queue.empty()
 
 
-def test_options_sent_as_their_json_text_are_read_and_the_answer_says_so(tmp_path):
+@pytest.mark.parametrize("as_text", [True, False])
+def test_options_sent_as_their_json_text_are_read_and_the_answer_says_so(tmp_path, as_text):
     """The list's own JSON text has one meaning, and so has a detail under the name "description"; prose is no list."""
     registry, ctx = _registry(tmp_path)
     ask = {"question": "Which theme?", "assumption": "Light meanwhile"}
-    rows = [{"label": "Light", "description": "Easier to read by day.", "recommended": True}, {"label": "Dark"}]
-    for options, told in ((json.dumps(rows), True), (rows, False)):
-        sent = registry.execute_result("escalate", {**ask, "options": options})
-        assert sent.status == "ok" and ("options came as text" in sent.text) is told
-        assert ctx.event_queue.get_nowait()["options"] == [
-            {"label": "Light", "detail": "Easier to read by day.", "recommended": True}, {"label": "Dark"}]
     refused = registry.execute_result("escalate", {**ask, "options": "light or dark"})
     assert refused.code == "TOOL_ARG_ERROR" and "options is str, not a list" in refused.text
+    rows = [{"label": "Light", "description": "Easier to read by day.", "recommended": True}, {"label": "Dark"}]
+    sent = registry.execute_result("escalate", {**ask, "options": json.dumps(rows) if as_text else rows})
+    assert sent.status == "ok" and ("options came as text" in sent.text) is as_text
+    assert ctx.event_queue.get_nowait()["options"] == [
+        {"label": "Light", "detail": "Easier to read by day.", "recommended": True}, {"label": "Dark"}]
 
 
 def test_the_lead_of_escalate_names_the_fields_a_first_call_needs():
