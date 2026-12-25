@@ -18,7 +18,7 @@ import subprocess
 import threading  # noqa: F401
 import time
 import uuid
-from typing import Dict, List  # noqa: F401
+from typing import Any, Dict, List  # noqa: F401
 
 from ouroboros.owner_pause import OwnerPauseRefused
 from ouroboros.store import StoreError
@@ -37,7 +37,8 @@ from ouroboros.runtime_mode_policy import (
 from ouroboros.tools.commit_gate import _invalidate_advisory
 from ouroboros.shell_parse import POSIX_SHELL_HEADS, is_absolute_path_text, recover_stringified_argv  # noqa: F401
 from ouroboros.shell_parse import inline_operand_start
-from ouroboros.tools.tool_result import _publish_process_result
+from ouroboros.previous_versions import changed_by_command, keep_before_command
+from ouroboros.tools.tool_result import _publish_process_result, append_published_text
 from ouroboros.tools.verify import check_exit_masking  # noqa: F401 -- ONE exit-masking sensor shared with verify_and_record (pinned here); its disclosure lives in shell_audit
 from ouroboros.tools.registry import (
     ToolContext,
@@ -166,15 +167,6 @@ _SHELL_INTERPRETERS = POSIX_SHELL_HEADS | frozenset({"fish", "cmd", "cmd.exe", "
 _ENV_REF_PATTERN = re.compile(r'\$(?:\{[A-Z][A-Z0-9_]*\}|[A-Z][A-Z0-9_]*)')
 
 
-# Portable grep fix: GNU basic-regex "\|" fails on BSD grep in argv mode.
-_GREP_TOOLS = frozenset(("grep", "egrep", "fgrep"))
-_GREP_REGEX_MODE_FLAGS = frozenset((
-    "-E", "--extended-regexp",
-    "-P", "--perl-regexp",
-    "-F", "--fixed-strings",
-    "-G", "--basic-regexp",
-))
-_GREP_BACKSLASH_PIPE_PATTERN = re.compile(r'\\\|')
 _NO_MATCH_EXIT_TOOLS = frozenset(("grep", "egrep", "fgrep", "rg", "ag", "ack"))
 
 
@@ -187,55 +179,13 @@ def _is_search_no_match(res: subprocess.CompletedProcess) -> bool:
     )
 
 
-def _grep_has_explicit_regex_mode(cmd: List[str]) -> bool:
-    """Return whether grep argv already chooses regex/string flavor."""
-    if not cmd:
-        return False
-    tool = pathlib.Path(cmd[0]).name.lower()
-    if tool in ("egrep", "fgrep"):
-        return True
-    for arg in cmd[1:]:
-        if not isinstance(arg, str):
-            continue
-        if arg in _GREP_REGEX_MODE_FLAGS:
-            return True
-        if arg.startswith("--"):
-            continue
-        # Short options may be clustered, e.g. `grep -rnE pattern path`.
-        if arg.startswith("-") and any(flag in arg[1:] for flag in ("E", "P", "F", "G")):
-            return True
-    return False
-
-
-def _maybe_autocorrect_grep_backslash_pipe(cmd: List[str]) -> tuple[List[str], str]:
-    if not cmd or pathlib.Path(cmd[0]).name.lower() not in _GREP_TOOLS:
-        return cmd, ""
-    if _grep_has_explicit_regex_mode(cmd):
-        return cmd, ""
-    corrected = list(cmd)
-    changed_args: list[str] = []
-    for idx, arg in enumerate(corrected[1:], start=1):
-        if isinstance(arg, str) and _GREP_BACKSLASH_PIPE_PATTERN.search(arg):
-            corrected[idx] = _GREP_BACKSLASH_PIPE_PATTERN.sub("|", arg)
-            changed_args.append(arg)
-    if not changed_args:
-        return cmd, ""
-    corrected.insert(1, "-E")
-    return corrected, (
-        "⚠️ SHELL_REGEX_AUTO_CORRECTED: converted grep backslash-escaped "
-        "alternation (\\|) to extended regex mode (`grep -E`) and rewrote "
-        f"{changed_args!r} to use `|`.\n"
-    )
-
-
 def _literal_argv_notes(cmd: List[str]) -> str:
     """Disclosure notes for shell-syntax-looking bytes in direct argv (#447 A5).
 
     A commit message naming ``$HOME``, an awk ``|`` field separator, a ``2>/dev/null`` element — run_command
     starts no shell for direct argv, so these are ordinary arguments carrying no authority question. They used
-    to be REFUSED as errors, blocking commands that would have worked; the in-file autocorrect precedent applies
-    instead: run the command and DISCLOSE what was passed, so a genuinely mistaken spelling still explains its
-    own cryptic program error. The operand of an explicit ``cmd /c|/k`` or PowerShell ``-c|-Command`` is that
+    to be REFUSED as errors, blocking commands that would have worked. The command runs as given and its result
+    says what was passed, so a genuinely mistaken spelling still explains its own cryptic program error. The operand of an explicit ``cmd /c|/k`` or PowerShell ``-c|-Command`` is that
     interpreter's own command text, not an argument (#927); an argv element gets one note, its first category's.
     """
     def _note(subject: str, remedy: str) -> str:
@@ -269,9 +219,17 @@ def _literal_argv_notes(cmd: List[str]) -> str:
 from ouroboros.tools.shell_effects import _pre_spawn_refusal  # the leaf owns it; the process leaf refuses through it too
 
 
-def _run_shell_impl(
+def _run_shell_impl(ctx: ToolContext, cmd, **kwargs) -> str:
+    """One command. However it ended, its result names what was kept of the documents it changed."""
+    kept: List[Dict[str, Any]] = []
+    result = _run_one_command(ctx, cmd, kept, **kwargs)
+    return append_published_text(ctx, result, "".join(f"\n{line}" for line in changed_by_command(kept)))
+
+
+def _run_one_command(
     ctx: ToolContext,
     cmd,
+    kept: List[Dict[str, Any]],
     cwd: str = "",
     outputs: List[str] | None = None,
     scratch: List[str] | None = None,
@@ -334,9 +292,7 @@ def _run_shell_impl(
             'be executed directly via subprocess. '
             'Use ["sh", "-c", "your command"] if you need shell builtins.')
 
-    cmd, autocorrect_note = _maybe_autocorrect_grep_backslash_pipe(cmd)
-    regex_autocorrected = bool(autocorrect_note)
-    autocorrect_note += _literal_argv_notes(cmd)
+    launch_note = _literal_argv_notes(cmd)
 
     try:
         binding = _resolved_binding or build_resolved_resource_binding(
@@ -367,7 +323,7 @@ def _run_shell_impl(
             _room = None
         if _room is not None and pathlib.Path(work_dir).resolve(strict=False) == _room:
             ctx._room_cwd_noted = True
-            autocorrect_note += (
+            launch_note += (
                 f"[project-room cwd: this command ran in {_room} (the room's folder). "
                 'The Ouroboros system repo needs an explicit cwd.]\n\n'
             )
@@ -400,6 +356,7 @@ def _run_shell_impl(
     tool = kwargs.get("_tool") or "run_command"  # run_script reaches this check through its own command
     if refusal := command_start_refusal(ctx, tool, _timeout_override):  # last, beside the dispatch
         return _pre_spawn_refusal(ctx, refusal, tool=tool)
+    kept += keep_before_command(ctx, before_outputs, repo_root, baseline_problem)
     # Two clocks (D2-1): EPOCH feeds the st_mtime audit; MONOTONIC feeds durations.
     _command_start_epoch = time.time()
     _command_start_ts = time.monotonic()
@@ -427,15 +384,15 @@ def _run_shell_impl(
             executor_note = "\n\nEXECUTOR_TRACE:\n" + json.dumps(res.backend_trace, ensure_ascii=False, indent=2)
         if res.returncode != 0:
             if _is_search_no_match(res):
-                text = autocorrect_note + (f"{_describe_returncode(res.returncode, cwd=work_dir, binding=binding)} (no matches)\n"
+                text = launch_note + (f"{_describe_returncode(res.returncode, cwd=work_dir, binding=binding)} (no matches)\n"
                                            f"{_format_process_output(res.stdout or '', '')}{executor_note}")
-                return _publish_process_result(ctx, "SHELL_NO_MATCH", text, exit_code=res.returncode, shell_regex_auto_corrected=regex_autocorrected, meta=process_meta)
+                return _publish_process_result(ctx, "SHELL_NO_MATCH", text, exit_code=res.returncode, meta=process_meta)
             # The failure stays the failure; a declared output it demonstrably created or changed is its partial result.
             artifact_note, _, artifact_registered = _register_process_outputs(
                 ctx, outputs, pathlib.Path(work_dir), cwd_root=cwd_root, changed_paths=set(_status_snapshot(repo_root) or []),
                 before_outputs=before_outputs, binding=binding, output_context=output_context, changed_only=True)
-            text = autocorrect_note + f"⚠️ SHELL_EXIT_ERROR: command exited with {_describe_returncode(res.returncode, cwd=work_dir, binding=binding, lived_ms=_lived_ms, resolved_runtime=_active_resolved_runtime(ctx), memory_oom=getattr(res, 'memory_oom', None))}.\n\n{_format_process_output(res.stdout or '', res.stderr or '')}{artifact_note}{executor_note}"
-            return _publish_process_result(ctx, "SHELL_EXIT_ERROR", text, exit_code=res.returncode, artifact_registered=artifact_registered, shell_regex_auto_corrected=regex_autocorrected, meta=process_meta)
+            text = launch_note + f"⚠️ SHELL_EXIT_ERROR: command exited with {_describe_returncode(res.returncode, cwd=work_dir, binding=binding, lived_ms=_lived_ms, resolved_runtime=_active_resolved_runtime(ctx), memory_oom=getattr(res, 'memory_oom', None))}.\n\n{_format_process_output(res.stdout or '', res.stderr or '')}{artifact_note}{executor_note}"
+            return _publish_process_result(ctx, "SHELL_EXIT_ERROR", text, exit_code=res.returncode, artifact_registered=artifact_registered, meta=process_meta)
         after_changed = _status_snapshot(repo_root)
         if after_changed != before_changed:
             # This resolved cwd may be outside the live-repo dispatcher snapshot.
@@ -457,7 +414,7 @@ def _run_shell_impl(
             # reach the spawn-error handler and overwrite its measured facts.
             undeclared_user_outputs, audit_error = [], type(exc).__name__
         undeclared_note = undeclared_outputs_note(undeclared_user_outputs)
-        registration: Dict[str, bool] = {}  # ``captured_as_found``, read by the finish door (Q10)
+        registration: dict = {}  # ``captured_as_found``, read by the finish door (Q10), and ``outputs_saved``
         artifact_note, artifact_failed, artifact_registered = _register_process_outputs(
             ctx,
             outputs,
@@ -470,7 +427,8 @@ def _run_shell_impl(
             facts=registration,
         )
         if after_changed != before_changed:  # its repository lists other paths as changed: not a registration only
-            registration.clear()
+            registration.pop("captured_as_found", None)
+        process_meta = {**process_meta, **registration}  # a call that failed to save one output tells which it saved
         artifact_note += f"\n- output baseline unavailable before the run ({baseline_problem}): a registered output may predate it" if baseline_problem and artifact_note else ""
         audit_note = ""
         if cwd_root == "user_files" and not outputs and not undeclared_note:  # one note about one fact
@@ -501,21 +459,20 @@ def _run_shell_impl(
             )
         if artifact_failed:
             text = (
-                autocorrect_note
+                launch_note
                 + "⚠️ ARTIFACT_OUTPUT_ERROR: command succeeded but declared output registration failed. "
                 + f"{_describe_returncode(0, cwd=work_dir, binding=binding)}\n"
                 + f"{_format_process_output(res.stdout or '', res.stderr or '')}"
                 + artifact_note
                 + executor_note
             )
-            result = _masked_green_disclosure(ctx, _publish_process_result(ctx, "ARTIFACT_OUTPUT_ERROR", text, exit_code=0, shell_regex_auto_corrected=regex_autocorrected, meta=process_meta), cmd)
+            result = _masked_green_disclosure(ctx, _publish_process_result(ctx, "ARTIFACT_OUTPUT_ERROR", text, exit_code=0, artifact_registered=artifact_registered, meta=process_meta), cmd)
             return _disclose_output_audit_failure(ctx, result, audit_error)
-        text = autocorrect_note + f"{_describe_returncode(0, cwd=work_dir, binding=binding)}\n{_format_process_output(res.stdout or '', res.stderr or '')}{artifact_note}{audit_note}{scratch_note}{executor_note}"
+        text = launch_note + f"{_describe_returncode(0, cwd=work_dir, binding=binding)}\n{_format_process_output(res.stdout or '', res.stderr or '')}{artifact_note}{audit_note}{scratch_note}{executor_note}"
         text += f"\n\n{undeclared_note}" if undeclared_note else ""  # after its output and other notes: a cut view keeps a result's tail
-        code = "ARTIFACT_OUTPUT_UNDECLARED" if undeclared_note else "SHELL_REGEX_AUTO_CORRECTED" if regex_autocorrected else "OK"
+        code = "ARTIFACT_OUTPUT_UNDECLARED" if undeclared_note else "OK"
         published = _publish_process_result(
             ctx, code, text, exit_code=0, artifact_registered=bool(artifact_registered and not artifact_failed),
-            shell_regex_auto_corrected=regex_autocorrected,
             meta={**process_meta, **undeclared_outputs_meta(undeclared_user_outputs), **registration})
         result = _masked_green_disclosure(ctx, published, cmd)
         return _disclose_output_audit_failure(ctx, result, audit_error)
@@ -761,7 +718,7 @@ def get_tools() -> List[ToolEntry]:
 	                    "type": "array",
 	                    "items": {"type": "string"},
 	                    "default": [],
-	                    "description": "Capture outputs=['report.txt'] in the task artifact_store. Success captures eligible paths even unchanged. Failure captures only files the run created or changed. Outside Cyber Pro system_repo files require uncommitted changes. The store is created lazily. Do not move files to an assumed store path. A refused location prevents launch. Only outputs accept relative '../', resolved like absolute paths. cwd and file-tool rules still apply.",
+	                    "description": "Capture outputs=['report.txt'] in the task artifact_store. Success captures eligible paths even unchanged. Failure captures only files the run created or changed. Outside Cyber Pro system_repo files require uncommitted changes. What a file outside the run's Git project held before is kept. Do not move files to an assumed store path. A refused location prevents launch. Only outputs accept relative '../', resolved like absolute paths. cwd and file-tool rules still apply.",
 	                },
 	                "scratch": {
 	                    "type": "array",

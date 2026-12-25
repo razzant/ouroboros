@@ -882,6 +882,32 @@ def test_actual_profile_catalogs_carry_every_tool_lead_whole(tmp_path, profile):
     assert over == {}, f"{profile}: leads clipped by the custom description bound (chars over): {over}"
 
 
+#: Built-ins too large for OpenAI's custom description, whose longest field texts reach that route only through the notice
+#: that names them. A tool joins the list only together with the fact that needed the room, named in the commit; it never
+#: joins unnoticed, and one whose texts were rewritten to fit leaves it.
+_FIELD_TEXTS_LEFT_OUT = frozenset({
+    "chronicle_write", "commit_reviewed", "delegate_start", "delegate_wait", "escalate", "get_task_result",
+    "github_read", "github_write", "knowledge_write", "manage_schedules", "memory_read", "plan_task", "query_data",
+    "review_change", "schedule_followup", "schedule_subagent", "start_task", "verify_and_record",
+})
+
+
+@pytest.mark.parametrize("profile", sorted(_ACTUAL_PROFILES))
+def test_a_tool_that_reaches_the_narrowest_route_whole_never_outgrows_it(tmp_path, profile):
+    from ouroboros.tools.registry import ToolRegistry
+
+    registry = ToolRegistry(repo_dir=pathlib.Path(__file__).resolve().parents[1], drive_root=tmp_path)
+    registry._ctx.task_constraint = _ACTUAL_PROFILES[profile]
+    schemas = [tool for tool in registry.schemas() if tool["function"]["name"] in registry._entries]
+    catalog = project_function_tools_to_openai_custom(schemas)
+    left_out = {entry.name for entry in catalog.schemas if entry.omitted_fields_json}
+    assert left_out <= _FIELD_TEXTS_LEFT_OUT, (
+        f"no longer arrives whole on that route: {sorted(left_out - _FIELD_TEXTS_LEFT_OUT)}. Say a thing once instead of "
+        "twice, or list the tool with the fact that needed the room")
+    if profile == "full":
+        assert left_out == _FIELD_TEXTS_LEFT_OUT & {tool["function"]["name"] for tool in schemas}, "whole now: shorten the list"
+
+
 @pytest.mark.parametrize("name", ["knowledge_read", "knowledge_write"])
 def test_knowledge_tools_project_whole_where_parameter_prose_does_not_arrive(name):
     """Even when a field description needs a separate read, every mode stays in the unclipped lead."""
@@ -911,7 +937,7 @@ _DELEGATION_LEAD_WORDS = {
                           "sessions/Continue may carry whole eligible linked rows",
                           "Shared: inherited_attachment_paths=[] skips opening copies",
                           "First session start: persistent=owner's verbatim opt-in",
-                          "access='readonly'", "prefix write", "continue_from", "subagent_id", "input_files", "[staged]",
+                          "access='readonly'", "prefix write", "input_files", "[staged]", "worktree root, never a subfolder",
                           "message any task in-tree", "interim reports", "when to stop"],
     "delegate_start": ["knowledge_notes", "knowledge_read", "whole", "declared", "reselect",
                        "retry_of without selectors", "look up or replay the saved request and receipt",

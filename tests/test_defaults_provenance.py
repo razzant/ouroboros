@@ -105,16 +105,33 @@ def test_an_explicit_route_without_access_stays_unavailable_not_rerouted(install
         assert model_has_credentials("google/gemini-3.8-flash") is False
 
 
-@pytest.mark.parametrize("dotted, direct", [("4.6", "4-6"), ("5.5", "5-5")])
+@pytest.mark.parametrize("dotted, direct", [("claude-opus-4.6", "claude-opus-4-6"), ("claude-opus-5.5", "claude-opus-5-5"),
+                                            ("claude-sonnet-5.5", "claude-sonnet-5-5"),
+                                            ("claude-haiku-4.5", "claude-haiku-4-5")])
 def test_spelling_migration_onto_the_exclusive_provider_is_not_a_generation_replacement(install, dotted, direct):
     from ouroboros.llm import LLMClient
 
-    _write(install, {"ANTHROPIC_API_KEY": "k", "OUROBOROS_MODEL": f"anthropic/claude-opus-{dotted}"})
-    assert _task_start().settings["OUROBOROS_MODEL"] == f"anthropic::claude-opus-{direct}"
-    assert LLMClient()._resolve_remote_target(f"anthropic::claude-opus-{dotted}")["resolved_model"] == (
-        f"claude-opus-{direct}")
-    assert LLMClient()._resolve_remote_target(f"anthropic/claude-opus-{dotted}")["resolved_model"] == (
-        f"anthropic/claude-opus-{dotted}"), "the router keeps its own slug"
+    _write(install, {"ANTHROPIC_API_KEY": "k", "OUROBOROS_MODEL": f"anthropic/{dotted}"})
+    assert _task_start().settings["OUROBOROS_MODEL"] == f"anthropic::{direct}"
+    assert LLMClient()._resolve_remote_target(f"anthropic::{dotted}")["resolved_model"] == direct
+    assert LLMClient()._resolve_remote_target(f"anthropic/{dotted}")["resolved_model"] == (
+        f"anthropic/{dotted}"), "the router keeps its own slug"
+
+
+def test_every_shipped_direct_default_is_reached_from_the_routers_spelling_of_the_same_model():
+    """The id the router lists for a model a direct key proposes (Anthropic with a dot, Z.ai as ``z-ai``) moves onto
+    exactly that proposal; an id that differs from the provider's own in more than the dot stays as written."""
+    import re
+
+    from ouroboros.provider_models import ZAI_DIRECT_DEFAULTS, migrate_model_value
+
+    for provider, vendor, defaults in (("anthropic", "anthropic", ANTHROPIC_DIRECT_DEFAULTS), ("zai", "z-ai", ZAI_DIRECT_DEFAULTS)):
+        for direct in filter(None, defaults.values()):
+            native = direct.partition("::")[2]
+            listed = re.sub(r"-(\d+)-(\d+)$", r"-\1.\2", native) if provider == "anthropic" else native
+            assert migrate_model_value(provider, f"{vendor}/{listed}") == direct
+    assert migrate_model_value("aimlapi", "aimlapi::anthropic/claude-sonnet-5.5") == "aimlapi::anthropic/claude-sonnet-5.5"
+    assert migrate_model_value("anthropic", "anthropic/claude-3.7-sonnet") == "anthropic::claude-3.7-sonnet"
 
 
 def test_saved_blank_light_and_fallbacks_keep_their_meaning_end_to_end(install, monkeypatch):
@@ -144,6 +161,11 @@ def test_the_legacy_fallback_alias_still_serves_a_process_with_no_modern_chain(m
     pytest.param({"ANTHROPIC_API_KEY": "k"}, ANTHROPIC, None, id='anthropic-no-file'),
     pytest.param({"OPENAI_API_KEY": "k"}, OPENAI, {}, id='openai-raw-empty'),
     pytest.param({"OPENROUTER_API_KEY": "k"}, SHIPPED, {"TOTAL_BUDGET": 50.0}, id='openrouter-unrelated-key'),
+    pytest.param({"GIGACHAT_ACCESS_TOKEN": "k"}, ("gigachat::GigaChat-2-Max",) * 3, None, id='gigachat-launch-token'),
+    pytest.param({"ANTHROPIC_API_KEY": "k", "GIGACHAT_ACCESS_TOKEN": "k"}, ANTHROPIC, None,
+                 id='a-key-beside-that-token'),
+    pytest.param({"ANTHROPIC_API_KEY": "k"}, ANTHROPIC, {"OPENAI_BASE_URL": "https://forgotten.example/v1"},
+                 id='anthropic-beside-an-address-without-its-key'),
 ])
 def test_absent_slots_follow_the_configured_access_on_every_read(install, monkeypatch, document, env, expected):
     if document is not None:
@@ -278,6 +300,21 @@ def test_a_provider_save_beside_an_old_global_tier_lets_the_proposed_light_keep_
     saved = _saved(install)
     assert saved[legacy] == "fast" and "OUROBOROS_MODEL_PROCESSING_PREFERENCES" not in saved
     assert _slots(_task_start()) == (main, *SHIPPED[1:]) and tier() == "fast"
+
+
+@pytest.mark.parametrize("saved, posted, warned", [
+    ({"OUROBOROS_MODEL_HEAVY": "openai/gpt-5.5"}, {"TOTAL_BUDGET": 25}, False),
+    ({}, {"OUROBOROS_MODEL": "openai/fixture-main"}, True),
+    ({}, {"OUROBOROS_MODEL_FALLBACKS": "google/fixture-spare,openai/fixture-spare"}, True),
+    ({}, {"OUROBOROS_MODEL": "openai/fixture-main", "OPENROUTER_API_KEY": "sk-or-present-key"}, False),
+], ids=["only-the-retired-heavy-cleared", "main-respelled", "a-later-fallback-respelled", "the-router-serves-that-id"])
+def test_a_save_speaks_of_normalized_routing_only_when_it_respelled_a_slot(install, monkeypatch, saved, posted, warned):
+    _write(install, {"OPENAI_API_KEY": "sk-openai-present-key", **dict(zip(SLOTS, OPENAI)), **saved})
+    pin_safety_model()
+    response = _settings_client(monkeypatch).post("/api/settings", json=posted)
+    assert response.status_code == 200, response.text
+    said = [text for text in response.json().get("warnings", []) if text.startswith("Normalized direct-provider routing")]
+    assert len(said) == warned
 
 
 @pytest.mark.parametrize("key, value, runs", [
@@ -653,19 +690,26 @@ def test_an_incidental_writer_lands_its_key_not_the_reads_proposals(install, mon
     assert _pool_targets(cfg.load_settings()) == [ANTHROPIC[0]], "the read mints the factory panel"
     read, landed = owner_settings._owner_read_settings_raw, threading.Event()
 
+    def owner_write():
+        while True:
+            try:
+                owner_settings._owner_update_settings(
+                    owner_settings.fields_on_saved_document({"OUROBOROS_UI_LANGUAGE": "ru"}))
+                return landed.set()
+            except owner_settings.SettingsLockUnavailable:  # "Retry in a moment": a busy disk holds the first writer
+                continue
+
     def read_beside_a_concurrent_owner_write(*args, **kwargs):
         document = read(*args, **kwargs)
         if not getattr(read_beside_a_concurrent_owner_write, "started", False):
             read_beside_a_concurrent_owner_write.started = True
-            threading.Thread(target=lambda: (owner_settings._owner_update_settings(
-                owner_settings.fields_on_saved_document({"OUROBOROS_UI_LANGUAGE": "ru"})), landed.set()),
-                daemon=True).start()
+            threading.Thread(target=owner_write, daemon=True).start()
             landed.wait(0.3)  # after a read outside the lock it lands now; inside the lock it waits its turn
         return document
 
     monkeypatch.setattr(owner_settings, "_owner_read_settings_raw", read_beside_a_concurrent_owner_write)
     _incidental_write(writer, value)
-    assert landed.wait(10)
+    assert landed.wait(60)
     stored = json.loads(install.read_text(encoding="utf-8"))
     assert stored == {**SAVED_CHOICES, key: value, "OUROBOROS_UI_LANGUAGE": "ru"}, stored
     if writer == "tool-timeout":  # the process takes the field alone: no saved mode reaches the environment
@@ -703,16 +747,102 @@ def test_an_incidental_writer_creating_the_document_authors_no_other_choice(inst
     assert _slots(_task_start()) == ANTHROPIC
 
 
+# --- what the code before the entry-by-entry respelling left on disk ----------------------
+#
+# Both documents were written by that code (e210776aa4a), only the keys are invented: its boot over a file of the
+# comma-list era, and its Settings save from an OpenRouter key to one OpenAI key.
+
+LEFT_BY_ITS_BOOT = {
+    "OPENAI_API_KEY": "fixture-openai-key", "OUROBOROS_MODEL": "openai/gpt-5.6-terra",
+    "OUROBOROS_MODEL_LIGHT": "openai/gpt-5.6-luna",
+    "OUROBOROS_MODEL_FALLBACKS": "openai/gpt-5.6-sol, google/gemini-3.6-flash,openai/gpt-5.6-sol,openai/gpt-5.6-luna",
+    "OUROBOROS_MODEL_HEAVY": "openai/gpt-5.5",
+    "OUROBOROS_REVIEW_MODELS": "openai/gpt-5.6-luna,google/gemini-3.6-flash,anthropic/claude-sonnet-5",
+    "OUROBOROS_SCOPE_REVIEW_MODELS": "openai/gpt-5.6-terra", "OUROBOROS_SCOPE_REVIEW_MODEL": "openai/gpt-5.6-terra",
+    "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full"}
+LEFT_BY_ITS_SAVE = {
+    "OPENROUTER_API_KEY": "", "OUROBOROS_MODEL": "openai::gpt-5.6-terra", "OUROBOROS_MODEL_LIGHT": "openai::gpt-5.6-luna",
+    "OUROBOROS_MODEL_FALLBACKS": "openai::gpt-5.6-sol, google/gemini-3.6-flash,openai/gpt-5.6-sol,openai/gpt-5.6-luna",
+    "OUROBOROS_MODEL_HEAVY": "openai/gpt-5.5", "OUROBOROS_MODEL_SAFETY": "fixture/checker", "TOTAL_BUDGET": 25.0,
+    "OPENAI_API_KEY": "fixture-openai-key", "OPENAI_API_SURFACE": "chat_completions"}
+
+
+@pytest.mark.parametrize("left", [LEFT_BY_ITS_BOOT, LEFT_BY_ITS_SAVE], ids=["comma-lists-and-router-ids", "half-respelled-chain"])
+def test_an_earlier_document_runs_on_its_one_key_and_a_save_writes_that_down(install, monkeypatch, left):
+    """Every entry of the old chain the one key serves runs on it, in its own place; another vendor's stays as saved,
+    honestly without access. The retired lists choose no reviewer and the retired Heavy default no helper. After a save
+    the next read finds nothing left to change."""
+    from ouroboros.model_slots import parse_fallback_chain
+    from ouroboros.provider_models import model_has_credentials
+    from ouroboros.server_runtime import apply_runtime_provider_defaults
+    from ouroboros.settings_defaults import RETIRED_COMMA_LIST_SETTING_KEYS
+    from ouroboros.settings_integrity import task_settings_scope
+
+    chain = ["openai::gpt-5.6-sol", "google/gemini-3.6-flash", "openai::gpt-5.6-sol", "openai::gpt-5.6-luna"]
+
+    def as_it_runs():
+        snapshot = _task_start()
+        settings = dict(snapshot.settings)
+        assert _slots(snapshot) == ("openai::gpt-5.6-terra", "openai::gpt-5.6-luna", ",".join(chain))
+        assert _pool_targets(settings) == ["openai::gpt-5.6-terra"] and settings["OUROBOROS_MODEL_HEAVY"] == ""
+        assert not set(RETIRED_COMMA_LIST_SETTING_KEYS) & set(settings)
+        assert apply_runtime_provider_defaults(settings)[1:] == (False, [])
+        with task_settings_scope(snapshot):
+            assert parse_fallback_chain() == chain
+            assert [model_has_credentials(model) for model in chain] == [True, False, True, True]
+
+    _write(install, left)
+    as_it_runs()
+    pin_safety_model()
+    client = _settings_client(monkeypatch)
+    shown = client.get("/api/settings").json()
+    response = client.post("/api/settings", json={"TOTAL_BUDGET": "26", **{slot: shown[slot] for slot in SLOTS}})
+    assert response.status_code == 200, response.text
+    assert _saved(install)["OUROBOROS_MODEL_FALLBACKS"] == ",".join(chain)
+    as_it_runs()
+
+
+def test_each_read_of_an_old_document_takes_the_access_of_its_own_environment(install, monkeypatch):
+    """A comma-list document names no reviewer: its rows come from the access of the read. GigaChat's launch token is
+    access only where the bound environment holds it, and one process reads under more than one, so the decision kept
+    for one read never answers the other."""
+    from ouroboros.settings_integrity import settings_read_environ
+
+    _write(install, {"OUROBOROS_REVIEW_MODELS": "openai/a,openai/b"})
+    monkeypatch.setenv("GIGACHAT_ACCESS_TOKEN", "k")
+    for _again in range(2):
+        assert _pool_targets(cfg.load_settings()) == ["gigachat::GigaChat-2-Max"]
+        with settings_read_environ({}):
+            assert _pool_targets(cfg.load_settings())[0] == SHIPPED[0]
+    # A key beside it in that environment, built-in or named, keeps the review where it was before the token counted.
+    named = json.dumps([{"kind": "anthropic", "name": "one", "api_key": "k"}])
+    for beside in ({"OPENROUTER_API_KEY": "k"}, {"OUROBOROS_CONNECTIONS": named, "OUROBOROS_MODEL": "anthropic@one::m"}):
+        with settings_read_environ(beside):
+            before = _pool_targets(cfg.load_settings())
+        with settings_read_environ({**beside, "GIGACHAT_ACCESS_TOKEN": "k"}):
+            assert _pool_targets(cfg.load_settings()) == before and len(before) > 1
+    monkeypatch.delenv("GIGACHAT_ACCESS_TOKEN")
+    # Where a saved Main names GigaChat, the token alone decides whether it can review.
+    _write(install, {"ANTHROPIC_API_KEY": "k", "OUROBOROS_MODEL": "gigachat::GigaChat-2-Max",
+                     "OUROBOROS_REVIEW_MODELS": "openai/a,openai/b"})
+    for environ in ({"GIGACHAT_ACCESS_TOKEN": "k"}, {}, {"GIGACHAT_ACCESS_TOKEN": "k"}):
+        with settings_read_environ(environ):
+            assert ("gigachat::GigaChat-2-Max" in _pool_targets(cfg.load_settings())) is bool(environ)
+
+
 # --- C / 3A / 4A: the factory catalog over the effective configuration -------------------
 
 
-@pytest.mark.parametrize("document", [None, {}], ids=["no-file", "raw-empty"])
-def test_environment_credentials_reach_the_factory_catalog_with_or_without_a_document(install, monkeypatch, document):
+@pytest.mark.parametrize("variable, reviewer, document", [
+    ("OPENAI_API_KEY", OPENAI[0], None), ("OPENAI_API_KEY", OPENAI[0], {}),
+    ("GIGACHAT_ACCESS_TOKEN", "gigachat::GigaChat-2-Max", None)], ids=["no-file", "raw-empty", "gigachat-launch-token"])
+def test_environment_credentials_reach_the_factory_catalog_with_or_without_a_document(
+        install, monkeypatch, variable, reviewer, document):
     if document is not None:
         _write(install, document)
-    monkeypatch.setenv("OPENAI_API_KEY", "k")
+    monkeypatch.setenv(variable, "k")
     settings = cfg.load_settings()
-    assert _pool_targets(settings) == [OPENAI[0]]
+    assert _pool_targets(settings) == [reviewer]
     assert not install.exists() or json.loads(install.read_text()) == document, "a settings read writes nothing"
 
 
@@ -997,14 +1127,14 @@ def _review_rows(settings):
 
 
 def test_a_router_key_beside_a_chosen_direct_main_keeps_the_mains_provider_panel(install, monkeypatch):
-    from ouroboros.provider_models import compute_direct_review_models_fallback, provider_for_model
+    from ouroboros.provider_models import compute_direct_review_seats, provider_for_model
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-unrelated-key")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-present-key")
     _write(install, {"OUROBOROS_MODEL": "anthropic::claude-opus-5"})
     settings = cfg.load_settings()
-    panel = compute_direct_review_models_fallback("anthropic", "anthropic::claude-opus-5",
-                                                  settings["OUROBOROS_MODEL_LIGHT"])
+    panel = [model for _role, model in compute_direct_review_seats("anthropic", "anthropic::claude-opus-5",
+                                                                   settings["OUROBOROS_MODEL_LIGHT"])]
     assert _pool_targets(settings) == panel and {provider_for_model(model) for model in panel} == {"anthropic"}
     assert [row["effort"] for row in _review_rows(settings)] == ["high"]
     assert _task_start().settings["OUROBOROS_MODEL"] == "anthropic::claude-opus-5"

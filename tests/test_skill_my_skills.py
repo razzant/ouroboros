@@ -101,6 +101,19 @@ def test_create_or_connect_repository_reports_visibility_and_saves_new_source(en
     assert audit[-1]["repository"] == REPOSITORY and audit[-1]["change"] == "my_skills"
 
 
+@pytest.mark.parametrize(("saved", "status", "said"), [
+    ({"OUROBOROS_SKILL_SOURCES": json.dumps([{"id": "my-skills", "kind": "s3"}])}, 400, "remove that one"),
+    ({"OUROBOROS_SKILL_SOURCES": '[{"id":'}, 400, "none of its sources is connected"), (None, 502, "try again")])
+def test_no_repository_is_made_that_could_not_be_connected(env, monkeypatch, saved, status, said):
+    client, settings = env
+    monkeypatch.delenv("OUROBOROS_SKILL_SOURCES")
+    settings.write_text("{" if saved is None else json.dumps(saved), encoding="utf-8")
+    before, calls = settings.read_bytes(), _fake(monkeypatch)
+    refused = client.post(ENDPOINT, json={})
+    assert refused.status_code == status and said in refused.json()["error"], refused.text
+    assert [method for method, _path, _how in calls] == ["GET"] and settings.read_bytes() == before
+
+
 def test_repeat_connect_keeps_one_source_and_its_id(env, monkeypatch):
     client, _settings = env
     _fake(monkeypatch, exists=True)
@@ -167,7 +180,7 @@ def test_local_save_failure_is_failed_and_retry_can_connect_existing_repository(
     client, _settings = env
     _fake(monkeypatch, exists=True)
     with monkeypatch.context() as local:
-        local.setattr(skill_my_skills, "save_sources", lambda rows: (_ for _ in ()).throw(OSError("disk full")))
+        local.setattr(skill_my_skills, "change_sources", lambda change: (_ for _ in ()).throw(OSError("disk full")))
         failed = client.post(ENDPOINT, json={})
     assert failed.status_code == 502 and failed.json()["code"] == "failed"
     assert client.post(ENDPOINT, json={}).json()["ok"] is True

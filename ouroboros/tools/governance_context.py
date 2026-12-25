@@ -19,15 +19,18 @@ carry inline and which it reaches through a navigation map. Three tiers:
    principles alone where the share cannot hold the whole bible. Body packets with frozen frames also
    fit the whole screen-building section, since a packet seat cannot open its source while judging pixels;
    the review-and-commit protocol chapter always; and
-   every DEVELOPMENT chapter whose text mentions a touched file NAME. Bounded by
+   the DEVELOPMENT chapters that name a touched file. A packet gets only their
+   sections that name one, with those they refer to by title (``book_matches``), and
+   last, into room nothing else needs, the rest of these chapters (``with_rest``),
+   because a rule that names no file has no match. Bounded by
    :data:`~ouroboros.runtime_limits.REVIEW_GOVERNANCE_INLINE_SHARE` of the
    reviewer's usable window, largest-relevance-first. Whenever DESIGN is not
    inlined, every body reviewer receives its generated heading map.
 3. **Map, never whole.** ``docs/ARCHITECTURE.md`` arrives as book navigation for
    every delivery. A PACKET reviewer (a row with no tools of its own)
-   additionally receives, from the same budget, the top-level sections and the
+   additionally receives, from the same budget, the smallest headed sections and the
    opening blocks (text before a chapter's first subheading; of a code listing,
-   only its lines) whose text mentions a touched file name; a RETRIEVING row gets
+   only its lines) whose text names a touched file; a RETRIEVING row gets
    the navigation and reads what it needs with its own ``read_file``.
 
 Every document that is not inlined is NAMED in the returned manifest and in the
@@ -55,7 +58,7 @@ travels with the body layer only.
 
 A skill payload runs the **skill layer** (``layer="skill"``, owner 21.10 1A/F1):
 tier 1 inline is the Skill Review Checklist section the surface supplies plus
-BIBLE whole; tier 2 is required of every skill reviewer — the three architecture
+BIBLE whole; tier 2 is required of every skill reviewer — the architecture
 chapters that bind what a skill may touch and the module-size handbook chapter —
 plus, by the manifest's own facts (``manifest_facts``: ``type`` and what it
 declares), the PluginAPI contract and the extension UI validator; tier 3 is both
@@ -80,6 +83,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from ouroboros.runtime_limits import REVIEW_GOVERNANCE_INLINE_SHARE
+from ouroboros.tools.book_matches import book_units, cited_units, mentions, normalize, rest_units, touched_names
 from ouroboros.utils import estimate_tokens
 
 BIBLE_PATH = "BIBLE.md"
@@ -101,6 +105,7 @@ _DESIGN_REVIEW_MAP = {
 }
 DEVELOPMENT_BOOK_ID = "development"
 ARCHITECTURE_BOOK_ID = "architecture"
+DEVELOPMENT_FOLDER = "docs/development/"
 # Always relevant: it is the protocol the reviewer is executing right now.
 REVIEW_PROTOCOL_CHAPTER = "docs/development/05-review-and-commit-protocol.md"
 # The body's cross-cutting invariants: one numbered list before the chapter's first subheading, so a section
@@ -122,7 +127,9 @@ GOVERNANCE_LAYERS = (CORE_LAYER, BODY_LAYER, SKILL_LAYER)
 SKILL_REQUIRED_CHAPTERS = (
     BODY_INVARIANTS_CHAPTER,
     "docs/architecture/12-host-service-companions-and-chat-ids.md",
+    "docs/architecture/12-places-links-and-meetings.md",
     "docs/architecture/13-external-skills-layer.md",
+    "docs/architecture/13-live-calls-and-built-in-skills.md",
     "docs/development/03-module-size-and-complexity.md",
 )
 SKILL_PLUGIN_API_PATH = "ouroboros/contracts/plugin_api.py"
@@ -157,7 +164,8 @@ NAVIGATION_WORDS = {
     BODY_LAYER: {
         PACKET_DELIVERY: (
             "## Governance navigation (index of sources not inlined)",
-            "This packet delivers the supplied rules and selected sections as governance evidence. This row has no "
+            "This packet delivers the supplied rules and selected sections as governance evidence. A chapter may arrive in "
+            "parts, so a passage that a part calls above or below may be indexed only. This row has no "
             "repository tools: indexed-only ranges were NOT delivered as governance. State any remaining uncertainty."),
         RETRIEVING_DELIVERY: (
             "## Governance navigation (read on demand)",
@@ -228,45 +236,9 @@ class GovernanceContext:
     # other, returned by ``settled_by_fit`` in the same order or named. None when the pack holds no matched unit's
     # document.
     without_full_files: Any = field(default=None, compare=False, repr=False)
-
-
-def _normalize(path: Any) -> str:
-    return str(path or "").replace("\\", "/").lstrip("./")
-
-
-def _touched_names(touched_paths: Optional[Iterable[Any]]) -> tuple[tuple[re.Pattern, ...], ...]:
-    """One group per touched file: its repo-relative path and its basename, each compiled once as a token
-    matcher (a broad change matches hundreds of names against every candidate text).
-
-    Directory prefixes are deliberately absent — ``web/`` or ``ouroboros/``
-    would match nearly every chapter and so select nothing."""
-    groups: list[tuple[str, ...]] = []
-    seen: set[str] = set()
-    for raw in touched_paths or ():
-        rel = _normalize(raw)
-        if not rel or rel.endswith("/") or rel in seen:
-            continue
-        seen.add(rel)
-        base = rel.rsplit("/", 1)[-1]
-        groups.append(tuple(re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])")
-                            for name in ((rel,) if base == rel else (rel, base))))
-    return tuple(groups)
-
-
-def _mentions(text: str, groups: Iterable[tuple[re.Pattern, ...]]) -> tuple[int, int]:
-    """``(touched files mentioned, mentions)`` of those files in ``text``.
-
-    A name matches only as its own token: ``git.py`` inside ``review_git.py`` is
-    not a mention, while ``ouroboros/git.py`` is one (a path separator may
-    precede a basename). The largest per-spelling count wins, so a full path
-    beside its own basename is one mention, not two."""
-    files = mentions = 0
-    for group in groups:
-        found = max(len(pattern.findall(text)) for pattern in group)
-        if found:
-            files += 1
-            mentions += found
-    return files, mentions
+    # What the matched handbook chapters say beside their matched sections, offered and not chosen: ``[(manifest path,
+    # estimated tokens)]`` in the order ``with_rest`` takes them.
+    rest: list = field(default_factory=list)
 
 
 def _carried_reasons(already_inline: Any) -> dict:
@@ -276,9 +248,9 @@ def _carried_reasons(already_inline: Any) -> dict:
     caller state the existing inline location, such as a constitutional head.
     A pointer or an instruction to read later is not inline delivery."""
     if isinstance(already_inline, Mapping):
-        return {_normalize(path): str(reason or _CARRIED_REASON) or _CARRIED_REASON
+        return {normalize(path): str(reason or _CARRIED_REASON) or _CARRIED_REASON
                 for path, reason in already_inline.items()}
-    return {_normalize(path): _CARRIED_REASON for path in already_inline or ()}
+    return {normalize(path): _CARRIED_REASON for path in already_inline or ()}
 
 
 def _design_excerpts(design_text: str, chapter_text: dict) -> tuple[Optional[str], Optional[str]]:
@@ -325,77 +297,6 @@ def _load_book(repo_dir: Path, book_id: str):
 def _book_sources(book) -> tuple:
     """A chaptered book's chapters; a legacy revision has none to select from."""
     return () if book is None or book.legacy else tuple(book.chapters)
-
-
-def _top_sections(source) -> tuple:
-    """The chapter's own top-level sections, heading plus complete subtree.
-
-    A chapter keeps its relocated body at the heading level that body already
-    had, so the monolith's ``##`` entries sit at ``###`` in a split chapter and
-    at ``##`` in one authored after the split: the shallowest level below the
-    chapter's H1 selects the same sections in both shapes. A chapter with no
-    subsections contributes none and stays addressable through the navigation."""
-    levels = [heading.level for heading in source.headings if heading.level > 1]
-    if not levels:
-        return ()
-    top = min(levels)
-    return tuple(heading for heading in source.headings if heading.level == top)
-
-
-def _opening_units(source) -> list:
-    """Everything between a chapter's H1 and its first subheading (all of a chapter without one) as selectable
-    ``(start_byte, text, is_code)`` units: each outermost paragraph, list and code block, and any other text
-    between them (a table), so nothing a chapter says before its first subheading is beyond selection."""
-    heads = source.headings
-    start = heads[0].span.end_byte if heads and heads[0].level == 1 else 0
-    end = next((heading.span.start_byte for heading in heads if heading.level > 1), len(source.raw))
-    code = {(span.start_byte, span.end_byte) for span in source.code_blocks}
-    units, at = [], start
-    for span in sorted((*source.paragraphs, *source.lists, *source.code_blocks),
-                       key=lambda span: (span.start_byte, -span.end_byte)):
-        if span.start_byte < at or span.end_byte > end:  # nested in a unit already taken, or past the opening
-            continue
-        units.append((at, source.raw[at:span.start_byte].decode("utf-8"), False))
-        units.append((span.start_byte, source.text_at(span), (span.start_byte, span.end_byte) in code))
-        at = span.end_byte
-    units.append((at, source.raw[at:end].decode("utf-8"), False))
-    # A code block's span is its content: its fence lines fall in the text between units and are no unit.
-    units = [(offset, text if is_code else "\n".join(line for line in text.splitlines()
-                                                     if not re.match(r"\s*(```|~~~)", line)), is_code)
-             for offset, text, is_code in units]
-    return [(offset, text.strip(), is_code) for offset, text, is_code in units if text.strip()]
-
-
-def _architecture_units(chapters, names, *, resident_selectable: bool) -> tuple[list, bool]:
-    """Tier 3's matched units in the order the share considers them, ``(order, "<chapter>#<title>", text, reason)``:
-    each chapter's top-level sections and opening blocks whose text names a touched file. A listing (the module
-    directory) gives only its lines that name one, and comes after the authored prose: by count alone its lines would
-    displace the sections that explain those files. An opening the packet navigation carries anyway (the chapter's
-    preamble) is skipped unless ``resident_selectable``; the flag returned says a skipped one named a touched file."""
-    from ouroboros.reference_books import _preamble
-
-    any_name = re.compile("|".join(pattern.pattern for group in names for pattern in group))
-    units, skipped_resident = [], False
-    for chapter in chapters:
-        if chapter.source_path == BODY_INVARIANTS_CHAPTER:  # tier 1, whole
-            continue
-        found = [(start, f"opening block {number}", text, is_code)
-                 for number, (start, text, is_code) in enumerate(_opening_units(chapter), 1)]
-        found += [(heading.span.start_byte, heading.title, chapter.text_at(heading.section), False)
-                  for heading in _top_sections(chapter)]
-        resident = chapter.text_at(_preamble(chapter)).strip()
-        for start, title, body, is_code in found:
-            if not is_code and body.strip() == resident and not resident_selectable:
-                skipped_resident = skipped_resident or bool(_mentions(body, names)[0])
-                continue
-            if is_code:
-                body = "\n".join(line for line in body.splitlines() if any_name.search(line))
-                title += " (excerpt: its lines naming a touched file)"
-            files, mentions = _mentions(body, names)
-            if files:
-                units.append(((is_code, -files * 1000 - mentions, chapter.source_path, start),
-                              f"{chapter.source_path}#{title}", body, f"mentions {files} touched file(s), {mentions} time(s)"))
-    return sorted(units), skipped_resident
 
 
 def _book_navigation(repo_dir: Path, book_id: str, book, load_doc, *, instructions: bool = True,
@@ -546,7 +447,7 @@ def _core_layer_context(*, surface: str, touched_paths: Optional[Iterable[Any]],
         rows.append(_row(path, tier, NOT_APPLICABLE_DISPOSITION, 0, _CORE_NOT_APPLICABLE))
     subject_nav, subject_rows = _subject_navigation(subject_root, packet=packet)
     rows.extend(subject_rows)
-    pairs = [("M", _normalize(path)) for path in (touched_paths or ()) if _normalize(path)]
+    pairs = [("M", normalize(path)) for path in (touched_paths or ()) if normalize(path)]
     # The scope brief states its own required-source manifest (with its identity)
     # in its tail; every other surface receives the layer's statement here.
     required = (scope_required_sources(subject_root, pairs, layer=CORE_LAYER)
@@ -599,37 +500,28 @@ def _skill_layer_context(repo_dir: Any, *, surface: str, delivery: str, checklis
     rows.append(_row(BIBLE_PATH, 1, "inline", len(bible), "tier 1: every reviewer carries it"))
     rows.append(_row(CHECKLISTS_ARCHIVE_PATH, 1, NOT_APPLICABLE_DISPOSITION, 0,
                      "standing disclosures of the body's own changes; not a skill rule"))
-    required = [(path, "tier 2: binds what a skill may touch (the chapters the checklist names)")
-                for path in SKILL_REQUIRED_CHAPTERS]
     plugin_facts = sorted(declares & set(SKILL_PLUGIN_API_FACTS))
     ui_facts = sorted(declares & set(SKILL_UI_FACTS))
-    conditional = (
-        (SKILL_PLUGIN_API_PATH, kind == "extension" or bool(plugin_facts),
-         "the host contract of " + ("an extension" if kind == "extension" else f"a manifest declaring {', '.join(plugin_facts)}"),
+    tier2 = [(path, True, "tier 2: binds what a skill may touch (the chapters the checklist names)", "")
+             for path in SKILL_REQUIRED_CHAPTERS] + [
+        (SKILL_PLUGIN_API_PATH, kind == "extension" or bool(plugin_facts), "tier 2 by manifest facts: the host contract of " + (
+            "an extension" if kind == "extension" else f"a manifest declaring {', '.join(plugin_facts)}"),
          "not an extension and the manifest declares no host-mediated capability"),
         (SKILL_UI_VALIDATION_PATH, kind == "extension" or bool(ui_facts),
-         "the host's widget and contribution validator for " + (
+         "tier 2 by manifest facts: the host's widget and contribution validator for " + (
              "an extension (widgets may be registered from plugin.py)" if kind == "extension" else f"a manifest declaring {', '.join(ui_facts)}"),
          "not an extension and the manifest declares no UI surface"),
-    )
-    for path, reason in required:
-        text = _contract_text(root, path)
-        if packet:
-            selected.append((path, text))
-            inline_texts[path] = text
-            rows.append(_row(path, 2, "inline", len(text), reason))
-        else:
-            rows.append(_row(path, 2, "required", len(text), reason + "; read it in full"))
-    for path, needed, reason, skipped in conditional:
+    ]
+    for path, needed, reason, skipped in tier2:
         text = _contract_text(root, path)
         if not needed:
             rows.append(_row(path, 2, "navigation", len(text), f"tier 2 by manifest facts: {skipped}"))
         elif packet:
             selected.append((path, text))
             inline_texts[path] = text
-            rows.append(_row(path, 2, "inline", len(text), f"tier 2 by manifest facts: {reason}"))
+            rows.append(_row(path, 2, "inline", len(text), reason))
         else:
-            rows.append(_row(path, 2, "required", len(text), f"tier 2 by manifest facts: {reason}; read it in full"))
+            rows.append(_row(path, 2, "required", len(text), f"{reason}; read it in full"))
     maps: list[str] = []
     for book_id, entrypoint in ((DEVELOPMENT_BOOK_ID, "docs/DEVELOPMENT.md"), (ARCHITECTURE_BOOK_ID, "docs/ARCHITECTURE.md")):
         book, problem = _load_book(root, book_id)
@@ -657,6 +549,31 @@ def _skill_layer_context(repo_dir: Any, *, surface: str, delivery: str, checklis
         tokens_estimate=estimate_tokens(_join([stable_inline, selected_inline, navigation])),
         stable_inline=stable_inline, selected_inline=selected_inline, inline_whole_documents=inline_texts,
         layer=SKILL_LAYER)
+
+
+def _handbook_rules(chapters: Iterable[Any], names: tuple, *, packet: bool, resident_selectable: bool) -> tuple:
+    """What of the handbook a change is offered: ``(candidates, units, introduced, matched, rows)``, a candidate being
+    ``(order, path, title, reason)`` and the others as ``book_matches.book_units`` gives them; ``matched`` holds the paths
+    of a packet's chapters that name a touched file anywhere.
+
+    A packet's seat can open nothing, so it is sent the parts that concern its change; one with tools gets each chapter
+    that names a touched file whole."""
+    chapters = list(chapters)
+    units, introduced = book_units([chapter for chapter in chapters if packet and chapter.source_path != REVIEW_PROTOCOL_CHAPTER],
+                                   names, resident_selectable=resident_selectable, parts=True)
+    candidates = [((2, *order), address, address, reason) for order, address, _text, reason in units]
+    in_parts, rows = {path for (listing, _rank, path, _start), _address, _text, _reason in units if not listing}, []
+    for chapter in chapters:
+        path, (files, count) = chapter.source_path, (0, 0) if packet else mentions(chapter.text, names)
+        if path == REVIEW_PROTOCOL_CHAPTER:
+            candidates.append(((0, 0, path), path, path, "the review protocol this reviewer executes"))
+        elif files:
+            candidates.append(((2, -files * 1000 - count, path), path, path, f"mentions {files} touched file(s), {count} time(s)"))
+        else:
+            rows.append(_row(path, 2, "navigation", len(chapter.text), "its sections that name a touched file are selected below"
+                             if path in in_parts else "its introduction, in this index, names a touched file"
+                             if path in introduced else "no touched file mentioned"))
+    return candidates, units, introduced, in_parts | introduced, rows
 
 
 def governance_context(
@@ -712,9 +629,9 @@ def governance_context(
                                     checklist_section_text=checklist_section_text, manifest_facts=manifest_facts)
 
     root = Path(repo_dir)
-    names = _touched_names(touched_paths)
+    names = touched_names(touched_paths)
     carried = _carried_reasons(already_inline)
-    touched = {_normalize(path) for path in (touched_paths or ())}
+    touched = {normalize(path) for path in (touched_paths or ())}
     rows: list[dict] = []
     tier1: list[tuple[str, str]] = []
     selected: list[tuple[str, str]] = []
@@ -778,6 +695,11 @@ def governance_context(
     left_out: list[tuple[str, int]] = []
     rides: dict[str, bool] = {}  # a matched unit's document: whether this packet's pack holds its installed text whole
 
+    def _rides(document: str) -> bool:
+        if document not in rides:
+            rides[document] = bool(full_files) and full_files(document, chapter_text.get(document, ""))
+        return rides[document]
+
     def _admit(path: str, title: str, text: str, tier: int, reason: str, *, prefer_full_file: bool = False) -> bool:
         """The share's decision on one matched unit, unless the packet's own size overruled it (``settled``): one
         taken out because no rendering of the packet fit is treated as refused (its smaller form, where it has
@@ -785,10 +707,8 @@ def governance_context(
         holds it. A refused unit whose document (a section's chapter) the pack carries whole with the installed
         text rides in that file instead (``full_files``); ``prefer_full_file`` avoids sending it twice even if both fit."""
         nonlocal remaining
-        cost, document = estimate_tokens(_render(title, text)), path.split("#", 1)[0]
-        if document not in rides:
-            rides[document] = bool(full_files) and full_files(document, chapter_text.get(document, ""))
-        if prefer_full_file and rides[document]:
+        cost, in_its_file = estimate_tokens(_render(title, text)), _rides(path.split("#", 1)[0])
+        if prefer_full_file and in_its_file:
             rows.append(_row(path, tier, "inline", len(text), f"{reason}; carried in the full touched file"))
             return True
         why = (f"left out for fit: this packet does not hold it ({cost} tokens) within its reviewer's input "
@@ -797,7 +717,7 @@ def governance_context(
                if cost > remaining and settled.get(path) is not True else "")
         if why:
             rows.append(_row(path, tier, "navigation", len(text), f"{reason}; {why}"))
-            if not rides[document]:  # else that file carries it, and the diff its change
+            if not in_its_file:  # else that file carries it, and the diff its change
                 left_out.append((path, cost))
             return False
         if cost > remaining:
@@ -818,23 +738,15 @@ def governance_context(
                      "book navigation; its chapters are selected by change class" if dev_chapters
                      else dev_problem or "no chaptered membership: navigation only"))
 
-    candidates: list[tuple[tuple, str, str, str]] = []  # (order, path, title, reason)
-    for chapter in dev_chapters:
-        path = chapter.source_path
-        files, mentions = _mentions(chapter.text, names)
-        if path == REVIEW_PROTOCOL_CHAPTER:
-            candidates.append(((0, 0, path), path, path, "the review protocol this reviewer executes"))
-        elif files:
-            candidates.append(((2, -files * 1000 - mentions, path), path, path,
-                               f"mentions {files} touched file(s), {mentions} time(s)"))
-        else:
-            rows.append(_row(path, 2, "navigation", len(chapter.text),
-                             "no touched file mentioned"))
+    candidates, dev_units, dev_introduced, matched_chapters, dev_rows = _handbook_rules(
+        dev_chapters, names, packet=packet, resident_selectable=resident_openings_selectable)
+    rows += dev_rows
 
     web_touched = any(path.startswith("web/") for path in touched)
     has_words = review_words is not None and bool(review_words.changes or review_words.gaps)
     design_text = load_governance_doc(root, DESIGN_PATH, on_missing="explicit")
     chapter_text = {chapter.source_path: chapter.text for chapter in dev_chapters}
+    chapter_text.update((address, text) for _order, address, text, _reason in dev_units)
     chapter_text[DESIGN_PATH] = design_text
     design_missing = design_text.startswith("[⚠️ OMISSION") or not design_text.strip()
     bible_path, principles_path = _DESIGN_BIBLE_PATH, _DESIGN_PRINCIPLES_PATH
@@ -884,8 +796,9 @@ def governance_context(
             else:
                 rows.append(_row(bible_path, 2, "navigation", 0, bible_absent))
         else:
-            _admit(path, title, chapter_text.get(path, ""), 2, reason,
-                   prefer_full_file=bool(screen and path in (DESIGN_PATH, screen_path)))
+            _admit(path, title, chapter_text.get(path, ""), 2, reason,  # a section of a book rides in its whole file
+                   prefer_full_file=path.startswith(DEVELOPMENT_FOLDER) and "#" in path
+                   or bool(screen and path in (DESIGN_PATH, screen_path)))
 
     # --- tier 3: the map, never whole -------------------------------------
     arch_book, arch_problem = _load_book(root, ARCHITECTURE_BOOK_ID)
@@ -897,11 +810,21 @@ def governance_context(
                      else arch_problem or "no chaptered membership: navigation only"))
     rows.extend(_row(chapter.source_path, 3, "navigation", len(chapter.text), "the map is never inlined whole; "
                      "chapter navigation above") for chapter in arch_chapters if chapter.source_path != BODY_INVARIANTS_CHAPTER)
-    units, skipped_resident = (_architecture_units(arch_chapters, names, resident_selectable=resident_openings_selectable)
-                               if packet and names else ([], False))
+    arch_parts = [chapter for chapter in arch_chapters if packet and chapter.source_path != BODY_INVARIANTS_CHAPTER]
+    units, arch_introduced = book_units(arch_parts, names, resident_selectable=resident_openings_selectable)
+    skipped_resident = bool(arch_introduced or dev_introduced)
     chapter_text.update((chapter.source_path, chapter.text) for chapter in arch_chapters)  # a section's document
-    for _order, path, body, reason in units:
-        _admit(path, path, body, 3, reason)
+    for _order, path, body, reason in [*units, *cited_units([*dev_chapters, *arch_parts], [*dev_units, *units])]:
+        _admit(path, path, body, 2 if path.startswith(DEVELOPMENT_FOLDER) else 3, reason, prefer_full_file=True)
+    # A rule of the handbook that names no file has no match: what a matched chapter says beside its matched sections is
+    # offered here and taken last (``with_rest``). It is never named as left out.
+    rest = []
+    for path, body in rest_units(dev_chapters, [path for path in matched_chapters if not _rides(path)], {row["path"] for row in rows}):
+        title = path + REST_OF_A_CHAPTER
+        if settled.get(path):
+            _admit(path, title, body, 2, "the rest of a matched chapter, for the room that was left")
+        else:
+            rest.append((path, estimate_tokens(_render(title, body))))
 
     # --- navigation -------------------------------------------------------
     pointers = [_checklist_pointer(bool(checklist_text.strip()), shared_inline), invariants_pointer, screen_gap]
@@ -942,7 +865,7 @@ def governance_context(
         selected_inline=selected_inline,
         inline_whole_documents=inline_texts,
         fallback=fallback if skipped_resident and not settled else None,  # the ladder restarts it with the full files
-        share_admitted=admitted, left_out=left_out,
+        share_admitted=admitted, left_out=left_out, rest=rest,
         resettle=lambda decisions: governance_context(**{**call, "settled": {**settled, **decisions}}),
         without_full_files=(lambda: governance_context(**{**call, "full_files": None, "fallback": fallback}))
         if any(rides.values()) else None,
@@ -950,6 +873,7 @@ def governance_context(
 
 
 PACKET_LEFT_OUT = "Matched to this change and left out of this packet for fit"
+REST_OF_A_CHAPTER = " (the rest of a chapter that names a touched file)"
 
 
 def _left_out_line(left_out: list, inline_texts: dict) -> str:
@@ -994,4 +918,24 @@ def settled_by_fit(governance: Any, tokens: int, limit: int, measure: Any) -> An
                 break  # its smaller forms left the list with it: read the list again
         else:
             break
+    return governance
+
+
+def with_rest(governance: Any, limit: int, measure: Any) -> Any:
+    """A packet's settled governance with what its matched handbook chapters say beside their matched sections
+    (``book_matches.rest_units``), in that order and as much as the packet holds within ``limit``. It is taken last, on
+    the packet as it is about to be sent (``measure`` as in ``settled_by_fit``), so it never costs the change a file, a
+    line or a matched section."""
+    if not getattr(governance, "rest", None):
+        return governance
+    room, taken = limit - measure(governance), []
+    for path, cost in governance.rest:
+        if cost <= room:
+            room -= cost
+            taken.append(path)
+    while taken:
+        candidate = governance.resettle(dict.fromkeys(taken, True))
+        if measure(candidate) <= limit:
+            return candidate
+        taken.pop()  # the prices of single units were a little too low together
     return governance

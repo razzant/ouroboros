@@ -7,15 +7,14 @@ from contextvars import copy_context
 import pytest
 
 from ouroboros import mcp_client, owner_pause
-from tests.test_batch4_producer_custody import _registry
-from tests.test_invocation_ownership import claims, owner, run
+from tests._invocation_harness import _registry, claims, owner, run
 
 
 
 @pytest.mark.parametrize("code,status", [("OWNER_OPERATION_REFUSED", "blocked"),
                                         ("TOOL_ADMISSION_UNAVAILABLE", "unavailable")])
 def test_text_refusal_roundtrip_keeps_execution_failure(code, status):
-    from ouroboros.loop_tool_execution import _extract_result_metadata, _is_tool_execution_failure
+    from ouroboros.loop_tool_execution import _extract_result_metadata, _typed_execution_failure
     from ouroboros.store import StoreBusy
     from ouroboros.tools.tool_result import LegacyTextResultAdapter, launch_refusal_result
 
@@ -26,8 +25,23 @@ def test_text_refusal_roundtrip_keeps_execution_failure(code, status):
     for tool in ("knowledge_read", "mcp_demo__effect"):
         restored = LegacyTextResultAdapter.from_text(tool, original.text)
         assert restored.code == code and restored.status == status
-        assert _is_tool_execution_failure(True, original.text, fn_name=tool) is True
+        assert _typed_execution_failure(True, restored) is True
         assert _extract_result_metadata(tool, original.text, True)["status"] == status
+
+
+@pytest.mark.parametrize("tool, arguments, status, code", [
+    ("request_deep_self_review", {"reason": "look again"}, "unavailable", "CAPABILITY_UNAVAILABLE"),
+    ("toggle_evolution", {"enabled": True, "objective": "tidy"}, "blocked", "LIGHT_MODE_BLOCKED")])
+def test_a_control_that_asked_for_nothing_is_not_recorded_as_done(tmp_path, monkeypatch, tool, arguments, status, code):
+    from ouroboros import deep_self_review
+    from supervisor import evolution_lifecycle
+
+    registry, _, _ = _registry(tmp_path, monkeypatch)
+    monkeypatch.setattr(deep_self_review, "deep_review_route", lambda *_a: ("no credentials", None))
+    monkeypatch.setattr(evolution_lifecycle, "evolution_block_reason", lambda: "Evolution needs more access.")
+    result = registry.execute_result(tool, arguments)
+    assert (result.status, result.code) == (status, code), result
+    assert result.meta["operation_outcome"] == "completed_no_effect" and not registry._ctx.pending_events
 
 
 @pytest.mark.parametrize("bound", [False, True])

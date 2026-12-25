@@ -32,6 +32,7 @@ _DIAGNOSTICS = {
     ("ouroboros.projects_registry", "readable_rooms"): "The Project registry vouches for no room; Main's saved history is withheld",
     ("ouroboros.gateway.history", "_collect_chat_rows"): "Failed to read chat history",
     ("ouroboros.gateway.history", "_collect_progress_rows"): "Failed to read progress log",
+    ("ouroboros.gateway.history_paging", "show_rows"): "A history row could not be shown",
     ("ouroboros.i18n_memory", "cached_memory"): "Malformed translation memory ignored",
     ("ouroboros.delegate_custody_usage", "cost_snapshot"): "Cost custody unavailable",
 }

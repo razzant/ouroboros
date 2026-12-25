@@ -63,7 +63,7 @@ from ouroboros.gateway.secret_rows import (
 )
 from ouroboros.secret_masking import is_custom_secret_setting_key, looks_masked_settings_secret, mask_settings_secret
 from ouroboros.server_runtime import (
-    apply_runtime_provider_defaults, automatic_catalog, classify_runtime_provider_change, has_startup_ready_provider,
+    MODEL_SLOT_KEYS, apply_runtime_provider_defaults, automatic_catalog, has_startup_ready_provider,
     main_connection_choice, repropose_unedited_catalog, repropose_unedited_slots, settings_read_catalog,
 )
 from ouroboros.settings_launch_inputs import without_unset
@@ -110,7 +110,7 @@ def _build_network_meta(bind_host: str, bind_port: int) -> dict:
         # Use unbracketed form so URL construction can re-bracket IPv6 uniformly.
         lan_ip = unbracketed
 
-    auth_warning = get_network_auth_startup_warning(bind_host) or ""
+    auth_warning = get_network_auth_startup_warning(bind_host, shown=True) or ""
     if lan_ip:
         host_in_url = f"[{lan_ip}]" if ":" in lan_ip else lan_ip
         reachability = "lan_reachable"
@@ -799,10 +799,10 @@ async def api_acknowledge_capability(request: Request) -> JSONResponse:
                 expected_route_fp=str(body.get("route_fp") or ""))
             _owner_audit(request, "response_cap_ack", record)
             return JSONResponse({"ok": True, "ack": record})
+        except OSError as exc:  # a store that is busy, not read or not written: nothing saved or audited, said as JSON
+            return json_exception(exc)
         except (ValueError, TypeError) as exc:
             return json_error(str(exc), 400)
-        except OSError as exc:  # a busy or unwritable store: nothing saved or audited, said as JSON
-            return json_exception(exc)
     try:
         window_tokens = int(body.get("window_tokens", -1))
     except (TypeError, ValueError):
@@ -825,10 +825,8 @@ async def api_acknowledge_capability(request: Request) -> JSONResponse:
                 window_tokens=window_tokens, note=str(body.get("note") or ""), expected_route_fp=fp)
         _owner_audit(request, "capability_ack", {"route_fp": record.get("route_fp"), "window_tokens": window_tokens, "model": model})
         return JSONResponse({"ok": True, "ack": record})
-    except ValueError as exc:
-        return json_error(str(exc), 400)
-    except Exception as exc:
-        return json_exception(exc)
+    except Exception as exc:  # the store's own refusal is an ``OSError`` before it is a ``ValueError``
+        return json_error(str(exc), 400) if isinstance(exc, ValueError) and not isinstance(exc, OSError) else json_exception(exc)
 
 
 async def api_review_pool(request: Request) -> JSONResponse:
@@ -1032,10 +1030,8 @@ async def api_onboarding(request: Request) -> Response:
     if (refusal := onboarding_host._reset_interrupted_response(request)) is not None:
         return refusal
 
-    settings, bootstrap = onboarding_host._live_setup(request)
-    if has_startup_ready_provider(settings):
-        return Response(status_code=204)
-    return HTMLResponse(render_onboarding_html(bootstrap))
+    bootstrap = onboarding_host._due_setup(request)
+    return Response(status_code=204) if bootstrap is None else HTMLResponse(render_onboarding_html(bootstrap))
 
 
 def _apply_settings_save_side_effects(
@@ -1437,7 +1433,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         # Trim opaque path text so configured/empty state is deterministic.
         current["OUROBOROS_SKILLS_REPO_PATH"] = str(current.get("OUROBOROS_SKILLS_REPO_PATH") or "").strip()
         unauthored = repropose_unedited_slots(current, document, body, shown)
-        current, provider_defaults_changed, _ = apply_runtime_provider_defaults(current)
+        current, _, normalized_keys = apply_runtime_provider_defaults(current)
         fallback = _local_fallback_choice(current, document, body, shown, unset)  # the chain in force; what lands beside
         if role_options == "fallback":
             check_fallback_options(current, shown, authored)
@@ -1515,7 +1511,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
 
         # Tolerate stubbed side effects returning None (test harnesses).
         warnings = list(side_effect_warnings or [])
-        if provider_defaults_changed and classify_runtime_provider_change(old_effective_settings, current) == "direct_normalize":
+        if set(normalized_keys) & set(MODEL_SLOT_KEYS):  # a route respelled, not the retired Heavy value cleared
             warnings.append(
                 "Normalized direct-provider routing because OpenRouter is not configured for the active provider."
             )

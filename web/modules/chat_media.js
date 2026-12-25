@@ -3,7 +3,7 @@ import { tr, fmt, tx } from './i18n.js';
 import { hostRowDisplayText } from './host_notice_text.js';
 import { AWAY_ICON, SHELL_ICONS, fileIcon, fluentIcon } from './page_icons.js';
 import { disposeNotices, showToast } from './toast.js';
-import { copyTextToClipboard, downloadBlobViaHostBridge, downloadViaHostBridge, normalizeTone, openViaHostBridge, openWithNotice, shellBridgeApi } from './ui_helpers.js';
+import { copyTextToClipboard, downloadBlobViaHostBridge, downloadViaHostBridge, normalizeTone, openViaHostBridge, openWithNotice, saySaved, shellBridgeApi } from './ui_helpers.js';
 import { MAX_LINK_ACTIONS } from './api_types.js';
 import { apiFetch, taskArtifactDownloadUrl } from './api_client.js';
 import { bindMenu } from './ui_interactions.js';
@@ -506,8 +506,8 @@ export function createChatMedia({
 
     async function downloadSource(source, filename, mime, notify = showToast) {
         if (source.durable) {
-            await downloadViaHostBridge(source.bridge || source.durable, filename,
-                { browserUrl: source.durable, streaming: true, toast: notify });
+            saySaved(await downloadViaHostBridge(source.bridge || source.durable, filename,
+                { browserUrl: source.durable, streaming: true, toast: notify }), filename, notify);
             return true;
         }
         const blob = await sourceBlob(source, mime);
@@ -634,8 +634,8 @@ export function createChatMedia({
     // dialog, and an answer that outlives its opening has no dialog of its own: both are the page's. A native close
     // (Back) shuts the dialog before its queued `close` event, so the opening counts only while the dialog is open.
     function dialogNotice(opening) {
-        return (message, tone) => showToast(message, tone,
-            tone === 'error' && dialogOpening === opening && fileDialog.open ? { host: fileDialog } : {});
+        return (message, tone, options = {}) => showToast(message, tone,
+            { ...options, ...(tone === 'error' && dialogOpening === opening && fileDialog.open ? { host: fileDialog } : {}) });
     }
 
     // Every notice the dialog hosts belongs to its current opening and leaves with it.

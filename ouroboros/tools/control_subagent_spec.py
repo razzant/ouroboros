@@ -51,7 +51,8 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "type": "string",
             "description": (
                 "Session-only supervisor: enabled API-model id from Available subagents (subscriptions too). "
-                "Captures model, effort, account and processing preference; omit for my current send binding."
+                "Captures model, effort, account and processing preference. Omitted: the model this work is set to, never a "
+                "temporary fallback; in my human's live voice call, the room's own where it has one."
             ),
         },
         "access": {"type": "string", "enum": ["inherit", *SESSION_ACCESS_LOWERING], "default": "inherit", "description":
@@ -82,8 +83,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
                     '(identity, life account, room page), dialogue, inherited parent context or attachments in the brief. '
                     "Give the question and common sources without my or peers' answers. Either choice can select "
                     'knowledge_notes. Other knowledge stays one read away. A declared parent passes declared and refuses shared. '
-                    'Selection lasts this task. The assignment defines retention/collaboration; results/mail may broaden input. '
-                    'Selection prescribes no exchange sequence or transport, isolates no access and implies no provider context or priors.'
+                    'Selection lasts this task and isolates no access. The assignment defines retention/collaboration; results/mail may broaden input.'
                 )
             ),
         },
@@ -100,7 +100,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
                 "not its outline. Fields: story, room_page, room_lanes, origin_words, other_conversations, "
                 "marks (all|room_and_global), knowledge, owner_words. An API child gets my story at the level my memory "
                 "fits at now, whole if I hold none, shortened records by address. story true sends it whole, false "
-                "omits it. Otherwise widen only: my human's words and active marks can be turned on, never off. "
+                "omits it; room_page false omits the room's page. My human's words and active marks can be turned on, never off. "
                 "Other fields, owner_words false and marks none are refused here. Unknown values at child start: "
                 "refusal, role default, one event."),
         },
@@ -115,7 +115,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
                     'subagents. input_sources=declared is independent.'
                 )),
         },
-        "workspace_root": {"type": "string", "description": "Parent-readable existing start folder (default parent's), including Git subdirectories for native readers. self_worktree copies a Git worktree root. external_workspace accepts either root or both equal. No access grant."},
+        "workspace_root": {"type": "string", "description": "Existing start folder I can read (default: mine). A reader may start in a Git subfolder; self_worktree copies this folder, so it names a Git worktree root. Grants no access."},
         "write_surface": {
             "type": "string",
             # No empty-string member: Google Gemini's function-calling validator
@@ -126,9 +126,9 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             # self_worktree (the trap behind the read-only-audit cancel-storm). It is NOT
             # an acting VALID_WRITE_SURFACES member — it normalizes to the omit path.
             "enum": ["read_only", "self_worktree", "external_workspace", "genesis"],
-            "description": "read_only (default) keeps native child/nanny read-only. Acting surfaces above require mutative subagents enabled (default ON in advanced/pro). With external_workspace native children write shared files directly.",
+            "description": "read_only (default) keeps native child/nanny read-only. Which acting surfaces are allowed now for my own folder stands in Runtime context (mutative_subagent_surfaces); for another folder self_worktree can differ.",
         },
-        "write_root": {"type": "string", "description": "external_workspace project directory, with or without Git; never runtime data, including installed skills. Omit for a new cooperative shared Git tree. Ignored for self_worktree (source: workspace_root), read_only and genesis (own empty root)."},
+        "write_root": {"type": "string", "description": "Folder whose files an external_workspace child writes directly, shared: an ordinary folder, or inside Git the worktree root (a subfolder is refused: name it in objective). Omitted: workspace_root, else my own folder; work without a folder gets one new Git tree its helpers share. Never runtime data, including installed skills. Other surfaces ignore it."},
         "directory_strategy": {
             "type": "string", "enum": ["direct", "copy"],
             "description": "Acting Agent sessions on ordinary folders: direct (default) edits the source; copy stages scope_paths and returns changes for apply. Omit both for read-only, Ask or Plan (direct without scope equals omission).",
@@ -161,7 +161,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "Checked before queueing. The first session start uses these whole current notes unless it selects its own. "
             "Continuations and replacements reselect. An API child receives only the addresses. "
             "Explicit selections work with declared input. Omit or [] for none."),
-        "protected_paths_grant": {"type": "boolean", "default": False, "description": "Allow the child to modify protected paths in its self_worktree, directly or by applying its own children's patches. Pro runtime mode needs it, Cyber Pro does not, lower modes refuse either way; you still re-check at integration."},
+        "protected_paths_grant": {"type": "boolean", "default": False, "description": "Allow the child to modify protected paths in its self_worktree, directly or by applying its own children's patches. Pro runtime mode needs it, Cyber Pro does not, lower modes refuse either way; I still re-check at integration."},
         "external_tool_grants": {"type": "array", "items": {"type": "string"}, "description": "Optional extension/MCP tool names to grant this mutative child. Denied by default."},
         "allowed_origins": {
             "type": "array", "items": {"type": "string"},
@@ -170,10 +170,10 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         "delegation_intent": {"type": "string", "description": "Whether/how this child should delegate further, including children/grandchildren. Propagates through its delegation budget and prompt; defaults to the parent's intent."},
         "may_mutate": {"type": "boolean", "default": False, "description": "Intent to allow this child acting descendants; ordinary mutative-subagent gating and depth/active caps still apply."},
         "may_fan_out": {"type": "boolean", "default": True, "description": "Whether this child may have more than one direct child: false allows one admitted in its whole lifetime, a finished one included. The per-root active cap still applies."},
-        "max_children": {"type": "integer", "default": 0, "description": "Optional cap on how many direct children this child may have admitted in its whole lifetime, finished ones included; a start past it is refused (0 = inherit your cap; never above it)."},
+        "max_children": {"type": "integer", "default": 0, "description": "Cap on the direct children this child may ever start, finished ones included; a start past it is refused (0 = inherit my cap; never above it)."},
         "requested_depth": {
             "type": "integer", "default": 0,
-            "description": "Intended absolute nesting depth from root=0 (child=1, grandchild=2, great-grandchild=3). Recorded as your request; never changes configured caps. Root reports requested/permitted/achieved. 0/omitted: no request.",
+            "description": "Intended absolute nesting depth from root=0 (child=1, grandchild=2). Recorded as my request; never changes configured caps. 0/omitted: no request.",
         },
         "required_capabilities": {
             "type": "array",
@@ -198,7 +198,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "type": "array",
             "items": {"type": "string"},
             "description": (
-                "Checkable done claims as strings; omit unless you can name real checks. "
+                "Checkable done claims as strings; omit unless I can name real checks. "
                 "Contract acceptance_claims assigns IDs claim_1..N in order. "
                 "verify_and_record links receipts by criterion_id for per-claim support at absorption. Parent claims are NEVER inherited. "
                 "Omitted, empty or blank means no claims."
@@ -284,7 +284,7 @@ def _shape_problems(params: Dict[str, Any], unsupported: Any) -> tuple[list[str]
         problems.append(effort_error.removeprefix(SCHEDULE_REFUSAL))
     view = params.get("memory_view")
     if isinstance(view, dict) and (view.get("owner_words") is False or view.get("marks") == "none"):
-        problems.append("memory_view only widens a child's view; it keeps my human's words and the marks in force.")
+        problems.append("memory_view cannot take away your human's words or the marks in force.")
     if isinstance(view, dict) and not set(view) <= set(MEMORY_VIEW_FIELDS):
         problems.append(f"memory_view fields are {', '.join(MEMORY_VIEW_FIELDS)} "
                         f"(got: {', '.join(sorted(map(str, set(view) - set(MEMORY_VIEW_FIELDS))))}).")

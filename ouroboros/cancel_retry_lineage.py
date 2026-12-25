@@ -1,11 +1,38 @@
-"""Prove reciprocal timeout-retry identity for cancellation and latch recovery."""
+"""Prove cancellation ancestry and reciprocal timeout-retry identity."""
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 
 class CancelIntentLineageIndeterminate(RuntimeError):
-    """A historical id points through an invalid timeout-retry chain."""
+    """Task lineage cannot be established from its parent or timeout-retry links."""
+
+
+def strict_parent_reader(drive_root):
+    """Legacy parent links, one strict result read per visited task; store contention propagates."""
+    from ouroboros.task_results import load_task_result
+
+    def parent_of(current):
+        if (row := load_task_result(drive_root, current, strict=True)) is None:
+            raise CancelIntentLineageIndeterminate(f"the lineage row of {current} is absent")
+        return str(row.get("parent_task_id") or "").strip()
+
+    return parent_of
+
+
+def first_stop_ancestor(task_id: str, tree_root_id: str, candidates: set[str],
+                        parent_of: Callable[[str], str]) -> str | None:
+    """Match the bound tree root first, then parents up to that root; a missing link must raise in the reader."""
+    ancestor = tree_root_id if tree_root_id != task_id else ""
+    current, seen = task_id, {task_id}
+    while ancestor not in candidates:
+        ancestor = current = parent_of(current)
+        if not ancestor or ancestor == tree_root_id:
+            return None
+        if ancestor in seen:
+            raise CancelIntentLineageIndeterminate(f"the parent chain of {task_id} returns to {ancestor}")
+        seen.add(ancestor)
+    return ancestor
 
 
 # Integrity bound, not a retry policy. Even damaged stored chains cannot scan history.

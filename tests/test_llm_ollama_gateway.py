@@ -2,7 +2,6 @@
 
 Synthetic transports only: every server here is a function of the request.
 """
-import asyncio
 import hashlib
 import json
 
@@ -25,10 +24,8 @@ def world(monkeypatch):
     monkeypatch.setattr(config, "runtime_settings", lambda: settings)
     monkeypatch.setattr(llm_routing, "runtime_setting", settings.get)
 
-    def send(model=MODEL, *, asynchronous=False):
+    def send(model=MODEL):
         client = LLMClient()
-        if asynchronous:
-            return asyncio.run(client.chat_async(MESSAGES, model=model))
         return client.chat(MESSAGES, model=model)
 
     send.settings = settings
@@ -76,32 +73,29 @@ WITHHELD = {
 }
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("reply", sorted(NO_INFORMATION))
-def test_a_read_that_states_nothing_needs_the_connections_consent(install_http, world, reply, asynchronous):
+def test_a_read_that_states_nothing_needs_the_connections_consent(install_http, world, reply):
     from ouroboros.llm_ollama_guard import UnidentifiedRouteWithheld
     from ouroboros.loop_llm_call import classify_llm_exception
 
     server = install_http(GatewayHTTP(NO_INFORMATION[reply]))
     with pytest.raises(UnidentifiedRouteWithheld) as refused:
-        world(asynchronous=asynchronous)
+        world()
     verdict = classify_llm_exception(refused.value)
     assert (refused.value.code, verdict.kind, verdict.retry_same_request) == ("ollama_guard_consent", "bad_request", False)
     assert "Continue via the compatible API without confirmation that history is preserved" in str(refused.value)
     assert "OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED" in str(refused.value) and "nothing was sent" in str(refused.value)
     assert server.chats == [], "no generation"
     world.settings["OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED"] = GATEWAY
-    message, usage = world(asynchronous=asynchronous)
+    message, usage = world()
     assert message["content"] == "from the gateway" and server.chats == ["/v1/chat/completions"]
     assert "did not show which program" in usage["route_caution"] and "by your consent" in usage["route_caution"]
     assert "may shorten" in usage["route_caution"] and "route_notice" not in usage
     assert not any(path.startswith("/api/chat") for _, path in server.paths)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("reply", sorted(WITHHELD))
-def test_a_busy_unreachable_or_cut_short_read_withholds_the_send_whatever_was_allowed(
-        install_http, world, reply, asynchronous):
+def test_a_busy_unreachable_or_cut_short_read_withholds_the_send_whatever_was_allowed(install_http, world, reply):
     from ouroboros.llm_ollama_guard import UnidentifiedRouteWithheld
     from ouroboros.llm_ollama import OllamaRouteUnsettledError
 
@@ -109,7 +103,7 @@ def test_a_busy_unreachable_or_cut_short_read_withholds_the_send_whatever_was_al
     server = install_http(GatewayHTTP(WITHHELD[reply]))
     for _ in range(3):  # asking again changes nothing
         with pytest.raises(OllamaRouteUnsettledError) as held:
-            world(asynchronous=asynchronous)
+            world()
         assert not isinstance(held.value, UnidentifiedRouteWithheld) and "not sent" in str(held.value)
     assert server.chats == [] and server.paths == [("GET", "/api/version")] * 3
 
@@ -151,28 +145,27 @@ def test_signs_of_ollama_without_its_model_metadata_withhold_the_send(install_ht
     assert native.posts == [] and gateway.chats == [] and "native_protocols" not in _store()
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_a_saved_identity_never_replaces_this_sends_own_read(install_http, world, asynchronous):
+def test_a_saved_identity_never_replaces_this_sends_own_read(install_http, world):
     """Ollama was identified and saved; the same connection's next read is refused: no native send on the saved
     word, no /v1 on the consent, and the saved route is not retired by silence."""
     from ouroboros import llm_ollama
     from ouroboros.llm_ollama_guard import UnidentifiedRouteWithheld
 
     native = install_http(OllamaHTTP())
-    assert world(asynchronous=asynchronous)[0]["content"] == "391"
+    assert world()[0]["content"] == "391"
     assert len(native.posts) == 1
     world.settings["OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED"] = GATEWAY
     silent = install_http(GatewayHTTP(httpx.Response(403, text="Forbidden")))
     for _ in range(2):
         with pytest.raises(UnidentifiedRouteWithheld) as held:
-            world(asynchronous=asynchronous)
+            world()
         assert held.value.code == "ollama_guard_held"
     assert silent.chats == [] and len(native.posts) == 1
     assert [row["protocol"] for row in _store()["native_protocols"].values()] == ["ollama"]
     # The reverse: a saved negative word does not keep /v1 once Ollama answers this send.
     llm_ollama._rejected.clear()
     native = install_http(OllamaHTTP())
-    assert world(asynchronous=asynchronous)[0]["content"] == "391" and len(native.posts) == 1
+    assert world()[0]["content"] == "391" and len(native.posts) == 1
 
 
 @pytest.mark.parametrize("change", ["key", "query", "header", "model", "renamed", "userinfo", "spelling"])
@@ -1217,10 +1210,9 @@ def test_settings_reads_an_old_ollamas_needed_release_and_a_check_of_the_endpoin
     assert "checked" not in fact() and fact()["ollama"]["version"] == "0.40.16", "another endpoint at the same address"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("meanwhile", ["ollama seen there", "another program named", "still unnamed", "consent withdrawn"])
 def test_a_send_that_waited_for_its_slot_is_decided_by_its_check_after_the_wait(
-        install_http, world, monkeypatch, tmp_path, asynchronous, meanwhile):
+        install_http, world, monkeypatch, tmp_path, meanwhile):
     """Admitted by consent, then queued for its model slot: the read made after the slot and the owner's consent as
     it stands then decide this send; the answer and the consent it had before the wait decide nothing."""
     from ouroboros import model_concurrency as slots, usage_accounting as ua
@@ -1249,13 +1241,13 @@ def test_a_send_that_waited_for_its_slot_is_decided_by_its_check_after_the_wait(
     with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="queue", root_task_id="queue")):
         if meanwhile in ("ollama seen there", "consent withdrawn"):
             with pytest.raises(UnidentifiedRouteWithheld) as held:
-                world(asynchronous=asynchronous)
+                world()
             code = "ollama_guard_held" if meanwhile == "ollama seen there" else "ollama_guard_consent"
             assert held.value.code == code and gateway.chats == []
             [prepared] = attempt_rows_in_start_order(tmp_path)
             assert prepared["state"] == "released", "nothing was sent, and the prepared request is given back"
         else:
-            message, usage = world(asynchronous=asynchronous)
+            message, usage = world()
             named = meanwhile == "another program named"
             assert message["content"] == ("from llama.cpp" if named else "from the gateway")
             assert ("route_caution" in usage) is not named, "the usage says what the last check found"
@@ -1286,21 +1278,21 @@ def test_a_refusal_only_history_proves_no_prior_route(installed):
 
 
 def test_an_unreadable_store_defers_every_decision_that_needs_it(installed, install_http, monkeypatch):
-    """An existing evidence store that cannot be parsed is unknown, never empty: the migration snapshot defers
+    """An existing evidence store that was not read is unknown, never empty: the migration snapshot defers
     unstamped, a retirement raises, Settings keeps working with honest facts, and a send whose admission the
     store would decide is withheld — nothing is admitted from an imagined empty store, and no guard write
-    'repairs' the file by overwriting it."""
+    takes its place. (A damaged one starts anew: tests/test_capability_evidence_transaction.py.)"""
     from ouroboros import capability_evidence as ce
     from ouroboros import startup_migrations as boot
     from ouroboros.llm_ollama import OllamaRouteUnsettledError
-    from ouroboros.llm_ollama_guard import (EvidenceStoreUnavailable, connection_facts, retire_prior_routes,
-                                            store_checked)
+    from ouroboros.llm_ollama_guard import connection_facts, note_ollama, retire_prior_routes, store_checked
 
     root = _left_serving(installed(SAVED))
     path = ce._store_path(root)
     good = path.read_text(encoding="utf-8")
-    path.write_text("{corrupt", encoding="utf-8")
-    with pytest.raises(EvidenceStoreUnavailable):
+    path.unlink()
+    path.mkdir()  # every platform refuses to open it as a file
+    with pytest.raises(OSError):
         store_checked(root)
     assert boot.record_prior_compatible_routes(root, earlier_body=True) is None
     assert "prior_compatible_routes_generation" not in boot.watermarks(root), "deferred, not judged"
@@ -1312,7 +1304,9 @@ def test_an_unreadable_store_defers_every_decision_that_needs_it(installed, inst
     assert "evidence store could not be read" in str(withheld.value)
     facts = connection_facts("openai-compatible", GATEWAY, GATEWAY)["unidentified"]
     assert facts["evidence"] == "unreadable" and facts["admission"] == "consent"
-    assert path.read_text(encoding="utf-8") == "{corrupt", "no guard write overwrote the unreadable store"
+    assert not note_ollama({"base_url": GATEWAY}, "0.12", "a send")
+    assert path.is_dir(), "no guard write took the unread store's place"
+    path.rmdir()
     path.write_text(good, encoding="utf-8")
     assert boot.record_prior_compatible_routes(root, earlier_body=True) == 2, "the deferred snapshot returns with the store"
 
@@ -1353,9 +1347,8 @@ def test_metadata_reads_keep_a_queried_base_verbatim():
         "http://h.lan:8080/tenant/api/show?" + QUERY), "order, repeats and escapes stay as written"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("keyless", [False, True])
-def test_the_sdk_client_composes_each_path_before_the_base_query(asynchronous, keyless):
+def test_the_sdk_client_composes_each_path_before_the_base_query(keyless):
     """The other side of ``test_metadata_reads_keep_a_queried_base_verbatim``: the stock SDK concatenates each
     subpath after a base's raw path, query inside it, which would fold ``/chat/completions`` into the query's
     value: another tenant than the read permitting the send. The client the route builds keeps the query bytes
@@ -1372,24 +1365,15 @@ def test_the_sdk_client_composes_each_path_before_the_base_query(asynchronous, k
         asked.append(request)
         return _chat_completion("from the gateway")
 
-    http_client = (httpx.AsyncClient if asynchronous else httpx.Client)(transport=httpx.MockTransport(gateway),
-                                                                         trust_env=False)
-    client = openai_client_class(target, async_client=asynchronous)(
+    http_client = httpx.Client(transport=httpx.MockTransport(gateway), trust_env=False)
+    client = openai_client_class(target)(
         base_url=base_url, api_key=target["api_key"], http_client=http_client, max_retries=0)
     copy = client.with_options(timeout=5)
     ask = lambda sdk: sdk.chat.completions.create(model="mock-model", messages=MESSAGES)  # noqa: E731
-    if asynchronous:
-        async def both():
-            try:
-                return [await ask(sdk) for sdk in (client, copy)]
-            finally:
-                await client.close()
-        replies = asyncio.run(both())
-    else:
-        try:
-            replies = [ask(sdk) for sdk in (client, copy)]
-        finally:
-            client.close()
+    try:
+        replies = [ask(sdk) for sdk in (client, copy)]
+    finally:
+        client.close()
     assert [reply.choices[0].message.content for reply in replies] == ["from the gateway"] * 2
     assert [request.url.raw_path for request in asked] == [b"/tenant/v1/chat/completions?" + QUERY.encode()] * 2
     assert all(("authorization" in request.headers) is not keyless for request in asked)
@@ -1410,19 +1394,17 @@ def test_only_a_private_compatible_address_with_a_query_takes_the_query_form():
                                ("openrouter", private + "?route=1"), ("deepseek", private + "?route=1")):
         for keyless in (False, True):
             target = {"provider": provider, "base_url": base_url, "keyless": keyless, "api_key": "" if keyless else "k"}
-            classes = (openai_client_class(target), openai_client_class(target, async_client=True))
-            assert (classes[0] is openai.OpenAI, classes[1] is openai.AsyncOpenAI) == (not keyless, not keyless), target
-            assert not any(cls.__name__.startswith("Queried") for cls in classes), target
+            built = openai_client_class(target)
+            assert (built is openai.OpenAI) is not keyless and not built.__name__.startswith("Queried"), target
     queried = openai_client_class({"provider": "openai-compatible", "base_url": private + "?route=1", "api_key": "k"})
     assert issubclass(queried, openai.OpenAI) and queried.__name__ == "QueriedOpenAI"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("no_proxy", [False, True])
-def test_the_permitted_chat_and_its_read_name_one_connection(install_http, world, no_proxy, asynchronous):
+def test_the_permitted_chat_and_its_read_name_one_connection(install_http, world, no_proxy):
     """The read that permits a compatible send keeps the base's own prefix and query verbatim (``_url``); the
-    client the route builds composes each path before the same query bytes, so on both transport lanes of both
-    clients the metadata reads and the permitted chat name one connection: one origin, one prefix, one query
+    client the route builds composes each path before the same query bytes, so on both transport lanes the
+    metadata reads and the permitted chat name one connection: one origin, one prefix, one query
     with its order, repeats and escapes."""
     from ouroboros.llm import LLMClient
 
@@ -1430,10 +1412,7 @@ def test_the_permitted_chat_and_its_read_name_one_connection(install_http, world
     world.settings["OPENAI_COMPATIBLE_BASE_URL"] = address
     world.settings["OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED"] = address
     server = install_http(GatewayHTTP())
-    if asynchronous:
-        message, usage = asyncio.run(LLMClient().chat_async(MESSAGES, model=MODEL, no_proxy=no_proxy))
-    else:
-        message, usage = LLMClient().chat(MESSAGES, model=MODEL, no_proxy=no_proxy)
+    message, usage = LLMClient().chat(MESSAGES, model=MODEL, no_proxy=no_proxy)
     assert message["content"] == "from the gateway" and "route_caution" in usage
     version = next(request.url for request in server.requests if request.url.path == "/tenant/api/version")
     chat = next(request.url for request in server.requests if request.method == "POST")

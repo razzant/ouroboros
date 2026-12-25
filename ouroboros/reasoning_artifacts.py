@@ -369,7 +369,7 @@ def sealed_reasoning_pin_fact(messages: List[Any], model: Any) -> Optional[dict]
     return {"sealed": True, "artifact": label} if label else None
 
 
-# Pin disclosure slot: a ContextVar isolates threads AND concurrent asyncio tasks.
+# Pin disclosure slot: a ContextVar isolates concurrent calls.
 # It lives beside the fact it carries, so the producer (llm_attempt, on send
 # success) and the reader (llm_openai_compatible, on usage assembly) share it
 # without either leaf importing the other.

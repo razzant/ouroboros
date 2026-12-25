@@ -1522,6 +1522,10 @@ def test_auto_grant_if_enabled_marks_granted_when_toggle_on(tmp_path, monkeypatc
         review=SkillReviewState(status="pass", content_hash="hash-a"),
     )
 
+    with monkeypatch.context() as patch:  # what admitted the files stands without its grants: the page asks for them
+        patch.setattr("ouroboros.skill_loader.save_skill_grants", lambda *_a, **_k: (_ for _ in ()).throw(OSError("injected")))
+        assert auto_grant_if_enabled(drive_root, skill).granted is False
+
     outcome = auto_grant_if_enabled(drive_root, skill)
 
     assert outcome.granted is True

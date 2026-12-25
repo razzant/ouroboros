@@ -71,7 +71,6 @@ def quiet_tick(tmp_path, monkeypatch):
     monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [time.time()])
     monkeypatch.setattr(sm, "_LAST_COPY_RETIREMENT", dict.fromkeys(sm._LAST_COPY_RETIREMENT, float("inf")))
     monkeypatch.setitem(subscription_census._PASS, "dispatched", time.time())  # its own cadence: not this fixture's
-    monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     # Not this fixture's duty: the real child's own thread would outlive the test (it has its own tests).
     monkeypatch.setattr(sm, "_tick_maintenance_child", lambda: None)
     monkeypatch.setattr(queue, "RUNNING", {})
@@ -607,8 +606,10 @@ def test_receipt_sweep_reports_exact_ownership_store_failure(receipt_sweep, tmp_
         assert queue.task_has_live_ownership(broken) is True
         run_pass()
         assert sm._STEP_FAILURES == {step: 2}
-        assert any(record.exc_info and record.exc_info[1] is fault and step in record.getMessage()
-                   for record in caplog.records)
+        # Its kind, words and reason: the refusal is kept without the stack that would hold every body the pass read.
+        assert [(type(exc), str(exc), getattr(exc, "reason", None)) for record in caplog.records
+                if step in record.getMessage() and (exc := (record.exc_info or (None, None))[1])] == [
+            (type(fault), str(fault), getattr(fault, "reason", None))]
         assert task_results.load_task_result(tmp_path, healthy)["delegated_runs_unreconciled"] == []
         assert _receipts(tmp_path) == [broken]
         with store.open_store(tmp_path, write=False) as txn:
@@ -1051,7 +1052,6 @@ def test_startup_custody_still_runs_inline_and_starts_no_maintenance_thread(tmp_
 
     order: list = []
     monkeypatch.setattr(sm, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     monkeypatch.setattr(pc, "reap_orphaned_processes",
                         lambda root, **kw: order.append(("reap", threading.current_thread().name)) or [])
     monkeypatch.setattr(sm, "_reconcile_delegated_runs",

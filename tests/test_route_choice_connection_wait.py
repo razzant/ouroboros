@@ -78,7 +78,7 @@ def test_a_gone_connection_walks_the_chain_then_waits_for_the_owner_instead_of_f
     saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL=PRIMARY, OUROBOROS_MODEL_FALLBACKS=FALLBACK, OPENAI_API_KEY="key")
     asked = []
 
-    def owner_switches(self, llm, error, kwargs, caller_cancel=None, *, after_fallback_walk=False):
+    def owner_switches(self, llm, error, kwargs, *, after_fallback_walk=False):
         assert after_fallback_walk is True and llm.sent == [PRIMARY, FALLBACK]
         assert isinstance(error, ConnectionUnavailable)
         asked.append((model_wait.model_wait_reason(error), kwargs["model"], kwargs["model_role"],
@@ -109,7 +109,7 @@ def test_without_configured_routes_the_card_opens_on_the_refusal_itself(data_roo
     saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL=PRIMARY, OUROBOROS_MODEL_FALLBACKS="", OPENAI_API_KEY="key")
     asked = []
 
-    def owner_retries_after_re_enabling(self, llm, error, kwargs, caller_cancel=None, *, after_fallback_walk=False):
+    def owner_retries_after_re_enabling(self, llm, error, kwargs, *, after_fallback_walk=False):
         assert after_fallback_walk is False and llm.sent == [PRIMARY]
         asked.append(model_wait.model_wait_reason(error))
         llm.gone.discard(kwargs["model"])  # the owner re-enabled the connection in Settings and pressed Try again

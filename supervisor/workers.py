@@ -22,6 +22,7 @@ from supervisor.message_bus import coerce_chat_identity  # noqa: F401 -- worker_
 from ouroboros.config import DATA_DIR, REPO_DIR as CONFIG_REPO_DIR, WORKER_SPAWN_GRACE_SEC
 from ouroboros.depth_evidence import parse_task_depth
 from ouroboros.model_wait import record_execution_close, stamp_execution_handoff
+from ouroboros.platform_layer import IS_WINDOWS
 from ouroboros.review_owner_custody import (
     reconcile_confirmed_dead_review_owners as _reconcile_review_owners,
 )
@@ -297,6 +298,7 @@ WORKERS: Dict[int, Worker] = {}
 PENDING: List[Dict[str, Any]] = []
 RUNNING: Dict[str, Dict[str, Any]] = {}
 QUEUE_SEQ_COUNTER_REF: Dict[str, int] = {"value": 0}
+STOP_OWED: set = set()  # queued rows this pass left to their Stop's own custody: no candidates (``_drop_cancelled_pending``)
 
 # Shared queue lock; queue.py owns the canonical definition.
 from supervisor.queue import _queue_lock
@@ -935,12 +937,11 @@ def _retry_claim_matches(task: Any, intent: Any) -> bool:
     """Prove that a refused claim is this process's exact marker claim."""
     if not _retry_claim_identity(task, intent):
         return False
+    from ouroboros.cancel_intents import claim_is_ours
+
     raw = task.get(_TERMINALIZATION_RETRY_FIELD)
     try:
-        return (
-            int(raw.get("claim_generation")) == int(intent.get("generation"))
-            and int(raw.get("claim_pid")) == int(intent.get("claim_pid")) == os.getpid()
-        )
+        return int(raw.get("claim_generation")) == int(intent.get("generation")) and claim_is_ours(intent)
     except (TypeError, ValueError, OverflowError):
         return False
 
@@ -1448,7 +1449,10 @@ def _tear_down_slots(doomed: List[Worker]) -> None:
     """Kill, join and close the doomed slots' processes (an inline executor's pseudo-slot: a cooperative stop)."""
     for w in doomed:
         if w.proc.pid:
-            kill_worker_tree(w.proc.pid)
+            # A dead worker's number may be a stranger's by now. Windows gives it to nobody while its handle is
+            # held here, and there it still leads to what that worker left.
+            if IS_WINDOWS or w.proc.is_alive():
+                kill_worker_tree(w.proc.pid)
         elif w.proc.is_alive():
             w.proc.terminate()
     for w in doomed:
@@ -1905,6 +1909,8 @@ def _settle_cancelled_pending_row(
         """Allow publication only while an unresolved claim is still ours."""
         if not claim or not claim.get("request_id") or active_intents is None:
             return False
+        from ouroboros.cancel_intents import claim_is_ours
+
         current = _read_pending_cancel_intents(active_intents, assignment)
         if current is None:
             return False
@@ -1915,7 +1921,7 @@ def _settle_cancelled_pending_row(
                 and current.get("state") == "claimed"
                 and str(current.get("request_id") or "") == str(claim.get("request_id") or "")
                 and int(current.get("generation") or 0) == int(claim.get("generation") or 0)
-                and int(current.get("claim_pid") or 0) == os.getpid()
+                and claim_is_ours(current)
                 and str(current.get("claim_owner") or "") == "pending_drop"
             )
         except (TypeError, ValueError, OverflowError):
@@ -2099,22 +2105,19 @@ def _drop_cancelled_pending() -> bool:
     """Remove pending tasks cancelled/finished between scheduling and assignment
     so a cancelled subagent never actually starts. Caller holds _queue_lock.
 
-    The pre-assignment consult of the durable cancel-intent projection (phase A):
-    a task with an active intent (or a legacy ``cancel_requested`` latch file) is
-    settled as ``cancelled`` with a reconstructed — usually confirmed pre-start
-    zero — cost, never assigned to a worker.  Return ``False`` when the
-    projection cannot be read authoritatively; the caller must then abort the
-    assignment pass before selecting a worker.
+    A task with an active cancel intent (or a legacy ``cancel_requested`` latch file) is
+    never assigned to a worker. One that never ran is settled here as ``cancelled`` with a
+    reconstructed cost. One that may have run stays queued (``STOP_OWED``): its Stop first
+    saves what it left, which cannot run under the lock, so its custody settles it. ``False``:
+    the projection cannot be read authoritatively, and the caller aborts the pass.
 
-    It settles under the SAME rules ``cancel_task_custody`` follows, because it
-    cannot call custody (the caller already holds ``_queue_lock``, which custody
-    takes): the STORED status decides the outcome (a task that completed keeps
-    its result), a durable write that FAILS leaves the intent active for the
-    watchdog instead of publishing a cancellation that was never persisted, and
-    the intent's ``requested_by`` stamps ``parent_decision`` at the OUTCOME — a
-    parent whose reminder is silenced by that field would otherwise keep nagging
-    about a child it cancelled itself.
+    It settles under the SAME rules ``cancel_task_custody`` follows, which takes the
+    lock the caller holds: the STORED status decides the outcome, a durable write that
+    FAILS leaves the intent active for the watchdog, and the intent's ``requested_by``
+    stamps ``parent_decision`` at the OUTCOME, or a parent would keep nagging about a
+    child it cancelled itself.
     """
+    STOP_OWED.clear()
     if not PENDING:
         return True
     try:
@@ -2125,7 +2128,7 @@ def _drop_cancelled_pending() -> bool:
             write_task_result,
         )
         from supervisor.ended_work_helpers import closes_only_parked_row
-        from supervisor.restart_retention import conserve_unreadable_pending
+        from supervisor.restart_retention import conserve_unreadable_pending, never_started
         from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
     except Exception:
         log.error(
@@ -2244,8 +2247,10 @@ def _drop_cancelled_pending() -> bool:
         ):
             survivors.append(t)
             continue
-        if closes_only_parked_row(current_intents.get(tid)):
-            survivors.append(t)  # its settlement rechecks the row and captures off Q (``ended_work_helpers``)
+        if closes_only_parked_row(current_intents.get(tid)) or (
+                tid in current_intents and marker is None and not never_started(t)):
+            survivors.append(t)  # its settlement saves the row's work off Q (``ended_work_helpers``)
+            STOP_OWED.add(tid)
             continue
         if tid and (
             status == STATUS_CANCEL_REQUESTED or tid in current_intents

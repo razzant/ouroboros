@@ -39,9 +39,9 @@ def test_finish_gist_rule_reaches_every_real_tool_projection(tmp_path, dialect):
     assert "answer" in lead and "answer_sha256" in lead and "summary" in lead
     assert "\n\n" + expected + "\n\n" in schema["function"]["description"]
     field = schema["function"]["parameters"]["properties"]["summary"]
-    assert field["description"].startswith("The gist, as this tool's description says; a held cause takes precedence.")
+    assert field["description"] == "The gist, as said above."
     # Fresh owner-source selection is explained at the held-draft offer, not on every request.
-    selector = {"type": "string", "description": "Exact offered retained or whole held response hash."}
+    selector = {"type": "string", "description": "The hash the host named for a whole reply of mine it keeps."}
     assert schema["function"]["parameters"]["properties"]["answer_sha256"] == selector
     if dialect == "openai_function":
         projected = LLMClient._sanitize_chat_completion_tools([schema])[0]["function"]
@@ -78,7 +78,6 @@ _SCHEDULE_PRECALL = (
     "sessions/Continue may carry whole eligible linked rows",
     "First session start: persistent=owner's verbatim opt-in",
     "Owner picks computer",
-    "delegate_start(subagent_id=id,continue_from=run,prompt='') may redo work",
     "read the handoff",
 )
 
@@ -183,11 +182,45 @@ _STRUCTURE = {
 }
 
 
+@pytest.mark.parametrize("tool, field, words", [
+    ("pause_task", "", "The work's own agent sessions are asked to stop and what they did is kept"),
+    ("journal_write", "", "Writing it sends nobody a message."),
+    ("delegate_to_ouroboros", "cost_ceiling_usd", "beside its own per-work limit, which always holds"),
+    ("schedule_subagent", "supervisor", "never a temporary fallback"),
+    ("schedule_subagent", "memory_view", "room_page false omits the room's page"),
+])
+def test_a_description_names_the_effect_its_code_has(tmp_path, tool, field, words):
+    """Each once said the opposite, or left out what the caller pays for: a stop, a digest, a second limit, a route, a page."""
+    schema = ToolRegistry(repo_dir=tmp_path / "repo", drive_root=tmp_path / "data").get_schema_by_name(tool)["function"]
+    assert words in (schema["parameters"]["properties"][field]["description"] if field else schema["description"])
+
+
 def _without_prose(value):
     if isinstance(value, dict):
         return {key: _without_prose(item) for key, item in value.items()
                 if not (key == "description" and isinstance(item, str))}
     return [_without_prose(item) for item in value] if isinstance(value, list) else value
+
+
+@pytest.mark.parametrize("profile", ["readonly", "acting"])
+def test_a_helpers_finish_offers_only_what_its_ending_has(tmp_path, profile):
+    """A helper reports to its parent. Silence, a gist for my human, folded words, a review's choice and whose work the
+    final is about belong to a root's ending: the helper's form shows none of them, in no field and no sentence. A call
+    that sends one all the same is answered by the tool as before, never refused as an unknown argument."""
+    from ouroboros.tools.control import GIST_RULE
+
+    registry = ToolRegistry(repo_dir=tmp_path / "repo", drive_root=tmp_path / "data")
+    whole = registry.get_schema_by_name("finish_task")["function"]
+    registry._ctx.task_constraint = _PROFILES[profile]
+    form = registry.get_schema_by_name("finish_task")["function"]
+    assert set(whole["parameters"]["properties"]) - set(form["parameters"]["properties"]) == {
+        "pending_review", "about_work", "silent", "summary", "fold_read"}
+    assert "silent" in whole["description"] and GIST_RULE in whole["description"]
+    said = json.dumps(form)
+    assert not [word for word in ("silent", "summary", "gist", "visible", "Continue", "escalate", "\\n\\n\\n") if word in said], said
+    assert "The complete reply to my parent" in said and "stop: a step is still open" in said
+    result = registry.execute_result("finish_task", {"action": "finish", "answer": "Done.", "summary": "What it did."})
+    assert "unsupported argument" not in result.text, result.text
 
 
 @pytest.mark.parametrize("profile", sorted(_PROFILES))
@@ -328,7 +361,7 @@ def test_nano_selected_schedule_lead_stands_without_other_delegation_leads(subte
             custom = next(tool["custom"]["description"] for tool in project_function_tools_to_openai_custom(schemas).wire_tools()
                           if tool["custom"]["name"] == "schedule_subagent")
             assert custom.startswith(" ".join(function["description"].split()) + "\n")
-            for condition in (*_SCHEDULE_PRECALL, "write_root or workspace_root (match if both), else new Git tree",
+            for condition in (*_SCHEDULE_PRECALL, "write_root or workspace_root (match if both), else my folder",
                               "Default native READ-ONLY", "no other writes or shell/review/runtime/skills",
                               "ACTING write_surface: self_worktree",
                               "configured access or access='readonly'", "private evidence-only copies"):

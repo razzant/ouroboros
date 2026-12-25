@@ -23,7 +23,6 @@ Regenerating (deliberate re-baselining only — every diff must be explained):
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import contextvars
 import copy
@@ -92,6 +91,7 @@ _ROUTE_ENV_NAMES = (
     "OUROBOROS_MODEL_CONTEXT_WINDOWS",
     "OUROBOROS_PROCESSING_PREFERENCE",
     "OUROBOROS_MODEL_PROCESSING_PREFERENCES",
+    "OUROBOROS_PROXY_LOOKUP_FORBIDDEN",
 )
 
 # Class-level caches LLMClient uses as process-global memory. Reset per case.
@@ -219,22 +219,8 @@ class _FakeCompletions:
         return _resolve_step(step)
 
 
-class _FakeAsyncCompletions:
-    def __init__(self, client: "_FakeOpenAI") -> None:
-        self._client = client
-
-    async def create(self, **kwargs: Any) -> Any:
-        step = self._client.recorder.record(
-            "async_openai.chat.completions.create",
-            payload=kwargs,
-            client=self._client.observed,
-        )
-        return _resolve_step(step)
-
-
 class _FakeOpenAI:
     recorder: _Recorder
-    is_async = False
 
     def __init__(self, **kwargs: Any) -> None:
         http_client = kwargs.get("http_client")
@@ -250,20 +236,16 @@ class _FakeOpenAI:
         }
         self._options: Dict[str, Any] = {}
         chat = types.SimpleNamespace()
-        chat.completions = _FakeAsyncCompletions(self) if self.is_async else _FakeCompletions(self)
+        chat.completions = _FakeCompletions(self)
         self.chat = chat
 
     def with_options(self, **options: Any) -> "_FakeOpenAI":
         clone = copy.copy(self)
         clone.observed = dict(self.observed, request_options=_jsonable(options))
         chat = types.SimpleNamespace()
-        chat.completions = _FakeAsyncCompletions(clone) if self.is_async else _FakeCompletions(clone)
+        chat.completions = _FakeCompletions(clone)
         clone.chat = chat
         return clone
-
-
-class _FakeAsyncOpenAI(_FakeOpenAI):
-    is_async = True
 
 
 class _FakeHttpxClient:
@@ -284,9 +266,6 @@ class _FakeHttpxClient:
         }
 
     def close(self) -> None:
-        return None
-
-    async def aclose(self) -> None:
         return None
 
 
@@ -313,12 +292,11 @@ def _install_fakes(stack: contextlib.ExitStack, recorder: _Recorder, spec: Dict[
     import requests
 
     openai_cls = type("_CaseOpenAI", (_FakeOpenAI,), {"recorder": recorder})
-    async_cls = type("_CaseAsyncOpenAI", (_FakeAsyncOpenAI,), {"recorder": recorder})
     httpx_cls = type("_CaseHttpx", (_FakeHttpxClient,), {"recorder": recorder})
     stack.enter_context(mock.patch("openai.OpenAI", openai_cls))
-    stack.enter_context(mock.patch("openai.AsyncOpenAI", async_cls))
     stack.enter_context(mock.patch.object(httpx, "Client", httpx_cls))
-    stack.enter_context(mock.patch.object(httpx, "AsyncClient", httpx_cls))
+    for lookup in ("getproxies", "getproxies_environment"):  # no proxy of the host in a recorded route
+        stack.enter_context(mock.patch(f"urllib.request.{lookup}", dict))
     if spec.get("model_operation"):
         _install_model_operation_fake(stack, recorder, spec)
 
@@ -555,11 +533,7 @@ def _call_route(client: LLMClient, call: Dict[str, Any]) -> Any:
             }},
         )
     if kind == "method":
-        bound = getattr(client, call["name"])
-        result = bound(**(call.get("kwargs") or {}))
-        if asyncio.iscoroutine(result):
-            return asyncio.run(result)
-        return result
+        return getattr(client, call["name"])(**(call.get("kwargs") or {}))
     if kind == "function":
         return getattr(llm_module, call["name"])(**(call.get("kwargs") or {}))
     if kind == "sequence":
@@ -710,9 +684,8 @@ _WIRE_CASES = [case for case in _CASES if case['id'] in {
     'openrouter.dispatch.happy_path', 'openai.dispatch.happy_path',
     'compatible.dispatch.happy_path', 'cloudru.dispatch.happy_path',
     'minimax.dispatch.happy_path', 'anthropic.dispatch.happy_path',
-    'gigachat.dispatch.happy_path', 'gigachat.dispatch.async_thread_offload',
-    'anthropic.payload.async_thread_offload', 'fallback.async.preserves_tools',
-    'fallback.async.no_proxy_client',
+    'gigachat.dispatch.happy_path', 'openrouter.dispatch.tool_call_response',
+    'openrouter.dispatch.no_proxy_client',
 }]
 
 
@@ -930,15 +903,14 @@ def test_no_send_path_carries_a_host_only_field(key, monkeypatch, install_http):
     wires["openai.responses"] = json.dumps(sent[0]["input"], ensure_ascii=False)
     from tests._ollama import OllamaHTTP, chat
 
-    for asynchronous in (False, True):
-        for stream in (False, True):
-            native = _carrying(key, [{"role": "user", "content": "Hi."}] + user_data)
-            before = copy.deepcopy(native)
-            server = install_http(OllamaHTTP())
-            chat(messages=native, asynchronous=asynchronous, stream=stream)
-            assert native == before
-            assert len(server.posts) == 1
-            wires[f"ollama/{asynchronous}/{stream}"] = json.dumps(server.posts)
+    for stream in (False, True):
+        native = _carrying(key, [{"role": "user", "content": "Hi."}] + user_data)
+        before = copy.deepcopy(native)
+        server = install_http(OllamaHTTP())
+        chat(messages=native, stream=stream)
+        assert native == before
+        assert len(server.posts) == 1
+        wires[f"ollama/{stream}"] = json.dumps(server.posts)
     for path, wire in wires.items():
         assert "HOST-ONLY-MARK" not in wire, (key, path)
         assert key == "cache_control" or f'"{key}"' not in wire, (key, path)  # a cache mark is translated, not carried

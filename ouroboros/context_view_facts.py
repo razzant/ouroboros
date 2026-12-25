@@ -447,15 +447,15 @@ def low_start_episode(root, plan, mode, task_id, send):
     def periods(bits):  # None leaves the file as it is
         opened = {} if "since" in bits else bits  # the single episode written before periods: none open
         if held:
-            kept = {name: bit for name, bit in opened.items()
-                    if not (bit.get("room") == place and int(bit.get("levels") or 1) == (levels or 1))}
+            kept = {name: bit for name, bit in opened.items() if name.startswith("nano:")  # ``window_learning.note_nano``'s own
+                    or not (bit.get("room") == place and int(bit.get("levels") or 1) == (levels or 1))}
             return kept if len(kept) < len(opened) else None
         if key in opened or not send(line, meta):
             return None
         return {**opened, key: {"since": utc_now_iso(), "task": task_id, "levels": levels or _work_room_levels(plan),
                                 "room": place}}
     if line or held:
-        update_json_locked(pathlib.Path(root) / "state" / LOW_START_EPISODE, periods)
+        update_json_locked(pathlib.Path(root) / "state" / LOW_START_EPISODE, periods, strict_existing_dict=False)
 
 
 def size_refusal_cause(usage):

@@ -1078,7 +1078,22 @@ def boot_document(root: Any, app_state: Any = None, *, jobs: bool = True) -> Dic
     )
 
 
+_NOT_STARTED = "so it did not start to work: your limits, model and rules belong in that file."
+HELD_WORDS = {  # why a start is held for its owner and what to do; a technical cause follows on a line of its own
+    "reset": "Reset was interrupted. Open Settings → Host computer → About and confirm Reset all data again.",
+    # the file may be whole: nobody is told to replace it
+    "settings_unreadable": f"Ouroboros could not read settings.json, {_NOT_STARTED} Make sure Ouroboros can read that file, "
+                           "then restart Ouroboros.",
+    "settings_damaged": f"The file settings.json is damaged, and Ouroboros could not read it, {_NOT_STARTED} Repair it or "
+                        "restore a copy of it in the data folder, then restart Ouroboros.",
+    # what a power loss leaves; what goes with the file is said before the only way on for whoever has no copy
+    "settings_empty": f"The file settings.json is empty, {_NOT_STARTED} Restore a copy of it in the data folder, then restart "
+                      "Ouroboros. No copy? Your chats stay, but your keys, limits and model are to be set again, and if this "
+                      "server is open to the network, anybody can enter until a password is set. If that is fine, delete the "
+                      "file and restart Ouroboros.",
+}
 BOOT_NOTICE_TEMPLATES = {
+    **{f"boot_held_{code}": f"{words} This message was not saved." for code, words in HELD_WORDS.items()},
     "boot_failed": ("Startup failed before the chat could accept messages, so this message was not saved. "
                     "Restart Ouroboros and send it again. ({error})"),
     "boot_ready": "The chat is not accepting messages right now; this message was not saved. Send it again in a moment.",
@@ -1087,14 +1102,26 @@ BOOT_NOTICE_TEMPLATES = {
 }
 
 
-def boot_notice(app_state: Any = None) -> Tuple[str, Dict[str, Any]]:
-    """English content plus notice fields for a chat frame that found no bridge; Reset keeps its diagnostic literal."""
+HELD_STEPS = ("reset", "settings")  # what ``server_boot.hold_boot`` holds a start for until its owner acts
+
+
+def held_reason(app_state: Any = None) -> str:
+    """Why this start is held for its owner (an interrupted Reset, settings nobody could read), ``""`` where it is not:
+    words of ``HELD_WORDS``, then the cause on its own line. Any other failed start is one a restart may help."""
     document = boot_document(None, app_state, jobs=False)
-    if reset_boot_failed(document):
-        return f"⚠️ {document['error']} This message was not saved.", {}
-    phase = f"boot_{document['phase']}"
-    code = phase if phase in BOOT_NOTICE_TEMPLATES else "boot_pending"
-    text, said = phrase(code, BOOT_NOTICE_TEMPLATES[code], **({"error": document["error"]} if code == "boot_failed" else {}))
+    held = document["phase"] == "failed" and any(
+        step["name"] in HELD_STEPS and step["state"] == "failed" for step in document["steps"])
+    return document["error"] if held else ""
+
+
+def boot_notice(app_state: Any = None) -> Tuple[str, Dict[str, Any]]:
+    """English content plus notice fields for a chat frame that found no bridge; a held start says its own reason."""
+    document = boot_document(None, app_state, jobs=False)
+    words, _, cause = held_reason(app_state).partition("\n")
+    code = next((f"boot_held_{key}" for key, held in HELD_WORDS.items() if held == words), f"boot_{document['phase']}")
+    code = code if code in BOOT_NOTICE_TEMPLATES else "boot_pending"
+    text, said = phrase(code, BOOT_NOTICE_TEMPLATES[code], details=cause,
+                        **({"error": document["error"]} if code == "boot_failed" else {}))
     return "⚠️ " + text, said
 
 

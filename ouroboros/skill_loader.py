@@ -8,6 +8,7 @@ pending review. Scripts execute via ``skill_exec``; extensions load through
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import logging
 import os
@@ -330,7 +331,9 @@ def _iter_payload_files(
     stay listed (reviewers see them); the release digest leaves them out
     (skill_identity). A credential-like name refuses or hides nothing: ``.env``,
     ``credentials.json`` or ``id_rsa`` is payload, hashed and reviewed in every mode.
-    A review can collect ordinary directories during the same walk.
+    A review can collect ordinary directories during the same walk. A folder or a declared entry
+    nobody could look at raises :class:`SkillPayloadUnreadable`: a digest without it would let a
+    review pass over what it never saw.
     """
     out: List[pathlib.Path] = []
     seen: set[pathlib.Path] = set()
@@ -347,29 +350,36 @@ def _iter_payload_files(
             return
         if ".." in pathlib.PurePosixPath(rel).parts:
             return
-        resolved = (skill_dir / rel).resolve()
         try:
+            resolved = (skill_dir / rel).resolve()
             resolved.relative_to(resolved_root)
             # is_file() hides ELOOP; an unreadable declared entry cannot be omitted from its hash.
             if stat.S_ISREG(resolved.stat().st_mode):
                 _add(resolved)
         except (ValueError, FileNotFoundError, NotADirectoryError):
             return
+        except (OSError, RuntimeError) as exc:  # RuntimeError: a loop of links, before Python 3.13
+            raise SkillPayloadUnreadable(rel, exc) from exc
 
     if resolved_root.is_dir():
         paths = []
         pending = [resolved_root]
         while pending:
             directory = pending.pop()
-            for path in directory.glob("*"):
-                if path.name in _SKILL_DIR_CACHE_NAMES:
-                    continue
-                if path.is_dir() and not path.is_symlink():
-                    if directories is not None:
-                        directories.add(path)
-                    pending.append(path)
-                else:
-                    paths.append(path)
+            try:
+                with os.scandir(directory) as found:
+                    names = [entry.name for entry in found if entry.name not in _SKILL_DIR_CACHE_NAMES]
+                for path in (directory / name for name in names):
+                    if path.is_dir() and not path.is_symlink():
+                        if directories is not None:
+                            directories.add(path)
+                        pending.append(path)
+                    else:
+                        paths.append(path)
+            except (FileNotFoundError, NotADirectoryError):
+                continue  # gone since its parent was listed
+            except OSError as exc:
+                raise SkillPayloadUnreadable(directory.relative_to(resolved_root).as_posix(), exc) from exc
         for path in sorted(paths):
             if not path.is_file():
                 continue
@@ -621,6 +631,13 @@ def save_review_state(
     )
 
 
+def asked_keys(manifest: SkillManifest) -> List[str]:
+    """The keys the owner of a skill is asked for. Instructions alone receive no key, so one that the owner saves asks
+    nothing of them."""
+    receives = manifest.is_script() or manifest.is_extension()
+    return requested_core_setting_keys(list(manifest.env_from_settings or []), None if receives else {})
+
+
 def grant_status_for_skill(drive_root: pathlib.Path, skill: LoadedSkill) -> Dict[str, Any]:
     if bool(getattr(skill, "identity_collision", False)):
         # Collision placeholders deliberately carry no manifest/state payload.
@@ -641,7 +658,7 @@ def grant_status_for_skill(drive_root: pathlib.Path, skill: LoadedSkill) -> Dict
             "updated_at": "",
             "earlier_grant": None,
         }
-    requested = requested_core_setting_keys(list(skill.manifest.env_from_settings or []))
+    requested = asked_keys(skill.manifest)
     requested_permissions = requested_skill_permissions(
         list(skill.manifest.permissions or []),
         list(getattr(skill.manifest, "subscribe_events", []) or []),
@@ -683,7 +700,7 @@ class AutoGrantOutcome:
 
 def auto_grant_if_enabled(drive_root: pathlib.Path, skill: LoadedSkill) -> AutoGrantOutcome:
     """Grant requested keys/permissions after review when the owner toggle is on."""
-    requested_keys = requested_core_setting_keys(list(skill.manifest.env_from_settings or []))
+    requested_keys = asked_keys(skill.manifest)
     requested_permissions = requested_skill_permissions(
         list(skill.manifest.permissions or []),
         list(getattr(skill.manifest, "subscribe_events", []) or []),
@@ -708,15 +725,19 @@ def auto_grant_if_enabled(drive_root: pathlib.Path, skill: LoadedSkill) -> AutoG
         return outcome
     if not requested_keys and not requested_permissions:
         return outcome
-    save_skill_grants(
-        drive_root,
-        skill.name,
-        requested_keys,
-        content_hash=skill.content_hash,
-        requested_keys=requested_keys,
-        granted_permissions=requested_permissions,
-        requested_permissions=requested_permissions,
-    )
+    try:
+        save_skill_grants(
+            drive_root,
+            skill.name,
+            requested_keys,
+            content_hash=skill.content_hash,
+            requested_keys=requested_keys,
+            granted_permissions=requested_permissions,
+            requested_permissions=requested_permissions,
+        )
+    except OSError:  # nothing is granted: what admitted these files stands, and the page asks for the rest
+        log.warning("The grants of %s could not be saved", skill.name, exc_info=True)
+        return outcome
     return AutoGrantOutcome(
         granted=True,
         requested_keys=requested_keys,
@@ -728,7 +749,7 @@ def auto_grant_if_enabled(drive_root: pathlib.Path, skill: LoadedSkill) -> AutoG
 
 def _safe_listdir(root: pathlib.Path, *, strict: bool = False) -> List[pathlib.Path]:
     try:
-        return sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith("."))
+        return sorted(p for p in root.iterdir() if not p.name.startswith(".") and not _no_folder(p))
     except OSError as exc:
         if strict:
             raise
@@ -740,12 +761,23 @@ def _safe_listdir(root: pathlib.Path, *, strict: bool = False) -> List[pathlib.P
 
 
 def _mode(path: pathlib.Path) -> int:
-    """``st_mode`` of ``path``, 0 when it is absent; any other failure (a permission fault) raises: ``Path.is_file``
-    answers False for one on Python 3.14."""
+    """``st_mode`` of ``path``, 0 when nothing is there, a link that leads only to itself included; any other failure
+    (a permission fault) raises: ``Path.is_file`` answers False for one on Python 3.14."""
     try:
         return path.stat().st_mode
-    except (FileNotFoundError, NotADirectoryError):
-        return 0
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            return 0
+        raise
+
+
+def _no_folder(path: pathlib.Path) -> bool:
+    """Whether there is no folder at ``path``. One that cannot be asked, behind a closed folder, is not absent: the walk
+    names it, and costs no other skill its place."""
+    try:
+        return not stat.S_ISDIR(_mode(path))
+    except OSError:
+        return False
 
 
 def _looks_like_skill_dir(path: pathlib.Path) -> bool:
@@ -882,7 +914,7 @@ def _walk_skill_packages(
         return _sanitize_skill_name(path.name) == selected_manifestless_name
 
     out: List[pathlib.Path] = []
-    if claim_name is None and not root.is_dir():
+    if claim_name is None and _no_folder(root):
         return out
     if _looks_like_skill_dir(root):
         # Back-compat: OUROBOROS_SKILLS_REPO_PATH may point at one skill.
@@ -981,7 +1013,7 @@ def _skill_location_inventory(
             candidate = pathlib.Path(row["path"]).expanduser().resolve()
         except OSError:
             continue
-        if candidate.is_dir():
+        if not _no_folder(candidate):
             roots.append((candidate, True))
 
     def walk() -> tuple[_SkillLocationCandidate, ...]:
@@ -993,8 +1025,9 @@ def _skill_location_inventory(
                                             include_manifestless_root=include_manifestless_root,
                                             excluded_manifestless_children=excluded_children, listdir=listdir)
             if include_manifestless_root and packages != [root]:  # a connected folder's .agents/skills, as its catalog
-                packages += standard_skill_dirs(root, {_sanitize_skill_name(path.name) for path in packages},
-                                                listdir=listdir or _safe_listdir)
+                packages += standard_skill_dirs(
+                    root, {_sanitize_skill_name(path.name) for path in packages},
+                    skills_in=lambda folder: [p for p in (listdir or _safe_listdir)(folder) if _looks_like_skill_dir(p)])
             for entry in packages:
                 try:
                     resolved = entry.resolve()

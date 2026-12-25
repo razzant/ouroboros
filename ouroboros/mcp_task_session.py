@@ -24,8 +24,9 @@ the lock its reconfiguration retires sessions under, before the worker can launc
 When a later call of the same loop starts a new process in place of an ended one
 (the server left, a call timed out, a Settings change, that park), the first call
 the new one answers carries one host note naming the restart and the ended
-session's ``close_reason``. This connection transfers no in-memory session state;
-a server may restore its own persisted state.
+session's ``close_reason``. A replacement that never entered its transport leaves
+that note for the next replacement. This connection transfers no in-memory session
+state; a server may restore its own persisted state.
 
 One worker thread runs one event loop in a clean context: it never carries, holds
 or settles the invocation that started it. One coroutine enters and leaves the SDK
@@ -39,8 +40,8 @@ Per call the caller keeps the existing gates: Pause admission
 ``mcp_client`` retains, and a per-call hold (``tool_custody.hold_invocation``) so
 the invocation lives until the call's coroutine has ended. Calls are serialized;
 closing, the server's requests and a ``browser_policy`` callback
-(``mcp_browser_guard``) never wait for that lock. A server-answered ``isError`` is
-an ordinary result. A host timeout after the request may have been sent closes the
+(``mcp_browser_guard``) never wait for that lock. A server's own error, ``isError``
+or a protocol error, is an ordinary result. A host timeout after the request may have been sent closes the
 session: the outcome stays unknown and nothing is resent. When a call's own deadline
 closes the session before its request left, the TOOL is reported unsent and the
 TRANSPORT's end only as observed; like a per-call runner through its transport's exit,
@@ -51,6 +52,13 @@ may start one once the end is confirmed; a worker that ended without confirming 
 leaves the server unavailable to this context for the rest of its loop, since nothing
 can confirm that end any more. The raw ``CallToolResult`` goes back to ``mcp_client``,
 which projects it.
+
+An in-flight caller observes the addressed immediate Stop while it waits, without
+waiting for the tool loop's next round. Stop closes the stdio session so the
+server sees EOF even when a tool handler is still running. A cooperative server
+checks cancellation before each next effect. EOF neither undoes nor confirms an
+effect; no request that may have reached the server is replayed. A reply that had
+already arrived is still returned when the SDK finishes handling it in a bounded time.
 
 The process carries the installation marker and this task's process-scope marker
 (``process_scope.scoped_child_env``), so task end and Panic reach it and its
@@ -72,6 +80,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import contextvars
 import dataclasses
 import logging
@@ -95,12 +104,79 @@ _SHUTTING_DOWN = "unconfirmed: the server's shutdown is still running"  # wait_c
 
 
 class TaskSessionUnavailable(RuntimeError):
-    """This call was not submitted: the context has no session that can take it."""
+    """The tool was not submitted. An unconfirmed session exit can still bar Continue."""
 
-    mcp_unsent_joined = True
+    mcp_unsent_joined = True  # a refusal to use a previous session incurs no transport duty of its own
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, *, pending_exit: bool = False) -> None:
+        self.mcp_unsent_closing = pending_exit
         super().__init__(f"MCP_TASK_SESSION_UNAVAILABLE: {reason}")
+
+
+class TaskSessionStopped(ConnectionError):
+    """A confirmed task Stop closed a session while this call was waiting."""
+
+    def __init__(self, *, sent: bool, closure: str, answered: bool = False) -> None:
+        self.not_sent = not sent
+        self.mcp_unsent_joined = not sent and closure in {"closed", "not started"}
+        self.mcp_server_answered = sent and answered  # only a connection fact, not a validated operation result
+        effect = "The call was not submitted." if self.not_sent else (
+            "The call may already have had effects; its outcome is unknown. Do not replay it.")
+        super().__init__(f"Stop now interrupted the MCP call. {effect} Session exit: {closure}.")
+
+    def refusal(self):
+        """Report submission and confirmed shutdown independently, just as for a deadline."""
+        from ouroboros.tools.tool_result import ToolResult
+
+        code = "OWNER_OPERATION_REFUSED" if self.not_sent else "MCP_ERROR"
+        return ToolResult(
+            status="blocked" if self.not_sent else "error", code=code, text=f"⚠️ {code}: {self}",
+            meta={"dynamic_provider": True, "control_reason": "cancelled", "mcp_call_not_sent": self.not_sent,
+                  "operation_outcome": "completed_no_effect" if self.mcp_unsent_joined else "unknown"})
+
+
+def _step_stop_reason(ctx: Any) -> str:
+    """Read live addressed Stop facts, not a task body or message history on the normal path."""
+    from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
+    from ouroboros.cancel_stop_observation import live_stop_reason
+    from ouroboros.owner_pause import _member_coordinates
+    from ouroboros.store import acquisition_budget
+
+    root, tree, task_id = _member_coordinates(ctx)
+    if not root or not tree or not task_id:
+        return "stop_unreadable"
+    try:
+        with acquisition_budget(ACQUISITION_SLICE_SEC):
+            return live_stop_reason(root, task_id, tree_root_id=tree)
+    except Exception:  # unproven authority refuses a step; a read fault does not attest a Stop press
+        return "stop_unreadable"
+
+
+def _task_stopping(ctx: Any) -> bool:
+    return _step_stop_reason(ctx) in {"cancelled", "task_cancelled"}
+
+
+def _step_stop_callback(ctx: Any, owner: Any, client: Callable[[], Any]) -> Callable[[], str]:
+    """Bind the Stop-only decision to this owner and the session's current SDK client."""
+    def returned() -> bool:
+        return owner.closed or getattr(client(), "mcp_call_answered", False)
+
+    def check() -> str:
+        if returned():
+            return "operation_already_returned"
+        reason = _step_stop_reason(ctx)
+        return reason or ("operation_already_returned" if returned() else "")
+
+    return check
+
+
+class _CallDeadlineExpired(TimeoutError):
+    """The host's clock, distinct from an exception delivered by the SDK."""
+
+
+def _require_time(deadline: float) -> None:
+    if time.monotonic() >= deadline:
+        raise _CallDeadlineExpired("the MCP call's deadline expired before submission")
 
 
 def _unsent(exc: BaseException) -> BaseException:
@@ -170,9 +246,12 @@ def _owned(ctx: Any) -> _Owned:
 class TaskSession:
     """One server process and its initialized client session, owned by one ToolContext."""
 
-    def __init__(self, cfg: Any) -> None:
+    def __init__(self, cfg: Any, *, stop_requested: Optional[Callable[[], bool]] = None,
+                 start_deadline: float = float("inf")) -> None:
         self.cfg, self.server_id, self.identity = cfg, cfg.id, session_identity(cfg)
-        self.guard: Any = None  # its BrowserGuard (bound to the owning context) when browser_policy is on
+        self._stop_requested, self._start_deadline = stop_requested, start_deadline
+        self._stopped_for_task = False
+        self.guard: Any = None  # its BrowserGuard for browser policy and/or live per-step Stop
         self.closure = ""  # once the worker ended: "closed" or "unconfirmed: ..."
         self.close_reason = ""  # why it was asked to end; once the worker ended, also how it ended by itself
         self.restarted = ""  # the host note its first answered call carries when it replaced an ended session
@@ -181,6 +260,7 @@ class TaskSession:
         self._stop, self._finished = threading.Event(), threading.Event()
         self._call_lock, self._submit_lock = threading.Lock(), threading.Lock()
         self._accepting = self._entered = self._transport_closed = False
+        self._transport_claimed = False  # ordered with close before the opener, which can start a process before yielding
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._loop_context: Optional[contextvars.Context] = None
         self._wake: Optional[asyncio.Event] = None
@@ -195,6 +275,15 @@ class TaskSession:
     def usable(self) -> bool:
         return not self._stop.is_set() and not self._finished.is_set()
 
+    @property
+    def masking_cfg(self) -> Any:
+        """``cfg`` with this session's callback tokens among the values to mask, for its launch and what comes back.
+        A copy: the manager's shared cfg, its catalog and every identity stay without them."""
+        tokens = () if self.guard is None else tuple(
+            token for token in (self.guard.token, self.guard.stop_token) if token)
+        return self.cfg if not tokens else dataclasses.replace(
+            self.cfg, secret_values=(*self.cfg.secret_values, *tokens))
+
     def start(self) -> None:
         """Start the worker; the caller holds Pause admission around this call only."""
         self._thread.start()
@@ -206,15 +295,15 @@ class TaskSession:
         self.closure = "closed"
         self._finished.set()
 
-    def close(self, reason: str) -> None:
+    def close(self, reason: str, *, task_stop: bool = False) -> None:
         """Ask the session to end (idempotent; never waits, never takes the call lock)."""
-        if self._stop.is_set():
-            return
-        self.close_reason = reason
-        self._stop.set()
-        if self.guard is not None:
-            self.guard.closing()
-        with self._submit_lock:  # the worker closes its loop under this lock
+        with self._submit_lock:  # order against a queued call claiming the wire and against loop exit
+            if self._stop.is_set():
+                return
+            self.close_reason, self._stopped_for_task = reason, task_stop
+            self._stop.set()
+            if self.guard is not None:
+                self.guard.closing()
             if self._loop is not None and self._wake is not None and not self._loop.is_closed():
                 self._loop.call_soon_threadsafe(self._wake.set)
 
@@ -257,17 +346,22 @@ class TaskSession:
             with self._submit_lock:
                 loop.close()
             asyncio.set_event_loop(None)
-            if not self._ready.done():
-                self._ready.set_exception(failure or TaskSessionUnavailable("the session closed before it was ready"))
             if self.guard is not None:
-                self.guard.close()  # after the process is gone: it could still ask until then
+                self.guard.close()  # it could still get questions until the transport shutdown had run
             if not self.close_reason:  # nobody asked it to end: say how it ended, for a replacement's note
-                self.close_reason = (f"its session failed: {type(failure).__name__}" if failure
-                                     else "its transport ended")
+                if isinstance(failure, _CallDeadlineExpired) and not self._transport_claimed:
+                    self.close_reason = "the call's deadline expired before transport launch"
+                else:
+                    self.close_reason = (f"its session failed: {type(failure).__name__}" if failure
+                                         else "its transport ended")
             self._stop.set()
-            self.closure = ("closed" if self._transport_closed or not self._entered
+            never_launched = not self._transport_claimed or (
+                not self._entered and getattr(failure, "mcp_unsent_joined", False) is True)
+            self.closure = ("closed" if self._transport_closed or never_launched
                             else f"unconfirmed: {type(failure).__name__ if failure else 'transport exit'}")
             self._finished.set()
+            if not self._ready.done():  # a readiness failure carries this worker's actual exit evidence
+                self._ready.set_exception(failure or TaskSessionUnavailable("the session closed before it was ready"))
             with self._end_lock:
                 owed, self._at_end = self._at_end, []
             for report in owed:
@@ -279,11 +373,13 @@ class TaskSession:
     async def _serve(self) -> None:
         from ouroboros.mcp_client import ClientSession, _transport_factory
 
-        if self._stop.is_set():  # closed (a Settings change, the loop's end) before its server was launched
-            raise TaskSessionUnavailable("the session closed before its server was started")
-        launch = self.cfg if self.guard is None else dataclasses.replace(
-            self.cfg, secret_values=(*self.cfg.secret_values, self.guard.token))
+        launch = self.masking_cfg
         self._wake = asyncio.Event()
+        with self._submit_lock:
+            if self._stop.is_set():
+                raise TaskSessionUnavailable("the session closed before its server was started")
+            _require_time(self._start_deadline)
+            self._transport_claimed = True  # the caller may now have to wait for transport cleanup
         failure: Optional[BaseException] = None
         try:
             async with _transport_factory(launch, self._host_env) as streams:
@@ -303,6 +399,9 @@ class TaskSession:
                         with self._submit_lock:
                             self._accepting = False
                         calls = list(self._calls)
+                        if calls and self._stopped_for_task and getattr(session, "mcp_call_answered", False):
+                            # Stop only: the reply is here and just the SDK's own check of it (a listing) is left.
+                            await asyncio.wait(calls, timeout=MCP_TASK_SESSION_RETURN_WAIT_SEC)
                         for call in calls:
                             call.cancel()
                         await asyncio.gather(*calls, return_exceptions=True)
@@ -320,18 +419,21 @@ class TaskSession:
 
         True once answered; False when closing came first: the pending request is cancelled, so the
         transport's own shutdown ends the process instead of this worker waiting for a reply forever."""
+        if self._stop.is_set():
+            return False
         work = asyncio.ensure_future(session.initialize())
+        closing = asyncio.create_task(self._wake.wait())
         try:
-            while not self._stop.is_set():
-                done, _ = await asyncio.wait({work}, timeout=MCP_TASK_SESSION_IDLE_POLL_SEC)
-                if done:
-                    work.result()
-                    return True
+            await asyncio.wait({work, closing}, return_when=asyncio.FIRST_COMPLETED)
+            if work.done():
+                work.result()
+                return True
             return False
         finally:
-            if not work.done():
-                work.cancel()
-                await asyncio.gather(work, return_exceptions=True)
+            for task in (work, closing):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(work, closing, return_exceptions=True)
 
     async def _idle(self, read_stream: Any) -> None:
         """Until asked to stop or the server leaves; the SDK session answers the server meanwhile."""
@@ -346,16 +448,54 @@ class TaskSession:
 
     # -- calls ------------------------------------------------------------------
 
-    def _submit(self, name: str, arguments: Dict[str, Any], sent: threading.Event) -> concurrent.futures.Future:
+    def _observe_stop(self, deadline: float) -> bool:
+        from ouroboros.store_access import acquisition_until
+
+        if not self._stop.is_set() and self._stop_requested is not None and time.monotonic() < deadline:
+            with acquisition_until(deadline):  # one remaining budget across all acquisitions in the probe
+                stopping = self._stop_requested()
+            if stopping:
+                self.close("the task received Stop now", task_stop=True)
+        return self._stopped_for_task
+
+    def _stopped_call(self, *, sent: bool = False) -> TaskSessionStopped:
+        return TaskSessionStopped(sent=sent, closure=self.wait_closed(0),
+                                  answered=sent and getattr(self._session, "mcp_call_answered", False))
+
+    def _wait_for(self, future: concurrent.futures.Future, deadline: float) -> bool:
+        """Wait for a settlement or observe addressed Stop in the blocked caller, with no idle watcher."""
+        while not future.done():
+            stopped = self._observe_stop(deadline)
+            if future.done():  # it may have settled during the Stop read, even if the clock has now expired
+                return True
+            if stopped:
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if future.done():
+                    return True
+                raise _CallDeadlineExpired("the MCP call did not settle before its deadline")
+            concurrent.futures.wait((future,), timeout=min(remaining, MCP_TASK_SESSION_IDLE_POLL_SEC))
+        return True
+
+    def _submit(self, name: str, arguments: Dict[str, Any], sent: threading.Event, *,
+                deadline: float) -> concurrent.futures.Future:
         future: concurrent.futures.Future = concurrent.futures.Future()
+        self._session.mcp_call_answered = False  # the last call's answer is not this one's (``with_answer``)
 
         async def invoke() -> Any:
-            sent.set()  # from here the request may reach the server
-            return await self._session.call_tool(name, arguments)
+            binding = self.guard.bind_step_call() if self.guard is not None else contextlib.nullcontext({})
+            with binding as meta:
+                with self._submit_lock:
+                    if self._stop.is_set():
+                        raise self._closing_unsent("the session closed before this call was sent", local=True)
+                    _require_time(deadline)
+                    sent.set()  # from here the request may reach the server
+                return await self._session.call_tool(name, arguments, **({"meta": meta} if meta else {}))
 
         def begin() -> None:  # on the session's loop, in the session's own context
-            if not self._accepting:
-                future.set_exception(TaskSessionUnavailable("the session closed before this call was sent"))
+            if not self._accepting or self._stop.is_set():
+                future.set_exception(self._closing_unsent("the session closed before this call was sent", local=True))
                 return
             task = self._loop.create_task(invoke())
             self._calls.add(task)
@@ -363,7 +503,8 @@ class TaskSession:
             def settle(done: asyncio.Task) -> None:
                 self._calls.discard(done)
                 if done.cancelled():
-                    future.cancel()
+                    if future.cancel():  # a hand-made Future wakes concurrent.futures.wait only once notified
+                        future.set_running_or_notify_cancel()
                 elif done.exception() is not None:
                     future.set_exception(done.exception())
                 else:
@@ -371,39 +512,41 @@ class TaskSession:
             task.add_done_callback(settle)
 
         with self._submit_lock:
-            if not self._accepting:
-                raise TaskSessionUnavailable("the session is closing")
+            if not self._accepting or self._stop.is_set():
+                raise self._closing_unsent("the session cannot accept this call", local=True)
+            _require_time(deadline)  # Pause admission and any lock wait have already happened
             self._loop.call_soon_threadsafe(begin, context=self._loop_context)
         return future
 
     def _exit_at_end(self, exited: Callable[[Any, Optional[BaseException]], None], caller: contextvars.Context,
-                     release: Callable[[], None], ended: Optional[threading.Event] = None) -> None:
-        """This call's own deadline closed the session before its request left: the call ends with the worker.
+                     release: Callable[[], None], ended: Optional[threading.Event] = None, *,
+                     sent: bool = False) -> None:
+        """The call ends with the worker after a pre-send timeout or an immediate Stop.
 
         ``release`` (this invocation's hold) waits for the worker's end, as a per-call runner holds its
         invocation through its transport's exit; only a confirmed end gives ``exited`` the joined no-send
         proof that discharges the call's MCP duty, an unconfirmed one leaves that duty open."""
         def report() -> None:
             try:
-                caller.run(exited, None, _unsent(TaskSessionUnavailable("never sent; the session's end is confirmed"))
-                           if self.closure == "closed" else ConnectionError(f"never sent; the session's end is "
-                                                                             f"{self.closure}"))
+                if self._stopped_for_task:
+                    error = self._stopped_call(sent=sent)
+                elif self.closure == "closed":
+                    error = _unsent(TaskSessionUnavailable("never sent; the session's end is confirmed"))
+                else:
+                    error = ConnectionError(f"never sent; the session's end is {self.closure}")
+                caller.run(exited, None, error)
             finally:
-                release()
+                caller.run(release)
                 if ended is not None:
                     ended.set()
         self._after_end(report)
 
-    def _closing_unsent(self, message: str) -> TimeoutError:
-        """The raise of a call whose own deadline closed the session before its request left.
-
-        The TOOL was not sent (``mcp_unsent_closing``); the TRANSPORT is claimed ended (``mcp_unsent_joined``)
-        only when this moment observes the session's confirmed end."""
+    def _closing_unsent(self, message: str, *, local: bool = False) -> BaseException:
+        """No tool was sent. Report session exit only as observed. Local deadline/refusal is not a server timeout."""
         closure = self.wait_closed(0)
-        error = TimeoutError(f"{message}; the session's end: {closure}")
-        if closure == "closed":
-            return _unsent(error)
-        error.mcp_unsent_closing = True
+        error = (TaskSessionUnavailable if local else TimeoutError)(f"{message}; the session's end: {closure}")
+        error.mcp_unsent_joined = closure == "closed"
+        error.mcp_unsent_closing = closure != "closed"
         return error
 
     def call(self, name: str, arguments: Dict[str, Any], *, deadline: float,
@@ -423,55 +566,111 @@ class TaskSession:
             sent, ended, closer = threading.Event(), threading.Event(), threading.Event()
             caller = contextvars.copy_context()
             release: Optional[Callable[[], None]] = None
+
+            def before_submission() -> None:  # outside the Pause lock, repeated only on admission contention
+                if self._observe_stop(deadline):
+                    raise self._stopped_call()
+                _require_time(deadline)
+
             try:
-                self._ready.result(timeout=max(0.0, deadline - time.monotonic()))
+                if not self._wait_for(self._ready, deadline):
+                    raise self._stopped_call()
+                self._ready.result()
                 release = hold_invocation()  # this invocation lives until the call's coroutine has ended
-                with operation_start():  # Pause admission for the submission, never for the wait
-                    future = self._submit(name, arguments, sent)
+                with operation_start(before_lock=before_submission):
+                    future = self._submit(name, arguments, sent, deadline=deadline)
             except BaseException as exc:
+                if self._stopped_for_task:
+                    self._exit_at_end(exited, caller, release if release is not None else hold_invocation())
+                    raise self._stopped_call() from None
+                if isinstance(exc, _CallDeadlineExpired):
+                    if not self._ready.done() or self._ready.exception() is not None:
+                        self.close("its session did not become ready within the call's time")
+                        # close() now excludes a future claim, including when the worker has yet to run _serve.
+                        self._exit_at_end(exited, caller, release if release is not None else hold_invocation())
+                        if not self._transport_claimed:
+                            raise self._closing_unsent(
+                                "the MCP call's deadline expired before transport launch", local=True) from None
+                        raise self._closing_unsent(
+                            f"MCP server {self.server_id!r} did not finish starting in time") from None
+                    # Admission expired on a prepared session. Leave the healthy session running.
+                    exc = TaskSessionUnavailable(str(exc))
+                if getattr(exc, "mcp_unsent_closing", False):
+                    self._exit_at_end(exited, caller, release if release is not None else hold_invocation())
+                    raise
+                if self._ready.done() and self._ready.exception() is exc and self.closure != "closed":
+                    exc.mcp_unsent_closing = True  # the worker ended; the transport's exit was not confirmed
+                    exc.mcp_unsent_joined = False
+                else:
+                    _unsent(exc)
                 if release is not None:
                     release()
-                if isinstance(exc, concurrent.futures.TimeoutError) and not self._ready.done():
-                    self.close("the server did not finish starting within the call's time")
-                    self._exit_at_end(exited, caller, hold_invocation())
-                    raise self._closing_unsent(
-                        f"MCP server {self.server_id!r} did not finish starting in time") from None
-                exited(None, _unsent(exc))  # never handed to the session
+                exited(None, exc)
                 raise exc
 
-            def finished(done: concurrent.futures.Future) -> None:  # on the session's loop thread
-                if closer.is_set() and not sent.is_set():  # this call's deadline closed the session before it left
-                    self._exit_at_end(exited, caller, release, ended)
+            def finished(done: concurrent.futures.Future) -> None:  # normally on the session's loop thread
+                cancelled = done.cancelled()
+                error = None if cancelled else done.exception()
+                if (not sent.is_set() and (cancelled or closer.is_set() or isinstance(error, _CallDeadlineExpired)
+                                           or getattr(error, "mcp_unsent_closing", False)) or
+                        self._stopped_for_task and (cancelled or
+                            (error is not None and not getattr(error, "mcp_server_answered", False)))):
+                    self._exit_at_end(exited, caller, release, ended, sent=sent.is_set())
                     return
                 try:
-                    if done.cancelled():
-                        error: Optional[BaseException] = (
-                            ConnectionError("the session closed during this call; its outcome is unknown")
-                            if sent.is_set() else _unsent(TaskSessionUnavailable("the session closed first")))
-                        caller.run(exited, None, error)
-                    else:
-                        caller.run(exited, None if done.exception() else done.result(), done.exception())
+                    if cancelled:
+                        error = with_answer(self._session, ConnectionError("the session closed during this call"))
+                    caller.run(exited, None if error is not None else done.result(), error)
                 finally:
-                    release()
+                    caller.run(release)
                     ended.set()
             future.add_done_callback(finished)
             try:
-                value = future.result(timeout=max(0.0, deadline - time.monotonic()))
-            except concurrent.futures.TimeoutError:
-                closer.set()
-                self.close("a call did not finish in time")  # the process ends on the worker; nothing is resent
-                ended.wait(MCP_TASK_SESSION_CLOSE_WAIT_SEC)  # the session cancels its calls before it leaves the transport
-                if future.done() and not sent.is_set():
-                    raise self._closing_unsent(f"MCP server {self.server_id!r}: the call was never sent") from None
+                try:
+                    if not self._wait_for(future, deadline) and not future.done():
+                        # The worker decides (_serve): an unanswered call is cancelled at once, an answered one may
+                        # finish. This call's own deadline still bounds the wait.
+                        concurrent.futures.wait((future,), timeout=max(0.0, min(
+                            deadline - time.monotonic(), MCP_TASK_SESSION_CLOSE_WAIT_SEC)))
+                        if not future.done():
+                            raise self._stopped_call(sent=sent.is_set())
+                except _CallDeadlineExpired:
+                    if not future.done():
+                        closer.set()
+                        self.close("a call did not finish in time")
+                        if sent.is_set():
+                            ended.wait(MCP_TASK_SESSION_CLOSE_WAIT_SEC)
+                        if not future.done() or future.cancelled():
+                            raise
+                        error = future.exception()
+                        if error is not None and not getattr(error, "mcp_server_answered", False):
+                            raise  # a failure during shutdown is not a server answer
+                value = future.result()
+            except _CallDeadlineExpired:
+                if self._stopped_for_task:
+                    raise self._stopped_call(sent=sent.is_set()) from None
+                if not closer.is_set():  # the wait path may already have closed the session
+                    closer.set()
+                    self.close("a call did not finish in time")
+                if not sent.is_set():  # close excludes a later wire claim under the submit lock
+                    raise self._closing_unsent(
+                        "the MCP call's deadline expired before the queued call was sent", local=True) from None
                 raise with_answer(self._session, TimeoutError(  # an answer that came before stays one (mcp_catalog)
                     f"The client timed out waiting for the MCP call to finish; the session for {self.server_id!r} is "
                     "closing and the call's outcome is unknown")) from None
             except concurrent.futures.CancelledError:
+                if self._stopped_for_task:
+                    raise self._stopped_call(sent=sent.is_set()) from None
                 ended.wait(MCP_TASK_SESSION_RETURN_WAIT_SEC)
                 if not sent.is_set():
-                    raise _unsent(TaskSessionUnavailable("the session closed before this call was sent")) from None
+                    raise self._closing_unsent("the session closed before this call was sent", local=True) from None
                 raise with_answer(self._session, ConnectionError(
                     "the session closed during this call; its outcome is unknown")) from None
+            except Exception as exc:
+                if (self._stopped_for_task and not isinstance(exc, TaskSessionStopped)
+                        and not getattr(exc, "mcp_server_answered", False)):
+                    raise self._stopped_call(sent=sent.is_set()) from None
+                raise
             ended.wait(MCP_TASK_SESSION_RETURN_WAIT_SEC)
             note, self.restarted = self.restarted, ""  # under the call lock: named by one answered call only
             return value, note
@@ -490,16 +689,23 @@ def _session_for(ctx: Any, cfg: Any, deadline: float, live: Callable[..., bool])
     ``live(cfg, register=None)`` is the manager's own answer whether ``cfg`` is still its configuration,
     ``register`` run under the lock its reconfiguration retires sessions under: a new session is registered
     before its worker can launch the server, so a change either refuses it here or retires it there."""
+    from ouroboros import execution_domain
     from ouroboros.mcp_browser_guard import BrowserGuard
+    from ouroboros.model_wait import current_model_wait
     from ouroboros.owner_pause import operation_start
     from ouroboros.process_scope import scoped_child_env, task_launch_target
+    from ouroboros.store_access import acquisition_until
     from ouroboros.tool_custody import invocation_binding
 
     stale = "its server configuration changed after this call resolved it; nothing was started or sent"
     if reason := _not_live_owner(ctx):
         raise TaskSessionUnavailable(reason + "; nothing was started or sent")
     owned, identity = _owned(ctx), session_identity(cfg)
-    with owned.lock:  # one starter per context; close() and the server's requests never take it
+    # One starter per context; close() and the server's requests never take this lock.
+    if not owned.lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+        raise TaskSessionUnavailable("the call expired while waiting for this task's session")
+    try:
+        _require_time(deadline)
         if owned.retired:
             raise TaskSessionUnavailable("this task loop has ended; no new server process is started")
         previous = owned.sessions.get(cfg.id)
@@ -514,43 +720,64 @@ def _session_for(ctx: Any, cfg: Any, deadline: float, live: Callable[..., bool])
             if closure == _SHUTTING_DOWN:
                 raise TaskSessionUnavailable("the previous session of this server has not confirmed its end yet (its "
                                              "shutdown is still running); no second server process is started "
-                                             "before it does, so a later call may succeed")
+                                             "before it does, so a later call may succeed", pending_exit=True)
             if closure != "closed":  # its worker ended: nothing can confirm that end any more
                 raise TaskSessionUnavailable(f"the previous session of this server ended without confirming its "
                                              f"server's exit ({closure}); no second server process is started, so "
-                                             "this server stays unavailable for the rest of this task loop")
-        session = TaskSession(cfg)
-        if previous is not None:  # a new process in place of an ended one: its first answered call says so
+                                             "this server stays unavailable for the rest of this task loop",
+                                             pending_exit=True)
+        def before_start() -> None:
+            _require_time(deadline)
+            with acquisition_until(deadline):
+                if _task_stopping(ctx):
+                    raise TaskSessionStopped(sent=False, closure="closed" if previous is not None else "not started")
+            _require_time(deadline)
+
+        session = TaskSession(cfg, stop_requested=lambda: _task_stopping(ctx), start_deadline=deadline)
+        if previous is not None and not previous._entered:
+            session.restarted = previous.restarted  # it could not have answered a call and consumed the note
+        elif previous is not None:
             session.restarted = (f"MCP server {cfg.id!r} was started anew for this call: its previous process in this "
                                  f"task loop ended ({previous.close_reason}), and this connection transferred no "
                                  "in-memory session state. The server may restore its own persisted state.")
         try:
-            session.guard = BrowserGuard(ctx) if cfg.browser_policy else None
+            # attached_launch uses this same process-pinned domain; the work container's loopback is its own.
+            stop_available = ((cfg.browser_policy or getattr(cfg, "skill", "")) and execution_domain.current() is None)
+            if cfg.browser_policy or stop_available:
+                step_stop = (_step_stop_callback(ctx, current_model_wait(), lambda: session._session)
+                             if stop_available else None)
+                session.guard = BrowserGuard(ctx, browser_policy=cfg.browser_policy, step_stop=step_stop)
             env = session.guard.environment() if session.guard is not None else {}
             session._host_env = scoped_child_env(env, task_launch_target(invocation_binding()))
             if not live(cfg, lambda: _register(session)):  # seen by every later retirement, or refused now
                 raise TaskSessionUnavailable(stale)
-            with operation_start():  # starting the worker starts the server process: Pause excludes it
+            with operation_start(before_lock=before_start):  # starting the worker is a Pause-gated handoff
+                _require_time(deadline)
                 session.start()
         except BaseException:
             session.never_started()
             raise
         owned.sessions[cfg.id] = session
         return session
+    except _CallDeadlineExpired as exc:  # local prepare/admission never handed this call to a worker
+        raise TaskSessionUnavailable(str(exc)) from None
+    finally:
+        owned.lock.release()
 
 
 def call_tool(cfg: Any, raw_name: str, arguments: Dict[str, Any], timeout_sec: float,
               exited: Callable[[Any, Optional[BaseException]], None], ctx: Any = None, *,
-              live: Callable[..., bool]) -> Any:
+              live: Callable[..., bool], projecting: Optional[Callable[[Any], None]] = None) -> Any:
     """``cfg``'s call through the calling task loop's own session: the raw ``CallToolResult`` and a host note,
     ``""`` unless this is the first call a session that replaced an ended one answers (``TaskSession.call``).
 
     ``ctx`` is the caller's context, else the active invocation's own (its registry's); ``live`` is
-    the resolving manager's configuration check (``_session_for``). Raises like the per-call transport:
-    ``TimeoutError`` (``mcp_unsent_joined`` only when the request was never handed over and nothing it
-    reached is still ending; ``mcp_unsent_closing`` while the session its deadline closed still is), a
-    refusal before any send (``TaskSessionUnavailable``, Pause or store refusals) or the SDK's error
-    after a possible send. ``exited`` runs once, when this call's local work is over."""
+    the resolving manager's configuration check (``_session_for``). A timeout of the transport is
+    distinct from a local refusal before launch or submission (``TaskSessionUnavailable``, Pause or
+    store refusals). ``mcp_unsent_joined`` settles only this call's own duty; ``mcp_unsent_closing``
+    keeps an unconfirmed session exit visible even on a refused replacement with no new duty.
+    ``exited`` runs once, when this call's local work is over; ``projecting`` first gets the session's
+    ``masking_cfg``, which masks whatever this call returns or raises."""
     from ouroboros.owner_pause import _TOOL_OPERATION
 
     active = _TOOL_OPERATION.get()
@@ -560,6 +787,8 @@ def call_tool(cfg: Any, raw_name: str, arguments: Dict[str, Any], timeout_sec: f
     except BaseException as exc:
         exited(None, _unsent(exc))
         raise
+    if projecting is not None:
+        projecting(session.masking_cfg)
     return session.call(raw_name, arguments, deadline=deadline, exited=exited)
 
 

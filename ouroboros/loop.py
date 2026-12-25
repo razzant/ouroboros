@@ -23,11 +23,12 @@ from ouroboros.observability import new_execution_id  # noqa: F401 -- the loop m
 from ouroboros.observability import task_timing_scope, timed_phase
 from ouroboros.context_timing import measured_sections, section_spans
 from ouroboros.llm_observability import round_starts, round_window, standard_retry_marker, work_attempt
-from ouroboros.tool_policy import CAPABILITY_OMISSION_HEADER, format_capability_omissions, initial_tool_schemas, list_non_core_tools  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
+from ouroboros.tool_policy import CAPABILITY_OMISSION_HEADER, format_capability_omissions, initial_tool_schemas  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.llm_claudexor import ModelTurnState
 from ouroboros.model_wait import OWNER_WORDS_WAITING, ModelWaitInterrupted, pause_control_kind
-from ouroboros.loop_completion_schema import append_ordinary_tool_reply, drain_before_completion, refused_door_end, resolve_completion_selection
+from ouroboros.loop_completion_schema import (append_ordinary_tool_reply, drain_before_completion, hold_selection_for_context,
+                                              refused_door_end, resolve_completion_selection)
 from ouroboros._usage_wait import receiver_abandonable
 from ouroboros.held_note_relay import revalidate_restored
 from ouroboros.reply_source import append_opening_reply
@@ -66,7 +67,9 @@ from ouroboros.failure_classification import (avoid_profiles_scoped, carry_round
 from ouroboros.transport_custody import legacy_resume_held, legacy_transport_round, prepare_legacy_round, round_provider_outcome_unknown
 from ouroboros.primary_route_observation import ROUND_REFUSALS_KEY, round_failure_words, terminal_display_cause
 from ouroboros.preflight_receipts import canonical_data_root
+from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
 from ouroboros.context_renewal import notes_as_input
+from ouroboros.window_learning import NANO_STEP_KEY, last_step
 from ouroboros.openai_chat_dispatch import CUSTOM_RECEIPTS_USAGE_KEY
 from ouroboros.transcript_prefix import count_history_change, observe_send as _observe_transcript_send
 from ouroboros.transcript_prefix import retire_main_reasoning as _retire_main_reasoning  # noqa: F401 -- shared send boundary
@@ -261,8 +264,11 @@ def _finalize_loop_candidate(content, limit_ctx, tools, emit_progress, *, after_
     if resume_candidate:
         content = ctx._delivery_candidate.full_text
     if resume_candidate and (ctx._delivery_candidate.finalization_control == "owner_revision_required"
-                             or _owner_generation_changed(ctx)):
+                             or ctx._delivery_candidate.overtaken or _owner_generation_changed(ctx)):
         _release_for_owner_followup(ctx, limit_ctx.llm_trace)
+        if getattr(ctx, "_completion_selected", None) is not None:  # its finish, whose diagram repair was cut, goes with it
+            hold_selection_for_context(tools, limit_ctx, origin="resume", words=("owner_input_changed",))
+            return None
         ctx._delivery_candidate.finalization_control = "owner_revision_required"
         if ctx._delivery_candidate.control_episode_seen:
             _arm_delivery_control(tools, limit_ctx, limit_ctx.llm_trace, control="owner_revision_required")
@@ -287,21 +293,13 @@ def _finalize_loop_candidate(content, limit_ctx, tools, emit_progress, *, after_
     # A park records its hold; after tools, no selection ends only at a final schedule refusal.
     if not selected and (after_tools or park_for_left_review(tools, limit_ctx, content, emit_progress, origin)):
         return refused_door_end(tools, limit_ctx, after_tools=True) if after_tools else None
-    if selected:
-        from ouroboros.loop_messages import owner_source_sha256
-        observation = ctx._completion_selected.get("observation") or {}
-        if observation.get("owner_source_sha256") != owner_source_sha256(ctx):
-            ctx._completion_selected = ctx._presence_completion = None
-            ctx._delivery_candidate.control_episode_seen = True
-            _arm_delivery_control(tools, limit_ctx, limit_ctx.llm_trace, control="owner_revision_required")
-            observe_completion_hold(tools, limit_ctx, origin, "owner_input_changed")
-            return None
+    if selected:  # what came since its own request, the round top's drain held (``drain_before_completion``)
         content = ctx._delivery_candidate.full_text
         chosen, shown = ctx._completion_selected, content if offer_checked(ctx, ctx._delivery_candidate) else None
         author = chosen.get("_drafted_by", chosen.get("_answer_route"))
         if (not resume_candidate and chosen.get("action") == "finish" and not chosen.get("wake_silent")
                 and shown is None):  # words a finish chose that this offering never showed checked: new ones (a
-            # literal, a reply_later's prose), an offered draft, words kept unspoken; its own checked offer goes again
+            # literal, a reply_later's prose), or words kept unspoken; its own checked offer goes again
             go_on, content, picked = _first_display(content, limit_ctx, tools, emit_progress, chosen=True, author=author)
             if not go_on:
                 return content
@@ -779,7 +777,7 @@ def _reset_turn_state(ctx: Any) -> None:
     ctx._restored_owner_revision, ctx._restored_owner_inputs, ctx._restored_held_read_pending = None, None, False
     ctx._presence_completion, ctx._presence_completion_accepted, ctx._update_quiz_post_answer = None, False, None
     ctx._presence_forced_declaration = ctx._presence_forced_pending = ctx._forced_completion = None
-    ctx._completion_request = ctx._completion_selected = ctx._completion_observation = ctx._completion_offered = None
+    ctx._completion_request = ctx._completion_selected = ctx._completion_observation = None
     ctx._completion_conflict, ctx._completion_held_sha256, ctx._acceptance_pending_review_choice = False, "", ""
     ctx._result_review_pending, ctx._result_review_shown, ctx._result_review_refused = "", [], {}  # this turn's result review step
     ctx._result_review_request_asked = []
@@ -872,10 +870,12 @@ def _load_working_recovery(ctx: Any, messages: List[Dict[str, Any]]) -> Dict[str
     except Exception as exc:
         log.warning("Working recovery source unusable for %s", getattr(ctx, "task_id", ""), exc_info=True)
         ctx.working_recovery = None  # a lost source still precedes this start
+        from ouroboros.external_runs import ANY_MAY_STILL_RUN  # this door can name no run of the lost work
         messages.append({"role": "user", "content": (
             "[SYSTEM NOTICE]\nThis task was interrupted and its saved working state could not be restored "
-            f"({type(exc).__name__}). It starts again from the original request: earlier tool effects may "
-            "already exist. Verify authoritative state before repeating any action.")})
+            f"({type(exc).__name__}). It starts again from the original request. Earlier tool calls may have had "
+            "their effects already: files, git, services or custody may show what happened. A delegated run of that work "
+            f"may still be going: {ANY_MAY_STILL_RUN}.")})
         return {}
 
 
@@ -963,7 +963,6 @@ def _seal_decision_input(limit: _RoundLimitContext, messages: list, *, opening: 
         from supervisor.update_quiz_turn import append_post_answer_context
 
         append_post_answer_context(ctx, messages)
-    prepare_acceptance_observation(ctx, limit.llm_trace, limit.incoming_messages, messages)
     seal_task_transcript(messages)
     working_checkpoint.save_ready(limit)  # then the content mail it holds is ACKed
 
@@ -1002,8 +1001,8 @@ def run_llm_loop(
     if not continuation:
         accumulated_usage["initial_model_request"] = {"model": active_model, "use_local": active_use_local}
         _emit_physical_mode(event_queue, task_id, drive_logs, context_fit_plan, active_context_mode)
-        _note_low_start(ctx, context_fit_plan, active_context_mode, task_id or str(getattr(ctx, "task_id", "") or ""),
-                        event_queue)
+        if active_context_mode != "nano":  # that one has its own line, after its first answer (``window_learning.note_nano``)
+            _note_low_start(ctx, context_fit_plan, active_context_mode, task_id or str(getattr(ctx, "task_id", "") or ""), event_queue)
     cost_ceiling = _resolve_task_cost_ceiling(ctx, budget_remaining_usd)
     if cost_ceiling.root_cap_usd is not None:
         # Resumed/late-started members see tree spend before their first pacing surface.
@@ -1012,6 +1011,7 @@ def run_llm_loop(
     tool_schemas, _enabled_extra_tools = _setup_dynamic_tools(tools, tool_schemas, messages, context_mode=active_context_mode, gateway=True)
     retry_mail_root = drive_root if task_type == "task" and task_id and task_id == getattr(ctx, "task_id", None) else None
     ctx.event_queue, ctx.task_id, ctx.messages = event_queue, task_id, messages
+    ctx._loop_incoming_messages = incoming_messages  # what the root seal and a waiting send peek at
     stateful_executor = StatefulToolExecutor()
     exit_ctx = _LoopExitContext(tools, drive_root, task_id, event_queue, drive_logs, accumulated_usage, llm_trace,
                                 ctx, getattr(ctx, "_execution_trace", None))
@@ -1035,7 +1035,7 @@ def run_llm_loop(
                           if pending_candidate else None)
         while True:
             if not (free_redial or pending_tool_budget or pending_candidate):
-                accumulated_usage.pop("_quota_round", None)
+                for key in ("_quota_round", NANO_STEP_KEY): accumulated_usage.pop(key, None)
                 round_idx += 1  # Only a new round counts; a transport wait or retained tail does not.
             free_redial = False
             prepare_legacy_round(accumulated_usage, round_idx)
@@ -1205,11 +1205,11 @@ def run_llm_loop(
                     free_redial = True
                     continue
                 return _end_round_with_provider_failure(limit_ctx, transport_wait)
-            from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
             from ouroboros.context_renewal import renew_after_refusal
-            if msg is None and (renew_after_refusal(limit_ctx, tools) or (free_redial := model_call is not None and project_start_input(model_call, last=True))):  # owner Q1=A: the same task in a fresh view
-                context_fit_plan = ctx.context_fit_plan  # or, last and redialled in this same round, an unread start's exact pointer: the view walked for it (a renewal keeps its plan)
-                free_redial = free_redial or CONTEXT_REFUSAL_ROUND_KEY not in accumulated_usage  # a renewal spent the latch on an unread Nano start's cut: this very round
+            if msg is None and (last_step(limit_ctx, tools) or renew_after_refusal(limit_ctx, tools) or (
+                    free_redial := model_call is not None and project_start_input(model_call, last=True))):  # owner Q1=A: the same task in a fresh view
+                context_fit_plan, active_context_mode = ctx.context_fit_plan, ctx.active_context_mode  # or, last and redialled in this same round, an unread start's exact pointer: the view walked for it (a renewal keeps its plan)
+                free_redial = free_redial or CONTEXT_REFUSAL_ROUND_KEY not in accumulated_usage  # a renewal spent the latch on an unread Nano start's cut, or the round's last step: this very round
                 continue
             if msg is None:
                 return _end_round_with_provider_failure(limit_ctx, transport_wait)
@@ -1290,7 +1290,6 @@ from ouroboros.loop_messages import (  # noqa: E402, F401 -- intentional public 
 from ouroboros.loop_messages import (  # noqa: E402, F401 -- intentional public re-exports
     _latch_final_answer_marker,
     _handle_text_response,
-    prepare_acceptance_observation,
 )
 from ouroboros.delivery_seal import (  # noqa: E402, F401 -- intentional public re-exports
     FenceOutcome,
@@ -1382,6 +1381,7 @@ from ouroboros.loop_delivery import (  # noqa: E402, F401 -- intentional public 
     _ensure_explicit_acceptance_binding,
     _forced_unaccepted_binding,
     _live_delivery_candidate,
+    with_kept_answer,
     _current_delivery_candidate,
     _degrade_retained_delivery_candidate,
     _merge_finalization_trace,

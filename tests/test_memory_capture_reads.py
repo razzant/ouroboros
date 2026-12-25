@@ -46,8 +46,10 @@ def test_main_view_reads_its_open_rows_a_page_at_a_time_and_reads_as_before(tmp_
     pages = -(-1_300 // cc._ADDRESS_PAGE)
     # The stream's pages, two lookups a page, the selected rows' one read, and the readers' bounds.
     assert len(opened) <= 3 * pages + 8, collections.Counter(opened)
-    monkeypatch.setattr(cc, "rows_by_address", _one_at_a_time)
-    assert mv.capture_memory_view(tmp_path, made["task"], made["spec"]) == batched
+    alone = []
+    monkeypatch.setattr(cc, "read_by_address", lambda root, addresses, **_kwargs: alone.append(len(addresses)) or
+                        _one_at_a_time(root, addresses).items())
+    assert mv.capture_memory_view(tmp_path, made["task"], made["spec"]) == batched and alone
 
 
 def test_a_view_enters_the_chronicle_index_for_its_activation_and_its_one_capture_only(tmp_path, monkeypatch):

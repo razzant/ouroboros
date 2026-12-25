@@ -537,9 +537,22 @@ function advanceChildAttempt(record, attempt) {
     const prior = record.childAttempt;
     if (prior !== null && attempt < prior) return { ok: false, changed: false };
     if (prior !== null && attempt > prior) record.childRetried = true;
-    record.childAttempt = attempt;
+    // Detail reads sent up to now predate this attempt (retireUnstartedAttempt).
+    if (attempt !== prior) Object.assign(record, { childAttempt: attempt, childAttemptAfter: record.readEpoch ?? 0 });
     const cleared = clearInvalidChildStart(record);
     return { ok: true, changed: retireExecutorReport(record) || cleared };
+}
+
+/** The host numbers a task's record as an attempt is assigned, and an ended record never runs again. So a stored ending read
+ *  since an attempt was named, and naming an earlier one or none, proves that attempt never ran: the card returns to the
+ *  record's own, which can then end it. An attempt seen to start, or at work in the last census, stands, and a read sent
+ *  before the attempt was named proves nothing of it. */
+export function retireUnstartedAttempt(record, attempt, epoch) {
+    const queued = record?.childAttempt;
+    if (queued == null || (attempt ?? -1) >= queued || record.finished || !(epoch > record.childAttemptAfter)
+            || record.startedAttempt === queued || record.workView?.phase === 'working') return;
+    if (record.cardAttempt === queued) record.cardAttempt = attempt;
+    record.childAttempt = attempt ?? null;
 }
 
 // Reconcile a child's start clock with its census member view (`queue_attempt`, 0 valid). Returns true when a held

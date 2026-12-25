@@ -5,15 +5,14 @@ artifacts, incidental lockfiles and credential-shaped names. The capture supplie
 bounded pnpm ownership evidence. ``headless`` re-exports these rules and the I/O
 checks from ``workspace_patch_capture``. Result-commit snapshots do not filter
 incidental lockfiles. This module also owns the exact wording of the exclusion
-reasons, including the two that 7.11's writer spelled differently and the strict
-comparison that lets a saved 7.11 manifest match a fresh capture of the same copy.
+reasons, the projection every answer names them with, and the comparison that lets a
+manifest an earlier version saved match a fresh capture of the same copy.
 """
 
 from __future__ import annotations
 
 import os
 import pathlib
-import re
 import stat
 from contextlib import ExitStack
 from typing import Any, Callable, Iterable, List
@@ -27,11 +26,14 @@ from typing import Any, Callable, Iterable, List
 # patch-transport hygiene only (artifact path/extension + git's binary
 # verdict), never code/content inference (Bible P5).
 # Version 4: a pnpm lockfile may own a changed manifest below its directory.
-_PATCH_EXCLUDE_RULES_VERSION = 4
+# Version 5: a folder is a tool's own store by a name only that tool uses or by the marker it writes, not by a
+# likeness; environment files are the loaders' own spellings (``credential_shapes.is_env_file_name``).
+_PATCH_EXCLUDE_RULES_VERSION = 5
 _PATCH_MAX_UNTRACKED_FILE_BYTES = 5 * 1024 * 1024  # 5 MiB per untracked file
 _LOCKFILE_METADATA_BYTES = 5 * 1024 * 1024  # bound YAML parsing and baseline blob reads
 _INCIDENTAL_LOCKFILE_REASON = "incidental lockfile: no matching changed manifest found"
-_TOP_LEVEL_EXCLUDE_DIRS = {".ouroboros", ".venv", "venv", "env"}
+_TOP_LEVEL_EXCLUDE_DIRS = {".ouroboros"}
+# Names their tools reserve for what they can build again, at any depth; a link by such a name is one too.
 _ANY_SEGMENT_EXCLUDE_DIRS = {
     ".cache",
     ".mypy_cache",
@@ -40,18 +42,19 @@ _ANY_SEGMENT_EXCLUDE_DIRS = {
     ".pytest_cache",
     ".ruff_cache",
     ".tox",
-    ".yarn",
+    ".venv",
     "__pycache__",
+    "appendonlydir",
+    "htmlcov",
     "node_modules",
 }
-# Junk file tails and caches the dir-sets above don't already cover. Runtime
-# dumps, compiled bytecode and coverage output only; generated-output
+_ALSO_PLAIN_FILES = {"appendonlydir", "htmlcov"}  # of these, names a plain file may bear: then it is only a file
+# Yarn keeps the project's own patches, plugins, releases and SDKs beside its machine-local state.
+_YARN_STORES = {"cache", "unplugged", "install-state.gz", "build-state.yml"}
+# Runtime dumps, compiled bytecode and coverage output by the file's own name; generated-output
 # directories are the project's own .gitignore decision, not a name rule here.
-_PATCH_JUNK_RE = re.compile(
-    r"appendonlydir|\.rdb$|\.aof$|\.tmp$|\.pid$|\.sock$"
-    r"|\.pyc$|\.pyo$|\.DS_Store|(^|/)\.coverage$"
-    r"|coverage\.xml$|(^|/)htmlcov/"
-)
+_JUNK_NAMES = {".DS_Store", ".coverage", "coverage.xml"}
+_JUNK_SUFFIXES = (".rdb", ".aof", ".tmp", ".pid", ".sock", ".pyc", ".pyo")
 _LOCKFILE_MANIFESTS = {
     "package-lock.json": "package.json",
     "npm-shrinkwrap.json": "package.json",
@@ -67,48 +70,82 @@ _LOCKFILE_MANIFESTS = {
 # A delegated copy's NEW files under its named evidence folder: retained beside the
 # capture by their owner (``subagent_integration_delegated.run_named_evidence``).
 NAMED_EVIDENCE_EXCLUSION = "named evidence, see the host's retention record"
-# 7.11's writer stamped exclude rules version 3 and spelled two exclusion reasons
-# differently from the current writer (version 4). A saved 7.11 manifest is compared
-# against a fresh capture of the SAME copy, so these two renames are the only
-# tolerated difference: the paths, their order, the number of rows and every other
-# field stay strict, and any other reason (or any other rules transition) refuses.
-# A later rules version adds its own confirmed renames here; it does not inherit this one.
-_LEGACY_EXCLUDE_RULES_VERSION = 3
-_LEGACY_EXCLUSION_REASON_RENAMES = {
-    (_LEGACY_EXCLUDE_RULES_VERSION, 4): {
-        "named evidence, retained separately by its host": NAMED_EVIDENCE_EXCLUSION,
-        "incidental lockfile without sibling manifest change": _INCIDENTAL_LOCKFILE_REASON,
-    },
-}
-_SENSITIVE_EXAMPLE_SUFFIXES = (".example", ".sample", ".template", ".dist")
-_SENSITIVE_KEY_NAMES = {"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"}
-_SENSITIVE_FILENAMES = {
-    ".git-credentials",
-    ".netrc",
-    ".npmrc",
-    ".pypirc",
-    "aws-credentials.json",
-    "credentials",
-    "credentials.json",
-    "gcp-service-account.json",
-    "service-account.json",
-    "secrets.json",
-    "token.json",
-}
+# Made for the moment, by the work or by its open database: a person misses neither.
+SCRATCH_EXCLUSION = "declared ephemeral scratch (v6.52.2)"
+WAL_INDEX_EXCLUSION = "SQLite WAL index (shared memory a database copy rebuilds from its log)"
+_TOP_LEVEL_STORE, _NESTED_STORE = "top-level env/cache directory: ", "env/cache directory segment: "
+_JUNK = "junk artifact: "
+_ENVIRONMENT_MARKS = ("pyvenv.cfg", "conda-meta/history")  # what venv, virtualenv and uv, and conda write into one
 
 
-def _patch_exclude_reason(rel: str) -> str:
+def environment_roots(paths: Iterable[str]) -> frozenset[str]:
+    """The folders of this inventory that are Python environments, whatever they are called: by the marker the tool
+    that made one writes into it. A project's own ``env/`` has none. Where only names are at hand: a whole listing."""
+    roots = set()
+    for path in paths:
+        posix = "/" + str(path).replace("\\", "/")
+        roots.update(posix[1:-len(mark) - 1] for mark in _ENVIRONMENT_MARKS if posix.endswith("/" + mark))
+    return frozenset(roots - {""})
+
+
+def store_folder_reason(rel: str, environments: Iterable[str] = ()) -> str:
+    """Why this path is, or lies inside, a folder some tool keeps for itself ("" when it does not). ``environments``:
+    ``environment_roots`` of the inventory; a plain file called ``env`` is a file and a project's ``env/`` a folder."""
     posix = str(rel).replace("\\", "/")
     parts = pathlib.PurePosixPath(posix).parts
-    if not parts:
-        return ""
-    if parts[0] in _TOP_LEVEL_EXCLUDE_DIRS:
-        return f"top-level env/cache directory: {parts[0]}"
-    for part in parts:
-        if part in _ANY_SEGMENT_EXCLUDE_DIRS:
-            return f"env/cache directory segment: {part}"
-    if _PATCH_JUNK_RE.search(posix):
-        return f"junk artifact: {posix}"
+    folders = len(parts) - (not posix.endswith("/"))
+    if parts and parts[0] in _TOP_LEVEL_EXCLUDE_DIRS:
+        return _TOP_LEVEL_STORE + parts[0]
+    for depth, name in enumerate(parts):
+        if name in _ANY_SEGMENT_EXCLUDE_DIRS and (depth < folders or name not in _ALSO_PLAIN_FILES):
+            return _NESTED_STORE + name
+        if name in _YARN_STORES and depth and parts[depth - 1] == ".yarn":
+            return f"{_NESTED_STORE}.yarn/{name}"
+        if environments and (folder := "/".join(parts[:depth + 1])) in environments:
+            return (_NESTED_STORE if depth else _TOP_LEVEL_STORE) + folder
+    return ""
+
+
+def _is_environment(folder: pathlib.Path) -> bool:
+    from ouroboros import work_domain
+
+    for mark in _ENVIRONMENT_MARKS:
+        try:
+            if stat.S_ISREG(work_domain.lstat(folder / mark).st_mode):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def standing_environments(root: pathlib.Path, paths: Iterable[str]) -> frozenset[str]:
+    """``environment_roots`` for files of a folder that is at hand: the marker is looked for where it stands, because
+    Git lists one that is already committed, or ignored, among no new files. Each folder is asked once."""
+    asked: dict[str, bool] = {}
+    for path in paths:
+        folder = ""
+        for name in str(path).replace("\\", "/").split("/")[:-1]:
+            folder = f"{folder}/{name}" if folder else name
+            if name in _ANY_SEGMENT_EXCLUDE_DIRS or asked.get(folder):
+                break
+            if folder not in asked:
+                asked[folder] = _is_environment(root / folder)
+    return frozenset(folder for folder, found in asked.items() if found)
+
+
+def standing_store_reason(root: pathlib.Path, folder: pathlib.Path) -> str:
+    """``store_folder_reason`` of a folder that can be looked into."""
+    rel = folder.relative_to(root).as_posix()
+    return store_folder_reason(rel + "/") or (store_folder_reason(rel, [rel]) if _is_environment(folder) else "")
+
+
+def _patch_exclude_reason(rel: str, environments: Iterable[str] = ()) -> str:
+    if reason := store_folder_reason(rel, environments):
+        return reason
+    posix = str(rel).replace("\\", "/")
+    name = pathlib.PurePosixPath(posix).name
+    if not posix.endswith("/") and (name in _JUNK_NAMES or name.endswith(_JUNK_SUFFIXES)):
+        return _JUNK + posix
     return ""
 
 
@@ -192,81 +229,69 @@ def _sensitive_untracked_reason(rel: str) -> str:
 
     if mode_has_unrestricted_agency(get_runtime_mode()):
         return ""
+    # Asked here only: no root read decision may reach that module (``tests/test_credential_shapes.py``).
+    from ouroboros.credential_shapes import ENV_EXAMPLE_SUFFIXES, is_env_file_name
+
     name = pathlib.PurePosixPath(str(rel).replace("\\", "/")).name
-    lower = name.lower()
-    is_dotenv_secret = lower.startswith(".env") or lower.endswith(".env") or ".env." in lower
-    if is_dotenv_secret and not lower.endswith(_SENSITIVE_EXAMPLE_SUFFIXES):
+    if is_env_file_name(name) and not name.lower().endswith(ENV_EXAMPLE_SUFFIXES):
         return "dotenv secret"
     return ""
 
 
+# An ignored folder listed unopened shows no marker (``environment_roots``): for one of these names its project's own
+# ignore rule is the second sign that it is an environment. Any other is walked, and its files are judged one by one.
+_USUAL_ENVIRONMENTS = frozenset({"venv", "env"})
+
+
+def exclude_reason_by_name(rel: str, environments: Iterable[str] = ()) -> str:
+    """The same rules where only names are at hand: another computer's copy, an engine's record of a folder."""
+    if rel.endswith("/") and pathlib.PurePosixPath(rel).name in _USUAL_ENVIRONMENTS:
+        return f"ignored environment directory, by its usual name: {rel.rstrip('/')}"
+    return _sensitive_untracked_reason(rel) or _patch_exclude_reason(rel, environments)
+
+
 # Capture-time facts only: an archive names its scratch bytes (the members are read
-# instead) and diffstat is --stat display text.
-_LEGACY_UNBOUND = frozenset({"created_at", "diffstat", "file_outputs", "diagnostics"})
+# instead) and diffstat is --stat display text. The rules' stamped version decides nothing by itself.
+_LEGACY_UNBOUND = frozenset({"created_at", "diffstat", "file_outputs", "diagnostics", "exclude_rules_version"})
 
 
-def _legacy_exclusion_rows_match(fresh: Any, saved: Any, renames: dict) -> bool:
-    """Whether two ``untracked_excluded`` lists differ only by the confirmed reason renames."""
-    if not isinstance(fresh, list) or not isinstance(saved, list) or len(fresh) != len(saved):
-        return False
-    for new_row, old_row in zip(fresh, saved):
-        if new_row == old_row:
-            continue
-        if not isinstance(new_row, dict) or not isinstance(old_row, dict):
-            return False
-        if ({key: value for key, value in new_row.items() if key != "reason"}
-                != {key: value for key, value in old_row.items() if key != "reason"}):
-            return False
-        old_reason, new_reason = old_row.get("reason"), new_row.get("reason")
-        # Only a confirmed rename of a string reason is tolerated: an unknown, missing or
-        # non-string saved label is an ordinary mismatch, never an exception.
-        if not isinstance(old_reason, str) or old_reason not in renames:
-            return False
-        if renames[old_reason] != new_reason:
-            return False
-    return True
+def _without_reasons(rows: Any) -> Any:
+    return [{key: value for key, value in row.items() if key != "reason"} if isinstance(row, dict) else row
+            for row in rows] if isinstance(rows, list) else rows
 
 
 def legacy_manifest_mismatch(fresh: dict, saved: dict) -> bool:
-    """Whether a fresh capture of the same copy differs from a saved legacy manifest.
+    """Whether a fresh capture of the same copy differs from a manifest an earlier version saved of it.
 
-    Every key is compared strictly, except inside the one confirmed rules transition
-    (7.11's version 3 → the current 4): its stamped version and the two exclusion reasons
-    it spelled differently are tolerated. Any other pair stays strict even when its rows
-    coincide, and the exclusion rows stay strict in length, order, paths and every other field.
+    The copy is captured again by today's rules, so what counts is what they yield: every key is strict, and of a file
+    left out its path, order and other fields are, but not the words of its reason, which versions have changed. Rules
+    that judge a file of the copy otherwise yield other files, and the saved bytes stay unproven.
     """
-    saved_version, fresh_version = saved.get("exclude_rules_version"), fresh.get("exclude_rules_version")
-    transition = ((saved_version, fresh_version)
-                  if type(saved_version) is int and type(fresh_version) is int else None)
-    confirmed = transition in _LEGACY_EXCLUSION_REASON_RENAMES  # by the pair, never the saved version alone
-    renames = _LEGACY_EXCLUSION_REASON_RENAMES[transition] if confirmed else {}
-    for key in (fresh.keys() | saved.keys()) - _LEGACY_UNBOUND:
-        if key == "exclude_rules_version" and confirmed:
-            continue
-        if key == "untracked_excluded" and confirmed:
-            if not _legacy_exclusion_rows_match(fresh.get(key), saved.get(key), renames):
-                return True
-            continue
-        if fresh.get(key) != saved.get(key):
-            return True
-    return False
+    return any((_without_reasons(fresh.get(key)) != _without_reasons(saved.get(key))
+                if key in ("untracked_excluded", "tracked_excluded", "sensitive_blocked") else fresh.get(key) != saved.get(key))
+               for key in (fresh.keys() | saved.keys()) - _LEGACY_UNBOUND)
 
 
 __all__ = [
+    "SCRATCH_EXCLUSION",
+    "WAL_INDEX_EXCLUSION",
     "NAMED_EVIDENCE_EXCLUSION",
     "_ANY_SEGMENT_EXCLUDE_DIRS",
     "_LOCKFILE_MANIFESTS",
     "_PATCH_EXCLUDE_RULES_VERSION",
-    "_PATCH_JUNK_RE",
     "_PATCH_MAX_UNTRACKED_FILE_BYTES",
-    "_SENSITIVE_EXAMPLE_SUFFIXES",
-    "_SENSITIVE_FILENAMES",
-    "_SENSITIVE_KEY_NAMES",
     "_TOP_LEVEL_EXCLUDE_DIRS",
     "_incidental_lockfile_excludes",
     "_lockfile_manifest_for",
+    "environment_roots",
+    "exclude_reason_by_name",
+    "left_out_line",
+    "left_out_rows",
     "legacy_manifest_mismatch",
     "recovery_overlaps",
+    "standing_environments",
+    "standing_store_reason",
+    "store_folder_reason",
     "_patch_exclude_reason",
     "_sensitive_untracked_reason",
 ]
@@ -417,6 +442,56 @@ def saved_file_paths(manifest):
     return [row["path"] for row in [*(manifest.get("file_output_changes") or ()), *unapplied_file_rows(manifest)]]
 
 
+def left_out_rows(manifest: Any, held: Iterable[str] = (), made: Callable[[str], bool] | None = None) -> List[dict]:
+    """What this capture left out by its rules, as a reader needs it named: each file with its reason, temporary files
+    of one kind in one folder as one row with their number (``files``), then what no person looks for: what was made for
+    the moment, and what tools leave behind (their own folders, system files), one row for each kind, named by its place
+    or, found in several, by its pattern. From the reasons the capture recorded, whichever version wrote them: nothing
+    is decided again. ``held``: files that came as their own results. ``made``: for a person's card, which files are this
+    task's; the last group is left out of it."""
+    held, kinds = set(held), {}
+    for key in ("sensitive_blocked", "untracked_excluded", "tracked_excluded"):
+        for item in (manifest or {}).get(key) or ():
+            path, reason = (item.get("path"), item.get("reason") or "") if isinstance(item, dict) else (item, "")
+            if (not path or path in held or reason == NAMED_EVIDENCE_EXCLUSION
+                    or isinstance(item, dict) and "unapplied_postimage" in item):
+                continue
+            store = next((reason[len(prefix):] for prefix in (_TOP_LEVEL_STORE, _NESTED_STORE)
+                          if reason.startswith(prefix)), "")
+            name, kind, place = path.rsplit("/", 1)[-1], path, path
+            aside = bool(store) or reason in (SCRATCH_EXCLUSION, WAL_INDEX_EXCLUSION)
+            if store:
+                at = f"/{path}".find(f"/{store}/")
+                kind, reason = f"**/{store}/", "env/cache directory"
+                place = path if at < 0 else path[:at + len(store)] + "/"
+            elif reason.startswith(_JUNK):
+                reason = "junk artifact"
+                if name in _JUNK_NAMES:
+                    kind, aside = f"**/{name}", True
+                elif name.endswith(_JUNK_SUFFIXES):
+                    kind = f"{path[:-len(name)]}*{pathlib.PurePosixPath(name).suffix or name}"
+            if made and (aside or not made(path)):
+                continue
+            row = kinds.setdefault(kind, {"places": set(), "files": 0, "reason": reason, "aside": aside})
+            row["places"].add(place)
+            row["files"] += 1
+    return [{"path": next(iter(row["places"])) if len(row["places"]) == 1 else kind, "reason": row["reason"],
+             **({"files": row["files"]} if row["files"] > 1 else {})}
+            for kind, row in sorted(kinds.items(), key=lambda item: item[1]["aside"])]
+
+
+def left_out_line(result: dict) -> str:
+    """The files of this task that its result does not hold, in the words of the card's Files row
+    (``web/modules/result_files.js::leftOutHtml``), for a reader who has a terminal and no card."""
+    record = next((row for row in result.get("artifacts") or ()
+                   if isinstance(row, dict) and row.get("kind") == "workspace_patch_manifest"), {})
+    rows = record.get("left_out") or ()
+    names = [row["path"] + (f" ({row['files']:,} files)" if row.get("files") else "") for row in rows[:8]]
+    if (more := (record.get("left_out_total") or len(rows)) - len(names)) > 0:
+        names.append(f"… {more:,} more")
+    return f"Not included in the result: {', '.join(names)}" if names else ""
+
+
 def format_patch_exclusions(manifest: Any, carried=None, outcome: str = "retained", unstaged=()) -> str:
     """Disclose exclusions alongside the verified file results and this call's effects.
 
@@ -426,7 +501,7 @@ def format_patch_exclusions(manifest: Any, carried=None, outcome: str = "retaine
     manifest = manifest or {}
     verified = manifest.get("file_results_carried", ()) if carried is None else carried
     held = {str(row["path"] if isinstance(row, dict) else row) for row in verified}
-    reasons, excluded, unapplied, evidence = {}, [], [], 0
+    reasons, unapplied, evidence, excluded = {}, [], 0, left_out_rows(manifest, held)
     for key in ("sensitive_blocked", "untracked_excluded", "tracked_excluded"):
         for item in manifest.get(key) or ():
             path, reason = (item.get("path"), item.get("reason")) if isinstance(item, dict) else (item, "")
@@ -438,23 +513,22 @@ def format_patch_exclusions(manifest: Any, carried=None, outcome: str = "retaine
                 unapplied.append(f"{path!r} ({reason}; {where})")
             elif path and reason == NAMED_EVIDENCE_EXCLUSION:
                 evidence += 1
-            elif path:
-                name = f"{path} ({reason})" if reason else path
-                if path in held:
-                    reasons[path] = name
-                else:
-                    excluded.append(name)
+            elif path in held:
+                reasons[path] = f"{path} ({reason})" if reason else path
 
     def listed(names):
         suffix = f" and {len(names) - 8} more (see workspace_patch.json)" if len(names) > 8 else ""
         return "; ".join(names[:8]) + suffix
 
     lines = []
-    if excluded:
-        lines.append(f"⚠️ {len(excluded)} file(s) EXCLUDED from this patch by capture policy: {listed(excluded)}. "
+    if excluded:  # every one, however many: a list cut by count once hid the one file that mattered
+        names = [f"{row['path']} ({row['files']} files: {row['reason']})" if "files" in row else
+                 f"{row['path']} ({row['reason']})" if row["reason"] else row["path"] for row in excluded]
+        lines.append(f"⚠️ {sum(row.get('files', 1) for row in excluded)} file(s) EXCLUDED from this patch by capture "
+                     f"policy: {'; '.join(names)}. "
                      "If one is a deliverable, recover it from the child workspace or reproduce it.")
     if unapplied:
-        lines.append(f"{len(unapplied)} path(s) left out of apply: {listed(unapplied)}.")
+        lines.append(f"{len(unapplied)} path(s) left out of apply: {'; '.join(unapplied)}.")
     if held:
         action = {"retained": "retained; this call applied and staged none",
                   "applied": "delivered and staged except where marked",

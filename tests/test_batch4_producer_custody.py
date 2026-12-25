@@ -85,7 +85,7 @@ def _docker(monkeypatch, *, code=0, backend="completed", no_start=False, timeout
         return subprocess.CompletedProcess(argv, 0, backend, "")
     monkeypatch.setattr(subprocess, "Popen", popen)
     monkeypatch.setattr(subprocess, "run", run)
-    monkeypatch.setattr(executor, "_process_command_sha256", lambda _pid: "")
+    monkeypatch.setattr(executor, "_host_fingerprint", lambda _pid: {})
     return calls
 
 

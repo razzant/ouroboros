@@ -825,7 +825,7 @@ def test_one_present_line_names_why_a_note_stands_in_each_situation_and_the_shel
     rooms = ["room:1", f"room:{create_project(tmp_path, 'writer', name='Writer')['chat_id']}"]
     both = ", ".join(rooms)
     reads, standing = [], held_notes.standing
-    monkeypatch.setattr(held_notes, "standing", lambda root: reads.append(root) or standing(root))
+    monkeypatch.setattr(held_notes, "standing", lambda root, **kw: reads.append(root) or standing(root, **kw))
 
     def write(address, content):
         """The lines after the situation line, and how many times this write read who holds what."""
@@ -886,7 +886,84 @@ def test_one_present_line_names_why_a_note_stands_in_each_situation_and_the_shel
     assert write(plain, "---\ntype: note\n---\nNeither claimed nor carried.\n") == ([], 1)
 
 
-def test_history_readers_skip_only_claim_commits_and_keep_the_index_backup_row(tmp_path, monkeypatch):
+def test_a_shelf_with_reviews_and_no_recorded_name_is_listed_once_per_write(tmp_path, monkeypatch):
+    """A head review keeps its facts in the recorded names' folder, which is no sign that a name is recorded: each
+    write still lists the shelf once, for its index (red: the first review and every write after it listed it again)."""
+    registry = _registry(tmp_path)
+    target = knowledge.resolve_knowledge_address(tmp_path, "desk", "global")
+    listed, inventory = [], knowledge.inventory_knowledge
+    monkeypatch.setattr(knowledge, "inventory_knowledge",
+                        lambda *args, **kwargs: listed.append(1) or inventory(*args, **kwargs))
+
+    def listings(content, **kwargs):
+        current = {"expected_revision": knowledge.read_knowledge_note(target).revision} if target.path.is_file() else {}
+        listed.clear()
+        assert _write(registry, target, content, **current, **kwargs).startswith("✅")
+        return len(listed)
+
+    plain = "---\ntype: note\n---\n"
+    assert listings(plain + "First.\n") == 1
+    assert listings(None, mode="edit", reviewed_against=["room:1 rows 1-9"]) == 1
+    assert knowledge_versions.claim_record_path(target.shelf, target.topic).is_file()
+    assert listings(plain + "Second.\n") == 1
+    assert listings(_markdown(["room:1"])) == 1
+    assert listings(None, mode="edit", reviewed_against=["room:1 rows 10-12"]) == 1
+
+
+def test_a_start_adds_its_room_after_one_journal_line_and_refuses_what_it_cannot_confirm(tmp_path, monkeypatch):
+    """A start adds its room to the note it chose. The names it sends again are checked against the publication its
+    write reads anyway: one journal line, however long the note's history (red: every version of the note was parsed
+    under the shelf's lock). A journal that cannot be read, or whose last publication dropped one of those names though
+    the chosen bytes stand again, refuses and writes nothing."""
+    from ouroboros import promotion_source
+
+    target = knowledge.resolve_knowledge_address(tmp_path, "desk", "global")
+    journal = knowledge_versions.journal_path(target)
+    assert knowledge.write_knowledge_note(target, _markdown(["room:1", "room:2"]), writer="turn").ok
+    for number in range(8):
+        assert knowledge.write_knowledge_note(target, f"Line {number}.\n", "append", writer="turn").ok
+    chosen, real, taken = knowledge.read_knowledge_note(target), knowledge_versions._journal_lines, []
+
+    def claim(room):
+        return promotion_source._claim_room(tmp_path, room, {"topic": "desk", "expected_revision": chosen.revision},
+                                            {"task_id": "opener"})
+
+    def stored():
+        return target.path.read_bytes(), journal.read_bytes()
+
+    def unreadable(*_args, **_kwargs):
+        raise PermissionError("another program holds the journal")
+
+    def counted(*args, **kwargs):
+        for entry in real(*args, **kwargs):
+            taken.append(entry[1])
+            yield entry
+
+    before = stored()
+    with monkeypatch.context() as patch:
+        patch.setattr(knowledge_versions, "_journal_lines", unreadable)
+        recorded, why = claim("room:7")
+    assert not recorded and why and stored() == before
+    with monkeypatch.context() as patch:
+        patch.setattr(knowledge_versions, "_journal_lines", counted)
+        recorded, why = claim("room:7")
+    assert not why and recorded == knowledge.read_knowledge_note(target)
+    assert len(taken) == 1 and b'"claims_published"' in taken[0]
+    assert set(knowledge.active_claims(tmp_path)) == {"room:1", "room:2", "room:7"}
+
+    chosen = knowledge.read_knowledge_note(target)
+    assert knowledge.write_knowledge_note(target, "---\nclaims: ['room:1']\n---\n", "edit", chosen.revision,
+                                          writer="turn").ok
+    target.path.write_bytes(chosen.raw)  # the chosen revision again, past the writer
+    before = stored()
+    refused = knowledge.write_knowledge_note(
+        target, "---\nclaims: ['room:1', 'room:2', 'room:7', 'room:8']\n---\n", "edit", chosen.revision, writer="turn",
+        expected_claims=["room:1", "room:2", "room:7"])
+    assert (refused.ok, refused.reason, refused.claims.recorded) == (False, "claims_conflict", ["room:1"])
+    assert stored() == before
+
+
+def test_history_readers_skip_only_commit_rows_and_keep_the_index_backup_row(tmp_path, monkeypatch):
 
     from ouroboros import return_facts
     from ouroboros.projects_registry import create_project
@@ -956,3 +1033,9 @@ def test_history_readers_skip_only_claim_commits_and_keep_the_index_backup_row(t
     [stored] = [row for row in raw if row.get("type") == "knowledge_index_source"]
     assert stored["old_content"] == legacy_index and "publication" not in stored
     assert raw[-1]["publication"] == "claims_published"
+
+    # A review of the head commits beside the writes too: alone it is no write of the page, and nothing to return to.
+    listed = history()
+    edit(10, None, mode="edit", expected_revision=knowledge.read_knowledge_note(target).revision, reviewed_against=["room:1"])
+    assert json.loads(journal.read_bytes().splitlines()[-1])["publication"] == "head_reviewed"
+    assert return_facts.facts(tmp_path, owner_word(11), return_facts.Own(room=1)) is None and history() == listed

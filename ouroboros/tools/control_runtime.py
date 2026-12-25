@@ -353,7 +353,7 @@ def _request_deep_self_review(ctx: ToolContext, reason: str, reviewer: str = "")
     else:
         unavailable, identity = deep_review_route()
     if unavailable:
-        return deep_review_unavailable_text(unavailable)
+        return publish_no_effect(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=deep_review_unavailable_text(unavailable)))
     # A consciousness turn names itself: the review root then goes through the ONE
     # admission door and its spend stays inside the consciousness allowance.
     ctx.pending_events.append({"type": "deep_self_review_request", "reason": reason, "reviewer": reviewer,
@@ -1037,7 +1037,7 @@ def _toggle_evolution(ctx: ToolContext, enabled: bool, objective: str = "") -> s
         except Exception:
             block = ""
         if block:
-            return block
+            return publish_no_effect(ctx, ToolResult(status="blocked", code="LIGHT_MODE_BLOCKED", text=block))
     from ouroboros.consciousness_authority import consciousness_origin_metadata
 
     ctx.pending_events.append({
@@ -1404,7 +1404,7 @@ def _spoke_live_to_my_human(ctx: ToolContext | None) -> bool:
 
 def _finish_task(ctx: ToolContext, action: str, answer: str | None = None,
                  answer_sha256: str | None = None, rationale: str = "",
-                 acceptance_subject: dict | None = None, pending_review: str | None = None,
+                 acceptance_subject: object = None, pending_review: str | None = None,
                  silent: bool = False, swarm_comparison: str | None = None, summary: str = "",
                  fold_read: bool = False, about_work: str = "") -> str:
     """Stage an author act; a finish that owes no one words may choose silence: a self-started run (an
@@ -1412,11 +1412,11 @@ def _finish_task(ctx: ToolContext, action: str, answer: str | None = None,
     for its human, a task that answers its place conversation or a program's note, a letter's own root, whose
     final is otherwise offered to the linked Ouroboros that wrote it, or a root with no place binding whose
     live text message of this run already reached a conversation its human reads, not the hidden task record
-    (``_spoke_live_to_my_human``), and whose contract owes no answer; inherited binding authority alone names
-    no speaker."""
+    (``_spoke_live_to_my_human``), and whose contract owes no answer; inherited binding authority alone names no
+    speaker. ``acceptance_subject`` comes only from a transcript an older version wrote; it is not read."""
     request, error = completion_request(ctx, {
         "action": action, "answer": answer, "answer_sha256": answer_sha256, "rationale": rationale,
-        "acceptance_subject": acceptance_subject, "pending_review": pending_review, "silent": silent,
+        "pending_review": pending_review, "silent": silent,
         "swarm_comparison": swarm_comparison, "summary": summary, "fold_read": fold_read, "about_work": about_work,
     })
     if error:
@@ -1496,7 +1496,7 @@ def completion_request(ctx: ToolContext | None, arguments: object) -> tuple[dict
         answer = ""  # silence needs no words; complete bytes given anyway stay an internal result
     return checked_completion_request(ctx, {
         "action": action, "answer": answer, "answer_sha256": selector,
-        "rationale": arguments.get("rationale", ""), "acceptance_subject": arguments.get("acceptance_subject"),
+        "rationale": arguments.get("rationale", ""),
         "pending_review": arguments.get("pending_review"), "wake_silent": bool(silent) or None,
         "wake_summary": (not ignored and summary) or None, "fold_read": True if fold_read and not ignored else None,
         "swarm_comparison": arguments.get("swarm_comparison"), "ignored": ignored or None,

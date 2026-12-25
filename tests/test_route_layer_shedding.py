@@ -1,8 +1,9 @@
 """Targeted tests for Commit C3: wire differential mind layer shedding, observed_refusal, and honest preflight receipt."""
 from __future__ import annotations
 
-import asyncio
 import json
+import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -338,36 +339,38 @@ def test_shedding_guards_owner_words_single_send_inflight_402_output_and_pinned_
     assert sp.mind_layer_shed_kwargs(target_ss, {}, failure=_HttpError("prohibited due to a violation of provider terms of service", status_code=403)) is None
     assert sp.mind_layer_shed_kwargs(target_ss, {}, failure=_HttpError("midstream", status_code=400, model_output_received=True)) is None
 
-    # 4. Under real OUROBOROS_SETTINGS_SHA256 pin, async shedding rescues cleanly without crashing!
+
+def test_shedding_rescues_a_call_under_pinned_settings(isolated_root, monkeypatch):
+    """Under a real OUROBOROS_SETTINGS_SHA256 pin the refused layer is left out of the same call and of the next one."""
     import hashlib
     from ouroboros import config as _cfg
+    monkeypatch.setattr(ua, "_reservation_cost", lambda _: 1.0)
+    route_key = "openrouter@or-anth::anthropic/claude-opus-5.5"
+    client = LLMClient(api_key="sk-or-test")
+    sp.save_serving_preference(route_key, {"ignore": ["Anthropic"]}, by="mind", drive_root=isolated_root)
     settings_file = isolated_root / "settings.json"
     settings_bytes = b"{}\n"
     settings_file.write_bytes(settings_bytes)
     monkeypatch.setattr(_cfg, "SETTINGS_PATH", settings_file)
     monkeypatch.setenv("OUROBOROS_SETTINGS_SHA256", hashlib.sha256(settings_bytes).hexdigest())
-    target_async = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
-    routing_async = llm_routing.openrouter_chat_routing(target_async, [], drive_root=isolated_root)
+    target = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
+    routing = llm_routing.openrouter_chat_routing(target, [], drive_root=isolated_root)
+    assert routing.get("ignore")
+    kwargs = {"model": "anthropic/claude-opus-5.5", "messages": [{"role": "user", "content": "hi"}],
+              "extra_body": {"provider": routing}}
 
-    async def create_async(**kwargs):
+    def create(**kwargs):
         prov = (kwargs.get("extra_body") or {}).get("provider") or {}
         if prov.get("ignore"):
             raise _HttpError("No endpoints available", status_code=404)
-        return _OkResponse("async-rescued")
+        return _OkResponse("rescued")
 
-    resp_async = asyncio.run(
-        client._create_chat_completion_with_retries_async(
-            create_async,
-            {"model": "anthropic/claude-opus-5.5", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"provider": routing_async}},
-            target_async,
-        )
-    )
-    assert resp_async.model_dump()["choices"][0]["message"]["content"] == "async-rescued"
+    resp = client._create_chat_completion_with_retries(create, kwargs, target)
+    assert resp.model_dump()["choices"][0]["message"]["content"] == "rescued"
     # Pinned fallback cache now yields on next dispatch too!
-    target_async2 = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
-    routing_async2 = llm_routing.openrouter_chat_routing(target_async2, [], drive_root=isolated_root)
-    assert "ignore" not in routing_async2
-    assert target_async2["_routing_provenance"]["_drop_code"] == "serving_layer_refused"
+    following = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
+    assert "ignore" not in llm_routing.openrouter_chat_routing(following, [], drive_root=isolated_root)
+    assert following["_routing_provenance"]["_drop_code"] == "serving_layer_refused"
 
 
 def test_preflight_receipt_discloses_catalog_scope_and_recent_empirical_stats(isolated_root, monkeypatch):
@@ -464,3 +467,151 @@ def test_signature_repair_runs_before_shedding_and_dropped_work_attributes_stand
     assert sp.is_work_refused(route_key, {"only": ["Anthropic"]}, "api:openrouter@or-anth#rev1") is not None
     sp.set_work_route_choice(work_ctx, route_key, {"only": ["Anthropic"]})
     assert sp.is_work_refused(route_key, {"only": ["Anthropic"]}, "api:openrouter@or-anth#rev1") is None
+
+
+SAID = "openrouter@or-anth::anthropic/claude-opus-5.5"
+
+
+@pytest.fixture(params=["not read", "damaged", "emptied", "a newer version's", pytest.param(
+    "a link whose volume is away", marks=pytest.mark.skipif(os.name == "nt", reason="making a link needs a privilege there"))])
+def unread(request, isolated_root):
+    """My human's words for one route are saved, and a process that has not read them yet cannot."""
+    sp.save_serving_preference(SAID, {"zdr": True}, by="owner_words", owner_words="never keep it", drive_root=isolated_root)
+    path, real = sp.preferences_path(isolated_root), Path.read_text
+    whole, spoiled = path.read_text(encoding="utf-8"), path.stat().st_ino
+    spoil = pytest.MonkeyPatch()
+    if request.param.startswith("a link"):
+        path.unlink()
+        path.symlink_to(isolated_root / "away" / path.name)
+    elif request.param in ("damaged", "emptied"):
+        path.write_text(whole[:-4] if request.param == "damaged" else "", encoding="utf-8")
+    elif request.param == "not read":
+        spoil.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
+                      if self == path and path.exists() and path.stat().st_ino == spoiled else real(self, *a, **k))
+    else:
+        path.write_text(whole.replace('"schema_version":1', '"schema_version":2'), encoding="utf-8")
+    sp._MEMO.clear()
+
+    def repair():
+        spoil.undo()
+        path.unlink(missing_ok=True)
+        path.write_text(whole, encoding="utf-8")
+
+    yield SimpleNamespace(root=isolated_root, path=path, repair=repair)
+    spoil.undo()
+
+
+def test_a_request_whose_saved_preferences_were_not_read_does_not_leave(unread, monkeypatch):
+    """No route is served then, not even one nothing was ever saved for: nobody knows that either. It is refused
+    before any provider is asked, this route alone, with words my human can act on; a figure of it still composes."""
+    from ouroboros.llm_attempt import ROUTING_REFUSED, RoutingRefusal
+    from ouroboros.loop_llm_call import HOST_DISPATCH_WITHHELD, classify_llm_exception
+    from tests._openrouter_wire import _chat, _keepalive_wire, _peer
+
+    figure = _openrouter_target(SAID)
+    llm_routing.openrouter_chat_routing(figure, [], drive_root=unread.root)
+    assert figure["_routing_provenance"]["_drop_code"] == sp.UNREADABLE
+    assert route_inspection.inspect_route(route=SAID, drive_root=unread.root)["controls"]["standing_preference"] is None
+    sent = []
+    _keepalive_wire(monkeypatch, _peer(sent))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture")
+    monkeypatch.setattr(LLMClient, "_get_supported_parameters", lambda *a, **k: None)
+    with pytest.raises(RoutingRefusal) as refused:
+        _chat("openrouter::vendor/model", "sync")
+    assert not sent and refused.value.code == ROUTING_REFUSED
+    assert refused.value.presend_guidance == f"vendor/model was not asked. {sp.UNREADABLE_WORDS}"
+    assert classify_llm_exception(refused.value).kind != HOST_DISPATCH_WITHHELD, "a fallback elsewhere may answer"
+    unread.repair()
+    _chat("openrouter::vendor/model", "sync")
+    assert len(sent) == 1
+
+
+def test_a_running_process_does_not_go_by_a_choice_it_sees_replaced(isolated_root, monkeypatch):
+    """Unchanged, the file is not opened again. Changed and not read, an earlier permission is no answer: my human may
+    have just forbidden it. The next read that succeeds serves the new choice."""
+    from ouroboros.llm_attempt import RoutingRefusal
+    from ouroboros.llm_attempt import sent_openrouter_routing
+
+    path, opened = sp.preferences_path(isolated_root), Path.read_text
+    say = lambda zdr: sp.save_serving_preference(SAID, {"zdr": zdr}, by="owner_words", owner_words="my words",  # noqa: E731
+                                                 drive_root=isolated_root)
+    send = lambda: sent_openrouter_routing(_openrouter_target(SAID), [], drive_root=isolated_root)  # noqa: E731
+    say(False)
+    remembered = dict(sp._MEMO)
+    say(True)
+    sp._MEMO.update(remembered)  # as another process holds it, that read the store before the change
+    with monkeypatch.context() as refused:
+        refused.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
+                        if self == path else opened(self, *a, **k))
+        with pytest.raises(RoutingRefusal):
+            send()
+    assert send()["zdr"] is True
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: pytest.fail("an unchanged file was opened again")
+                        if self == path else opened(self, *a, **k))
+    assert send()["zdr"] is True
+
+
+def test_nobody_writes_over_saved_preferences_they_did_not_read_but_my_human_can_start_them_anew(unread):
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros.gateway.cost_breakdown import make_cost_breakdown_endpoint
+    from ouroboros.gateway.route_preferences_api import route_preferences_routes
+
+    seen = lambda: os.readlink(unread.path) if unread.path.is_symlink() else unread.path.read_bytes()  # noqa: E731
+    before = seen()
+    for write in (lambda: sp.save_serving_preference("openrouter::a/b", {"ignore": ["Baidu"]}, by="mind", drive_root=unread.root),
+                  lambda: sp.clear_serving_preference(SAID, drive_root=unread.root),
+                  lambda: sp.clear_serving_preference("", allow_owner_clear=False, drive_root=unread.root)):
+        with pytest.raises(sp.RouteOptionsError) as refused:
+            write()
+        assert refused.value.code == sp.UNREADABLE
+    assert sp.record_observed_refusal(SAID, connection_revision="r", status=404, drive_root=unread.root) is False
+    with TestClient(Starlette(routes=[*route_preferences_routes(unread.root), Route(
+            "/api/cost-breakdown", endpoint=make_cost_breakdown_endpoint(unread.root))])) as client:
+        costs = client.get("/api/cost-breakdown").json()
+        assert costs["route_preferences"] == [] and costs["route_preferences_error"] == sp.UNREADABLE_WORDS
+        assert client.delete("/api/route-preferences", params={"route": SAID}).status_code == 409
+        assert seen() == before
+        assert client.delete("/api/route-preferences", params={"route": "*"}).json()["route_preferences"] == []
+        assert "route_preferences_error" not in client.get("/api/cost-breakdown").json()
+    assert not os.path.lexists(unread.path), "nothing saved is no file that could be unreadable again"
+
+
+@pytest.mark.parametrize("later", [
+    {"by": "owner_words", "rule": "something new"}, {"by": "owner_words", "options": {"zdr": True, "region": "eu"}},
+    {"by": "owner_words", "options": {"zdr": "yes"}}, None])
+def test_a_row_this_version_cannot_use_is_kept_and_holds_only_its_own_route(isolated_root, monkeypatch, later):
+    """What a later version may write under the same schema, or a hand edit: this one serves the rest and carries that
+    row along. An option it does not know is a wish it cannot keep, so the route does not go out without it."""
+    from ouroboros.llm_attempt import RoutingRefusal
+    from ouroboros.llm_attempt import sent_openrouter_routing
+
+    path = sp.preferences_path(isolated_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"schema_version": 1, "routes": {SAID: later}}), encoding="utf-8")
+    monkeypatch.setattr(sp, "MAX_SERVING_PREFERENCES", 2)
+    for model in ("old/one", "a/b"):
+        sp.save_serving_preference(f"openrouter::{model}", {"ignore": ["Baidu"]}, by="mind", drive_root=isolated_root)
+    assert json.loads(path.read_bytes())["routes"][SAID] == later, "a full store drops my own oldest row, never this one"
+    with pytest.raises(sp.RouteOptionsError) as whose:
+        sp.save_serving_preference(SAID, {"zdr": False}, by="mind", enforce_owner_protection=True, drive_root=isolated_root)
+    assert whose.value.code == "owner_words_protected"
+    listed = sp.list_serving_preferences_view(drive_root=isolated_root)
+    assert [(row["route"], row.get("unusable")) for row in listed] == [("openrouter::a/b", None), (SAID, True)]
+    with pytest.raises(RoutingRefusal) as held:
+        sent_openrouter_routing(_openrouter_target(SAID), [], drive_root=isolated_root)
+    assert held.value.presend_guidance.endswith(f" was not asked. {sp.ROW_UNUSABLE_WORDS}"), "the others still answer"
+    other = {**_openrouter_target("openrouter::a/b"), "resolved_model": "a/b"}
+    assert sent_openrouter_routing(other, [], drive_root=isolated_root)["ignore"] == ["Baidu"]
+    assert sp.clear_serving_preference(SAID, drive_root=isolated_root)["cleared"] is True  # the page's Clear of that one row
+    assert sent_openrouter_routing(_openrouter_target(SAID), [], drive_root=isolated_root) is not None
+    assert [row["route"] for row in sp.list_serving_preferences(drive_root=isolated_root)] == ["openrouter::a/b"]
+    # Nobody says whose it is: not mine to clear, and it does not yield to a refusal as my own choice would.
+    path.write_text(json.dumps({"schema_version": 1, "routes": {SAID: {"options": {"zdr": True}, "route": "another"}}}), encoding="utf-8")
+    with pytest.raises(sp.RouteOptionsError):
+        sp.clear_serving_preference(SAID, allow_owner_clear=False, drive_root=isolated_root)
+    assert sp.record_observed_refusal(SAID, connection_revision="r", status=404, drive_root=isolated_root) is False
+    assert sp.resolve_standing_layers_for_dispatch(SAID, isolated_root, connection_revision="r")[0] == {"zdr": True}
+    assert sp.list_serving_preferences(drive_root=isolated_root)[0]["route"] == SAID, "its key names it, not a field of it"

@@ -542,7 +542,7 @@ def test_skill_exec_refuses_when_unconfigured(tmp_path, monkeypatch):
 # tests/test_runtime_mode_core.py — covering the positive path.
 # Light still blocks every escalation channel of the runtime_mode axis
 # itself; that is enforced by the chokepoint in
-# ``ouroboros.config.save_settings`` and ``_data_write`` settings.json
+# ``ouroboros.config.save_settings`` and the file tools' settings.json
 # block, exercised in tests/test_runtime_mode_elevation.py.
 # ---------------------------------------------------------------------------
 # Review-status + enable gating

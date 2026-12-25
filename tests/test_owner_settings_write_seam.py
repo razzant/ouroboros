@@ -20,6 +20,10 @@ import contextlib
 import json
 import os
 import pathlib
+import subprocess
+import sys
+import threading
+import time
 
 import pytest
 from starlette.applications import Starlette
@@ -59,8 +63,8 @@ def _clean_subagent_env(monkeypatch):
 
 @contextlib.contextmanager
 def _foreign_lock(settings_path: pathlib.Path):
-    """Hold the settings lock the way another PROCESS would: a real O_EXCL fd,
-    released exactly as ``_release_settings_lock`` does (close + unlink)."""
+    """Hold the settings lock the way a process of an earlier version does: an empty O_EXCL file, closed and
+    unlinked at its release."""
     lock_path = pathlib.Path(str(settings_path) + ".lock")
     fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     try:
@@ -672,6 +676,31 @@ def test_an_incidental_write_keeps_every_unnamed_saved_value_exactly_as_written(
     assert kept["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"] == "light"  # a value derived from a saved key still lands
 
 
+def test_a_saved_document_is_on_the_disk_before_it_takes_the_old_ones_name(isolated_settings, monkeypatch):
+    """Renamed first, a power loss leaves an empty document: the keys, the password and every choice at once."""
+    from ouroboros import config, utils
+    from ouroboros.gateway import owner_settings
+
+    steps, flush, replace, me = [], os.fsync, utils.replace_atomic, threading.get_ident()
+    note = lambda step: threading.get_ident() == me and steps.append(step)  # noqa: E731 - another thread's write is not this save
+
+    def named(source, target, **kw):  # what a save writes beside the document (the revisions of connections) is not counted
+        if pathlib.Path(target) == isolated_settings:
+            note("named")
+        return replace(source, target, **kw)
+
+    monkeypatch.setattr(os, "fsync", lambda fd: (note("flushed"), flush(fd))[1])
+    monkeypatch.setattr(utils, "replace_atomic", named)
+    isolated_settings.write_text('{"OUROBOROS_MODEL": "fixture/of an older version"}', encoding="utf-8")
+    for save in (lambda: config.load_settings(migrate=True),  # its one-time conversion writes the document too
+                 lambda: owner_settings._owner_write_settings({"OUROBOROS_MODEL": "fixture/one"}),
+                 lambda: config.save_settings({**config.load_settings(), "OUROBOROS_MODEL": "fixture/two"})):
+        steps.clear()
+        save()
+        assert steps == ["flushed", "named"]
+    assert json.loads(isolated_settings.read_text(encoding="utf-8"))["OUROBOROS_MODEL"] == "fixture/two"
+
+
 def test_the_commit_boundary_is_only_marked_by_a_real_write(isolated_settings):
     from ouroboros.gateway.owner_settings import (
         CommitBoundary,
@@ -696,6 +725,71 @@ def test_the_commit_boundary_is_only_marked_by_a_real_write(isolated_settings):
     _owner_write_settings({"TOTAL_BUDGET": 10.0}, boundary=landed)
     assert landed.committed is True
     assert json.loads(isolated_settings.read_text(encoding="utf-8"))["TOTAL_BUDGET"] == 10.0
+
+
+def _age(lock_path, seconds):
+    then = time.time() - seconds
+    os.utime(lock_path, (then, then))
+
+
+@pytest.mark.parametrize(("left_by", "age", "free"), [
+    ("a writer still at it", 3600, False),
+    ("a writer that ended without letting go", 0, True),
+    ("an earlier version", 5, False),  # an empty file names no owner to ask: its own ten seconds stand
+    ("an earlier version", 11, True),
+])
+def test_the_settings_lock_is_free_when_its_holder_ends_never_because_it_is_old(isolated_settings, left_by, age, free):
+    from ouroboros import config as cfg
+
+    lock_path, held = cfg._settings_lock_path(), None
+    if left_by == "an earlier version":
+        lock_path.touch()
+    elif left_by == "a writer still at it":
+        held = cfg._acquire_settings_lock()
+    else:
+        subprocess.run([sys.executable, "-c", "import os, pathlib, sys\n"
+                        "from ouroboros.platform_layer import acquire_exclusive_file_lock as take\n"
+                        "assert take(pathlib.Path(sys.argv[1]), owner_aware_stale=True) is not None\n"
+                        "os._exit(0)", str(lock_path)], check=True, timeout=60)
+    _age(lock_path, age)
+    taken = cfg._acquire_settings_lock(timeout=0.2)
+    assert (taken is not None) is free
+    cfg._release_settings_lock(taken)
+    cfg._release_settings_lock(held)
+    assert lock_path.exists() is (left_by == "an earlier version" and not free), "each holder removes its own, nothing else"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows does not delete a lock file somebody holds open")
+def test_a_late_release_never_removes_the_next_holders_lock(isolated_settings):
+    from ouroboros import config as cfg
+
+    late = cfg._acquire_settings_lock()
+    cfg._settings_lock_path().unlink()  # as an earlier version's waiter does after ten seconds
+    current = cfg._acquire_settings_lock()
+    cfg._release_settings_lock(late)
+    assert cfg._acquire_settings_lock(timeout=0.05) is None, "a third writer entered beside the current one"
+    cfg._release_settings_lock(current)
+
+
+@pytest.mark.skipif(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a folder closed to this user")
+def test_a_settings_folder_closed_to_writing_answers_at_once(isolated_settings):
+    """A read-only mount: reads go on without the lock and must not wait for it at every task start."""
+    from ouroboros import config as cfg
+
+    isolated_settings.parent.chmod(0o555)
+    try:
+        started = time.monotonic()
+        assert cfg._acquire_settings_lock(timeout=30) is None and time.monotonic() - started < 10
+    finally:
+        isolated_settings.parent.chmod(0o755)
+
+
+def test_a_read_never_makes_a_missing_settings_folder_to_lock_in(isolated_settings, monkeypatch):
+    from ouroboros import config as cfg
+
+    missing = isolated_settings.parent / "missing"
+    monkeypatch.setattr(cfg, "SETTINGS_PATH", missing / "settings.json")
+    assert cfg._acquire_settings_lock() is None and not missing.exists()
 
 
 def test_generic_settings_post_reports_a_contended_lock_as_unsaved(monkeypatch,
@@ -1444,7 +1538,7 @@ def test_a_transient_preimage_read_failure_does_not_drop_a_saved_choice(monkeypa
 
     with monkeypatch.context() as fault:
         fault.setattr(pathlib.Path, "open", flaky_open)
-        with pytest.raises(SettingsDocumentUnreadable, match="nothing was written"):
+        with pytest.raises(SettingsDocumentUnreadable, match="nothing was saved"):
             _owner_update_settings(edit)
     assert reads == 2 and isolated_settings.read_bytes() == original
     _owner_update_settings(edit)
@@ -1525,22 +1619,20 @@ def test_install_time_facts_are_never_projected_back_into_the_environment(monkey
         assert key not in os.environ, f"{key} was projected into the environment"
 
 
-def test_a_lock_held_read_does_not_wait_for_the_lock_it_holds(isolated_settings):
+def test_a_lock_held_read_does_not_wait_for_the_lock_it_holds(isolated_settings, monkeypatch):
     """FINDING 5, at the config seam: ``load_settings`` takes the lock, so a
     precondition running INSIDE it must use the lock-held read or spend the full
-    2s timeout re-taking a lock it already owns."""
-    import time
-
+    2s timeout re-taking a lock it already owns. The lock is asked, not the clock:
+    this read also saves an older document's conversion, seconds on a busy disk."""
     from ouroboros import config as cfg
 
     isolated_settings.write_text(json.dumps({"TOTAL_BUDGET": 42.0}), encoding="utf-8")
     with _foreign_lock(isolated_settings):
-        started = time.monotonic()
+        monkeypatch.setattr(cfg, "_acquire_settings_lock",
+                            lambda *_a, **_k: pytest.fail("the lock-held read asked for the lock it holds"))
         settings = cfg.load_settings_lock_held()
-        elapsed = time.monotonic() - started
 
     assert settings["TOTAL_BUDGET"] == 42.0
-    assert elapsed < 0.5, f"the lock-held read waited {elapsed:.2f}s for a lock it holds"
 
 
 def test_settings_save_body_runs_off_the_event_loop():
@@ -2018,10 +2110,10 @@ def test_paired_agent_settings_use_both_versions_and_one_document_write(isolated
     tokens = owner_settings.setting_tokens(before, keys)
     write, documents = owner_settings.write_text_atomic, []
 
-    def observe_write(path, text):
+    def observe_write(path, text, **kwargs):
         assert path == isolated_settings
         documents.append(json.loads(text))
-        return write(path, text)
+        return write(path, text, **kwargs)
 
     monkeypatch.setattr(owner_settings, "write_text_atomic", observe_write)
     with owner_settings.settings_document_mutation():

@@ -47,6 +47,8 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Tupl
 
 from .telegram_api import _LOCALIZED_TEXTS, _TELEGRAM_TEXT_LIMIT, TelegramBindingChanged, _u16len, row_link_words
 from .telegram_i18n import Index
+from .telegram_inbound import handed_over
+from .telegram_poll_binding import InjectNotAccepted, taken
 from .telegram_state import _data_dir, _message_ref, _read_json_file, _state_file
 
 _QUIZ_STATE_FILE = "quiz_state.json"
@@ -385,7 +387,7 @@ async def _deliver(
         body["comment"] = comment
     if attachments:  # the Reply's one file, parked here, or the fact of why it never arrived
         body["attachments"] = list(attachments)
-    return await post(api, "/chat/decision", body)
+    return taken(await post(api, "/chat/decision", body))
 
 
 def _winner(fact: Mapping[str, Any]) -> Dict[str, Any]:
@@ -403,8 +405,8 @@ def _accepted_answer_receipt(status: int, payload: Mapping[str, Any]) -> bool:
     return 200 <= status < 300 and payload.get("ok") is True and str(payload.get("state") or "") == "answered"
 
 
-# The host's own per-skill throttle (``gateway/host_service.py`` answers ``429 rate limit exceeded`` before it
-# reads the request): a fact of that one read, never a verdict about the owner's answer.
+# An older host's own per-skill throttle, answered before it read the request: a fact of that one read, never a verdict
+# about the owner's answer. Today's says ``not_accepted`` beside it, and the update is asked again (``taken``).
 _RATE_LIMIT_STATUS = 429
 
 
@@ -413,10 +415,9 @@ async def _rejoin(api, post: HostPost, record: Dict[str, Any], request_key: str,
     nothing is sent or delivered again): ``recorded`` with its valid 2xx receipt; ``absent`` only on the
     authoritative 404 ``request_not_recorded`` (carrying ``state`` when known so another request's answer or
     closure avoids a download, while ``expired_terminal`` still takes the late-answer path); ``unreadable`` on
-    5xx, the host's ``429`` throttle or malformed/non-JSON 2xx; ``refused`` on other 4xx (``status`` in
-    payload). The one proof a file answer is this Reply's own; equal words or bytes from another request never
-    are. A failed request raises."""
-    status, payload = await post(api, "/chat/decision", {**_decision_ref(record, request_key, bot), "rejoin": True})
+    5xx, a bare ``429`` or malformed/non-JSON 2xx; ``refused`` on other 4xx (``status`` in payload). The one proof a
+    file answer is this Reply's own; equal words or bytes from another request never are. A failed request raises."""
+    status, payload = taken(await post(api, "/chat/decision", {**_decision_ref(record, request_key, bot), "rejoin": True}))
     if _accepted_answer_receipt(status, payload):
         return "recorded", payload
     if status == 404 and payload.get("reason_code") == "request_not_recorded":
@@ -474,7 +475,7 @@ async def _answer_with_file(api, post: HostPost, record: Dict[str, Any], answer_
     strands later updates; the send is never repeated; equal content proves nothing."""
     try:
         kind, payload = await _rejoin(api, post, record, request_key, bot)
-    except TelegramBindingChanged:
+    except (TelegramBindingChanged, InjectNotAccepted):
         raise
     except Exception as exc:
         api.log("warning", f"Telegram quiz rejoin failed ({type(exc).__name__}).")
@@ -489,19 +490,17 @@ async def _answer_with_file(api, post: HostPost, record: Dict[str, Any], answer_
     if final := _final_absent_outcome(payload):
         return final
     fields, parked = await receive()
-    try:
-        status, payload = await _deliver(api, post, record, option_index=None, comment=answer_text,
-                                         request_key=request_key, bot=bot, attachments=fields.get("attachments"))
-    except TelegramBindingChanged:
-        raise
-    except Exception:
-        read_kind, receipt = await _read_back(api, post, record, request_key, bot)
-        if resolved := _resolve_read_back(read_kind, receipt):
-            return resolved
-        raise
-    finally:
-        if parked is not None:
-            parked.cleanup()  # the host's copy, if it recorded one, is its own
+    with handed_over(parked):  # the host's copy, if it recorded one, is its own
+        try:
+            status, payload = await _deliver(api, post, record, option_index=None, comment=answer_text,
+                                             request_key=request_key, bot=bot, attachments=fields.get("attachments"))
+        except (TelegramBindingChanged, InjectNotAccepted):
+            raise
+        except Exception:
+            read_kind, receipt = await _read_back(api, post, record, request_key, bot)
+            if resolved := _resolve_read_back(read_kind, receipt):
+                return resolved
+            raise
     if _accepted_answer_receipt(status, payload):
         return status, payload, "accepted"
     if 400 <= status < 500:

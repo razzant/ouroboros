@@ -9,7 +9,7 @@ import subprocess
 import threading
 import time
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from subprocess import Popen
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -51,7 +51,9 @@ from ouroboros.tools.skill_owner_actions import (
     _handle_skill_owner_action, _handle_toggle_skill, _OWNER_ACTION_SCHEMA, _TOGGLE_SCHEMA,
 )
 from ouroboros.tools.shell import _kill_process_group
-from ouroboros.tools.shell_process import contained_popen, retire_tracked, tracked_start
+from ouroboros.tools.shell_process import (
+    CommandStopped, _stream_text, contained_popen, retire_tracked, tracked_start, turn_stop_reader,
+)
 from ouroboros.skill_candidate import CANDIDATE_SCHEMA, is_candidate_review
 from ouroboros.skill_review import SKILL_REVIEW_REFERENCE_SCHEMA, skill_review_reference_only
 from ouroboros.tools.tool_resolution import BindingRefused
@@ -180,22 +182,14 @@ def _scrub_env(
 
 
 def _drain_pipe_with_cap(pipe, cap: int, buf: bytearray, overflow_flag: Dict[str, bool], label: str) -> None:
-    try:
-        while True:
-            chunk = pipe.read(4096)
-            if not chunk:
-                return
-            remaining = cap - len(buf)
-            if remaining <= 0:
+    """Keep the first ``cap`` bytes, taken as they come: a full block may never come from a script that left a helper
+    behind. The rest is read and dropped, or that helper would hang on a full pipe. The pipe closes with its last writer."""
+    with suppress(OSError, ValueError), pipe:
+        while chunk := pipe.read1(4096):
+            room = cap - len(buf)
+            buf.extend(chunk[:room])
+            if len(chunk) > room:
                 overflow_flag[label] = True
-                return
-            if len(chunk) > remaining:
-                buf.extend(chunk[:remaining])
-                overflow_flag[label] = True
-                return
-            buf.extend(chunk)
-    except (OSError, ValueError):
-        return
 
 
 def _attached(cmd: List[str], cwd: str, env: Dict[str, str]) -> Any:
@@ -213,7 +207,16 @@ def _attached(cmd: List[str], cwd: str, env: Dict[str, str]) -> Any:
     return launch
 
 
-def _stop_failed_skill_start(proc, launch, confirmed, *, stop_by=None):
+def _close_pipes(proc, readers=(None, None)) -> None:
+    """Close each pipe nobody reads any more. One still read is held open by a helper the script left behind, and a close
+    would wait for that helper: its reader keeps it."""
+    for pipe, reader in zip((proc.stdout, proc.stderr), readers):
+        if pipe and (reader is None or not reader.is_alive()):
+            with suppress(OSError):
+                pipe.close()
+
+
+def _stop_failed_skill_start(proc, launch, confirmed, *, stop_by=None, readers=(None, None)):
     """Stop a spawned child, or settle the interruption whose original kill and wait already ran."""
     if stop_by is None:
         try:
@@ -225,12 +228,7 @@ def _stop_failed_skill_start(proc, launch, confirmed, *, stop_by=None):
     if proc.poll() is not None:
         confirmed()
     retire_tracked(proc, deadline=stop_by)
-    for pipe in (proc.stdout, proc.stderr):
-        try:
-            if pipe:
-                pipe.close()
-        except OSError:
-            pass
+    _close_pipes(proc, readers)
     if launch is not None and not launch.settle():
         from ouroboros.work_domain import WorkDomainUnsettled
         raise WorkDomainUnsettled("Script startup failed after spawn; its backend group is unconfirmed and custody "
@@ -271,7 +269,11 @@ def _run_skill_subprocess(
     stderr_cap: int,
     on_spawn: Optional[Callable[[], None]] = None,
     payload_lease: _ScriptPayloadLease | None = None,
+    stop: Optional[Callable[[], Optional[bool]]] = None,
 ) -> Tuple[int, bytes, bytes, bool]:
+    """Run one script to its end, its time limit, its output cap or ``stop`` (``turn_stop_reader``: an in-process turn's
+    Stop now, which no worker kill reaches; ``CommandStopped`` then keeps what the script wrote)."""
+    from ouroboros import config
     from ouroboros.process_scope import record_task_group, scoped_child_env, task_launch_target
     from ouroboros.tool_custody import invocation_binding
 
@@ -333,9 +335,8 @@ def _run_skill_subprocess(
         daemon=True,
     )
     deadline = time.monotonic() + max(0.0, float(timeout_sec))
-    overflowed = False
-    timed_out = False
-    stop_by, requested = None, None
+    overflowed = timed_out = stopped = exited = False
+    stop_by, requested, asked = None, None, float("-inf")
     from ouroboros.process_containment import seconds_left
 
     try:
@@ -345,8 +346,10 @@ def _run_skill_subprocess(
             overflowed = overflow_flag["stdout"] or overflow_flag["stderr"]
             if proc.poll() is not None and not overflowed:
                 break
-            timed_out = not overflowed and time.monotonic() >= deadline
-            if overflowed or timed_out:
+            if stop is not None and time.monotonic() - asked >= config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC:
+                stopped, asked = stop() is True, time.monotonic()
+            timed_out = not (overflowed or stopped) and time.monotonic() >= deadline
+            if overflowed or timed_out or stopped:
                 stop_by = time.monotonic() + 5
                 requested = _kill_process_group(proc, deadline=stop_by)
                 break
@@ -354,35 +357,30 @@ def _run_skill_subprocess(
         try:
             proc.wait(timeout=5 if stop_by is None else seconds_left(stop_by))
         except subprocess.TimeoutExpired:
-            if stop_by is not None:
-                raise  # its kill and wait used this command's allowance; do not start it again
-            stop_by = time.monotonic() + 2
-            requested = _kill_process_group(proc, deadline=stop_by)
-            proc.wait(timeout=seconds_left(stop_by))
+            if stop_by is None:
+                stop_by = time.monotonic() + 2
+                requested = _kill_process_group(proc, deadline=stop_by)
+                proc.wait(timeout=seconds_left(stop_by))
+            elif not stopped:
+                raise  # its kill and wait used this command's allowance; a Stop says below that no end was seen
         for reader in (stdout_thread, stderr_thread):
             reader.join(timeout=2 if stop_by is None else min(2, seconds_left(stop_by)))
     except BaseException:
-        _stop_failed_skill_start(proc, launch, confirmed, stop_by=stop_by)
+        _stop_failed_skill_start(proc, launch, confirmed, stop_by=stop_by, readers=(stdout_thread, stderr_thread))
         raise
     else:
         if proc.poll() is not None:
             confirmed()
-        retire_tracked(proc, deadline=stop_by)  # a live or unknown tree stays named
+        exited = retire_tracked(proc, deadline=stop_by)  # a live or unknown tree stays named
         backend_settled = launch is None or launch.settle()  # CLI exit does not prove its container group ended
-        try:
-            if proc.stdout:
-                proc.stdout.close()
-            if proc.stderr:
-                proc.stderr.close()
-        except OSError:
-            pass
+        _close_pipes(proc, (stdout_thread, stderr_thread))
 
     # D02: exact observed child exit (negative included); a deadline/output-cap kill has no exit code of its own.
     _publish_process_facts(
-        returncode=proc.returncode if not (timed_out or overflowed) else None,
+        returncode=proc.returncode if not (timed_out or overflowed or stopped) else None,
         started_ts=_child_started_ts,
         timed_out=timed_out,
-        killed_by_host=requested is True and (timed_out or overflowed),
+        killed_by_host=requested is True and (timed_out or overflowed or stopped),
     )
     if not backend_settled:
         from ouroboros.work_domain import WorkDomainUnsettled
@@ -390,6 +388,8 @@ def _run_skill_subprocess(
         raise WorkDomainUnsettled("The script's container process group has not been confirmed ended; its executor "
                                   "record is kept. Effects may have happened; do not repeat the operation blindly.",
                                   (proc.returncode, bytes(stdout_buf), bytes(stderr_buf), overflowed))
+    if stopped:
+        raise CommandStopped(cmd, _stream_text(stdout_buf), _stream_text(stderr_buf), exit_observed=exited)
     if timed_out:
         raise subprocess.TimeoutExpired(
             cmd=cmd,
@@ -929,7 +929,8 @@ def _handle_review_skill(
         if finished.get("error"):
             return str(finished["error"])
         markdown = render_skill_review_block(
-            finished, attempt_idx=_review_attempt_index(binding.state_drive_root, skill_name, str(finished.get("content_hash") or "")))
+            finished, attempt_idx=_review_attempt_index(binding.state_drive_root, skill_name, str(finished.get("content_hash") or "")),
+            ledger=binding.state_drive_root)
         return markdown + (
             f"\n\nReviewer hash: {finished['reviewed_content_hash']}; author hash: {finished['content_hash']}."
             f"\n{finished['review_gate']['summary']} Dependencies: {finished['deps_status']} {finished['deps_error']}"
@@ -970,7 +971,8 @@ def _handle_review_skill(
 
         ref = {key: payload[key] for key in ("record_id", "job_id", "content_hash")}
         return read_skill_review(ctx, skill_name, ref, binding=binding, rejoin=True)
-    markdown = render_skill_review_block(payload, attempt_idx=_review_attempt_index(drive_root, skill_name, content_hash))
+    markdown = render_skill_review_block(payload, attempt_idx=_review_attempt_index(drive_root, skill_name, content_hash),
+                                         ledger=drive_root)
     # The rendered block above already contains every finding (items x reviewers, full reasons, fix
     # suggestions) — that is what the agent needs; forensic records stay on disk in review.json and the
     # review ledger (Skills page + on-demand reads).
@@ -1356,7 +1358,7 @@ def _execute_skill_script(ctx: ToolContext, drive_root: pathlib.Path, skill_name
         process_options = dict(
             cwd=launch_dir, env=env, timeout_sec=timeout,
             stdout_cap=_MAX_STDOUT_BYTES, stderr_cap=_MAX_STDERR_BYTES,
-            payload_lease=payload_lease,
+            payload_lease=payload_lease, stop=turn_stop_reader(ctx),
             on_spawn=((
                 lambda: _record_skill_exec_dispatch(
                     ctx,
@@ -1373,7 +1375,7 @@ def _execute_skill_script(ctx: ToolContext, drive_root: pathlib.Path, skill_name
         else:
             returncode, stdout_bytes, stderr_bytes, overflowed = _run_skill_subprocess(cmd, **process_options)
             phase = "execute"
-    except (subprocess.TimeoutExpired, OSError) as exc:
+    except (subprocess.TimeoutExpired, CommandStopped, OSError) as exc:
         return _skill_execution_failure(ctx, loaded.name, script_rel, runtime_binary, timeout, exc)
 
     return _render_skill_exec_result(ctx, payload={
@@ -1400,6 +1402,12 @@ def _skill_execution_failure(ctx, skill_name, script_rel, runtime_binary, timeou
             f"stdout_partial:\n{_cap(exc.stdout or b'', _MAX_STDOUT_BYTES, 'stdout')}\n"
             f"stderr_partial:\n{_cap(exc.stderr or b'', _MAX_STDERR_BYTES, 'stderr')}"
         )
+    elif isinstance(exc, CommandStopped):
+        error = "Stop now ended this turn while the script ran; " + (
+            "its exit was observed" if exc.exit_observed else "its exit was NOT observed, so whether it still runs is unknown")
+        answer = (f"⚠️ SKILL_EXEC_ERROR: skill {skill_name!r} script {script_rel!r}: {error}.\n"
+                  f"stdout_partial:\n{_cap(exc.output.encode(), _MAX_STDOUT_BYTES, 'stdout')}\n"
+                  f"stderr_partial:\n{_cap(exc.stderr.encode(), _MAX_STDERR_BYTES, 'stderr')}")
     elif isinstance(exc, FileNotFoundError):
         error = f"runtime binary {runtime_binary!r} unavailable"
         answer = f"⚠️ SKILL_EXEC_ERROR: runtime binary {runtime_binary!r} is no longer available."

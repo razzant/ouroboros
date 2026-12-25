@@ -18,6 +18,7 @@ import logging
 import pathlib
 import re
 import stat
+import sys
 import time
 from itertools import chain
 from typing import Any, Dict, List, Literal, NamedTuple, Optional, TypedDict
@@ -306,7 +307,6 @@ def unsettled_selection(drive_root: Any, entries: List[Dict[str, Any]], custody:
     after its leader died, and a reused leader PID is not the launch. What could not be read leaves no launch settled.
     The writer census has already separated singleton helpers. Other rows keep their PID or group. A caller sharing
     ``read_spared_roots`` may use the result only to retain custody, not as proof of settlement."""
-    from ouroboros.platform_layer import pid_is_alive as alive  # the readers' own call-time lookup, as before
     from ouroboros.process_scope import observe_owned_processes
 
     launches = [entry for entry in entries if pc._owned_service_row(entry)]
@@ -321,7 +321,7 @@ def unsettled_selection(drive_root: Any, entries: List[Dict[str, Any]], custody:
         if id(entry) in states:
             if states[id(entry)] != "settled":
                 found.append((entry, states[id(entry)]))
-        elif alive(int(entry.get("pid") or 0)) or pc._service_group_survives_leader(entry):
+        elif pc.recorded_alive(entry):  # a PID given to another process since is not this row's
             found.append((entry, "live"))
     return found
 
@@ -799,16 +799,15 @@ def panic_stop_kept(drive_root: Any) -> Dict[str, Any]:
     joined past Panic's deadline. ``completed``: every target's exit confirmed by a strict re-read of the set;
     ``unconfirmed`` names what stays recorded; ``unknown`` adds ``note``: a store, a leader or a stamp it could not
     read or write."""
-    from ouroboros import workspace_executor as executor
     from ouroboros.owned_shutdown import _stamp, _stop_records, installation_root, owned_records
     from ouroboros.process_census import launch_id
-    from ouroboros.tools import services
 
     root = installation_root(drive_root)
     rows, indexed, unknown, gaps = _kept_launches(root)
-    held = {launch_id(record.scope_marker) for record in services._SERVICES.copy().values()}
-    held |= {launch_id(record.scope_marker) for record in executor._SERVICES.copy().values()
-             if record.local_proc is not None}
+    tables = [getattr(sys.modules.get(name), "_SERVICES", {}).copy().values()  # one never loaded here holds none
+              for name in ("ouroboros.tools.services", "ouroboros.workspace_executor")]
+    held = {launch_id(record.scope_marker) for record in tables[0]}
+    held |= {launch_id(record.scope_marker) for record in tables[1] if record.local_proc is not None}
     wanted = indexed - held
     rows = [row for row in rows if "kernel_birth" in row and pc.custody_record_id(row) in wanted]
     leaders = _kept_leaders(rows)

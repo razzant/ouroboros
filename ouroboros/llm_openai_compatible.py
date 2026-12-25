@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from ouroboros.credit_admission_evidence import HOST_USAGE_FIELDS
 from ouroboros.llm_attempt import (
     _applied_payload_cache_ttl, apply_processing_preference, attach_processing_receipt, body_error_facts,
-    gemini_family_route, openai_family_route, supports_message_cache_control,
+    gemini_family_route, openai_family_route, sent_openrouter_routing, supports_message_cache_control,
 )
 from ouroboros.llm_messages import (
     ALTERNATING_TURNS_KEY, STABLE_PREFIX_BLOCKS_KEY, STRING_ROLE_JOIN, alternating_turns, close_declared_system_prefix,
@@ -36,6 +36,7 @@ from ouroboros.opencode_go import go_chat_headers, is_go_chat_route
 from ouroboros.qwencloud import is_qwencloud_target, qwencloud_completion_tokens, qwencloud_effort
 from ouroboros import kimi_code
 from ouroboros.kimi_code import tool_schemas
+from ouroboros.hopscotch import glm_text_roles, is_hopscotch_target, zai_dialect
 from ouroboros.kimi_payg import payg_k3
 from ouroboros.reasoning_artifacts import preserves_zai_thinking, project_reasoning_echo, stamp_reasoning_echo
 from ouroboros.llm_capability_policy import (
@@ -43,7 +44,7 @@ from ouroboros.llm_capability_policy import (
     _OPTIONAL_DROPPABLE_PARAMS,
     normalize_reasoning_effort,
 )
-from ouroboros.llm_routing import _resolve_or_provider, local_server_route, openrouter_chat_routing
+from ouroboros.llm_routing import _resolve_or_provider, local_server_route
 from ouroboros.openrouter_attribution import (
     apply_chat_compression_policy,
     apply_pdf_engine_policy,
@@ -147,7 +148,8 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]],
     A local server (``local_server_route``) gets one system message and the notice before the task
     (``project_local_system_prefix``), stamped with its insertion fact on ``target["wire_layout"]`` as the
     OpenAI-family split is; Gemini on OpenRouter gets that shape behind a closing turn, stamped the same way
-    (``close_declared_system_prefix``); every other route goes through ``_project_openai_family_system``, unchanged off
+    (``close_declared_system_prefix``); Hopscotch GLM takes a single system string with block spans but no cache
+    marks. Other routes go through ``_project_openai_family_system``, unchanged off
     that family. The person's own server is sent that system message as one string whatever moved
     (``_one_system_string``), each block's place in it and its role stamped as ``wire_layout["system_spans"]`` for
     the readers of the sent copy (with the stable blocks before C as the notice's ``stable_blocks``, C's head the
@@ -157,6 +159,11 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]],
     rows (``_build_remote_kwargs``), where its first repair joins it too (``local_role_order``). ``layered``: the
     local server's paged form (``local_request_pages.paged_route_system``); every count and fit prices the one notice."""
     target.pop("wire_layout", None)  # a reused target keeps no earlier build's shape, whichever route it now takes
+    if zai_dialect(target):
+        projected, spans, _ = _one_system_string(messages)
+        if spans:
+            target["wire_layout"] = {"system_spans": spans}
+        return projected
     if gemini_family_route(target):
         projected, moved_blocks, notice = close_declared_system_prefix(messages)
         if moved_blocks:
@@ -311,6 +318,9 @@ class _OpenAICompatibleLaneMixin:
                 {k: v for k, v in tool.items() if k != "cache_control"}
                 for tool in self._sanitize_chat_completion_tools(tools)
             ]
+            if is_hopscotch_target(target):
+                for tool in prepared_tools:  # a misplaced hint here would escape the finalizer; parameters stay opaque
+                    tool["function"].pop("cache_control", None)
             # Generic compatible cache_control and TTL use exact-route recovery. The
             # Kimi Hermes guide (2026-12-09) does not establish membership API support;
             # send the hints and verify on the first live exchange.
@@ -319,16 +329,18 @@ class _OpenAICompatibleLaneMixin:
             # marks those rows' text carried keep their slots and hours where the send-time
             # finalizer decides a schema's mark, the cap and the hour, as their list form did.
             compatible, local = provider == "openai-compatible", local_server_route(target)
+            hopscotch_glm = zai_dialect(target)
+            cache_hints = compatible and not hopscotch_glm
             if provider == "deepseek" and (spans := system_spans(messages[0] if messages else None, STRING_ROLE_JOIN)):
                 target.setdefault("wire_layout", {})["system_spans"] = spans  # where its fold below puts each block
             clean_messages = self._strip_openrouter_roundtrip_metadata(
                 self._copy_messages_with_cache_policy(
                     messages,
-                    allow_message_cache_control=compatible,
+                    allow_message_cache_control=cache_hints,
                     flatten_tool_content_blocks=True,
                     # DeepSeek accepts content arrays only on user turns.
                     flatten_non_user_content_blocks=provider == "deepseek",
-                    allow_cache_ttl=compatible,
+                    allow_cache_ttl=cache_hints,
                     tool_cache_boundary=not local,
                 ),
                 keep_reasoning_content=(
@@ -337,6 +349,8 @@ class _OpenAICompatibleLaneMixin:
                 ),
                 keep_reasoning_details=bool(target.get("reasoning_split")),
             )
+            if hopscotch_glm:
+                glm_text_roles(resolved_model, clean_messages)
             if local and (gone := _tool_cache_marks(messages, clean_messages)):
                 target.setdefault("wire_layout", {})["tool_cache_marks"] = gone
             if compatible and not target.get("requires_reasoning_echo"):
@@ -398,7 +412,7 @@ class _OpenAICompatibleLaneMixin:
                 applied, reason = "fixed", "provider_fixed_effort"
             elif provider == "minimax":
                 applied = normalize_minimax_reasoning_effort(resolved_model, requested_effort)
-            elif provider == "zai":
+            elif provider == "zai" or hopscotch_glm:
                 applied = normalize_zai_reasoning_effort(requested_effort)
             elif provider == "deepseek":
                 # Same carriage, projected onto DeepSeek's wire dialect
@@ -528,7 +542,7 @@ class _OpenAICompatibleLaneMixin:
         # even when both use OpenRouter's dialect and the same model id.
         dropped: List[str] = []
         if public_openrouter:
-            # A no-proxy worker uses only its already-warm public cache. The ordinary
+            # A client of one call uses only the already-warm public cache. The ordinary
             # path may also adopt the recorded public catalogue. Unknown means no stripping.
             supported = None
             if not skip_capability_fetch:
@@ -552,7 +566,7 @@ class _OpenAICompatibleLaneMixin:
         if public_openrouter and max_tokens > MAIN_REPLY_CEILING_TOKENS and current_physical_attempt_context() is not None:
             target["_raised_openrouter_parameters"] = parameters
         else:
-            routing = openrouter_chat_routing(target, messages, reply_tokens=max_tokens, parameters=parameters,
+            routing = sent_openrouter_routing(target, messages, reply_tokens=max_tokens, parameters=parameters,
                 tools=[*(tools or []), *([server_web_tool] if server_web_tool else [])])
             if routing:
                 extra_body["provider"] = routing

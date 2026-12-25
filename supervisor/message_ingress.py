@@ -1,6 +1,6 @@
 """Named ingress acceptance: one canonical inbound row per message id, its dispatch an obligation.
 
-The owner of a named owner/skill message's acceptance (ARCHITECTURE 04 "WebSocket chat", 12
+The owner of a named owner/skill message's acceptance (ARCHITECTURE §4.1 "WebSocket chat", §12
 "Operation correlation"). The accepted row, its receipt and the dispatch it owes are ONE
 transaction in ``state/dialog.sqlite`` (``dialogue_store.append``): the row lands with the
 obligation ``pending``, ``claim_dispatch`` is the durable "entered" mark taken by exactly one
@@ -351,6 +351,8 @@ def _chat_record(
                 record["reply_attempt"] = reply_attempt  # a first attempt's is 0 (``ToolContext.authoring_attempt``)
             if type(task_attempt) is int and task_attempt >= 0:  # its own ending's attempt (``recorded_attempt``)
                 record["task_attempt"] = task_attempt
+            if meta.get("terminal_origin"):  # a child's own final (``events_chat_delivery``), whatever ends it later
+                record["terminal_origin"] = str(meta["terminal_origin"])
         if direction == "out" and task_id and record_type != "relay_entry" and "reply_to" not in meta:
             from ouroboros.chat_references import origin_reply
             meta["reply_to"] = origin_reply(root, task_id, meta, chat_id=chat_id, display_row={**meta, **record, "quiz": quiz})
@@ -634,14 +636,10 @@ def accept_local_message(bridge, drive_root, text: str, *, retain_inputs=None, d
         try:
             row = accepted_chat_message(root, chat_id, message_id)
         except (StoreBusy, StoreMigrating) as exc:
-            if not exact:
-                raise
             raise NotAccepted("the store was busy before this attempt was accepted") from exc
         try:
             reply = ingress_reply(root, task_metadata, accepted=row, strict_transient=exact)
         except (StoreBusy, StoreMigrating) as exc:
-            if not exact:
-                raise
             raise NotAccepted("the store was busy before this attempt was accepted") from exc
         if row is None:
             if reply and exact:

@@ -90,8 +90,15 @@ export function renderSourceRow(source, { items = null, health = null, installed
     </div>`;
 }
 
+/** A saved source this version cannot use, with its reason: it is kept, used for nothing, and Remove takes it out. */
+const unusableRowHtml = (source) => `<div class="skills-source-row" data-source-row="${escapeHtml(source.id)}">
+        <div class="skills-source-main"><strong>${escapeHtml(source.name)}</strong></div>
+        <div class="skills-source-actions">${buttonHtml(source.id === '#list' ? 'Use defaults…' : 'Remove…', { attrs: `data-source-action="remove" data-source-id="${escapeHtml(source.id)}"` })}</div>
+        <div class="skills-source-meta"><div class="skills-source-about">${escapeHtml(source.error)}</div></div>
+    </div>`;
+
 /**
- * Mount the Sources view. `host` = { sources(options), sourceSnapshot(): { rows, error, problem }, sourceSuggestions(),
+ * Mount the Sources view. `host` = { sources(options), sourceSnapshot(): { rows, error, problem, unusable }, sourceSuggestions(),
  *   catalog({refresh}), installedSkills(): rows|null, reloadAll(): Promise, toast(msg, tone), showMadeHere(),
  *   openSettings(path, options) }.
  */
@@ -127,7 +134,7 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
 
     function render() {
         if (destroyed) return;
-        const { rows, error, problem } = host.sourceSnapshot();
+        const { rows, error, problem, unusable = [] } = host.sourceSnapshot();
         const sources = rows || [];
         const summary = error ? statusHtml(`couldn’t be read: ${escapeHtml(error.message || error)}`, 'danger')
             : rows ? statusHtml(`${plural(sources.length, 'source')} connected`, 'muted') : '';
@@ -153,11 +160,11 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
                     ${buttonHtml('Add source', { attrs: 'data-source-action="add"' })}
                 </div>
                 <p class="skills-sources-copy">Skills come from these sources. For each one you chose once whether its skills install without review or are reviewed first.</p>
-                ${problem ? trayHtml({ sentence: `Your saved list of sources couldn’t be used (${escapeHtml(problem)}), so the default sources are shown.` }) : ''}
+                ${problem ? trayHtml({ sentence: escapeHtml(problem) }) : ''}
                 ${pendingRows.length ? trayHtml({ sentence: 'Confirm how skills from the Ouroboros hub install. Suggested choices are shown until you do.',
                     actions: buttonHtml('Confirm…', { tone: 'primary', attrs: 'data-source-action="first_start"' }) }) : ''}
                 <div class="skills-source-rows">${sources.map((source) => renderSourceRow(source, { items: catalog ? items.get(source.id) || [] : null,
-                    health: health.get(source.id), installed })).join('')}</div>`;
+                    health: health.get(source.id), installed })).join('')}${unusable.map(unusableRowHtml).join('')}</div>`;
         // A row drawn again keeps focus on its current control, not an old one.
         if (focused) {
             const target = [...pane.querySelectorAll('[data-source-action], [data-source-menu]')].find((node) =>
@@ -255,7 +262,7 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
         } else if (action === 'remove') {
             if (await openRemoveSourceDialog(source, installedFrom(source.id)) === true) {
                 await api.remove(source.id);
-                await afterChange(`${source.name} removed.`);
+                await afterChange(source.id === '#list' ? 'The default sources are back.' : `${source.name} removed.`);
             }
         } else if (action === 'trust') {
             const trust = await openTrustDialog(source, { installedCount: installedFrom(source.id).length });
@@ -272,7 +279,8 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
         const target = event.target.closest('[data-source-action]');
         if (!target || target.disabled) return;
         const action = target.dataset.sourceAction;
-        const source = sourceRows().find((row) => row.id === target.dataset.sourceId);
+        const unusable = (host.sourceSnapshot().unusable || []).map((row) => ({ ...row, unusable: true }));
+        const source = [...sourceRows(), ...unusable].find((row) => row.id === target.dataset.sourceId);
         try {
             if (action === 'add') {
                 const added = await openAddSourceDialog({ api, suggestions: host.sourceSuggestions?.() || [] });

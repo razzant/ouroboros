@@ -28,7 +28,7 @@ import { statusMarkHtml } from './status_mark.js';
 import { hasSemanticVerdict, lifecycleMeta } from './review_presentation.js';
 import { signInMetaHtml, signInTray } from './skill_sign_in.js';
 import {
-    buttonHtml, canUpdateWithoutReview, chipHtml, connectsServices, connectsText, countsAsYoursText, declaredPermissionWords, grantPhrases, officialMarkHtml,
+    buttonHtml, canUpdateWithoutReview, chipHtml, connectsServices, connectsText, countsAsYoursText, declaredPermissionWords, grantItemLabel, grantPhrases, officialMarkHtml,
     plural, relativeAge, shortDate, skillIconHtml, skipReviewButtonHtml, trayHtml, updateRejectionSentence, versionText,
     manifestUnread, opensDetail, skillDoorNameHtml, skillTitle,
 } from './skill_presentation.js';
@@ -135,11 +135,14 @@ function repairableSource(skill) {
         && /^skills\/(external|clawhub|ouroboroshub)\//.test(payloadRoot);
 }
 
+// A port another program holds is freed outside the skill: no repair of its files, and the switch stays for the next try.
+const portRefused = (skill) => /^Port \d+ /.test(String(skill.load_error || ''));
+
 function repairReady(skill) {
     return repairableSource(skill)
         && (skill.review_status === 'blockers'
             || preflightFailed(skill)
-            || (Boolean(skill.load_error) && !missingGrantLoadError(skill) && !packagesInstallable(skill)));
+            || (Boolean(skill.load_error) && !missingGrantLoadError(skill) && !packagesInstallable(skill) && !portRefused(skill)));
 }
 
 function skillConflictReason(skill) {
@@ -509,7 +512,7 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
         const keys = grants.missing_keys || grants.requested_keys || [];
         const permissions = grants.missing_permissions || grants.requested_permissions || [];
         const parts = [];
-        if (keys.length) parts.push(`Wants to use ${escapeHtml(keys.join(', '))}.`);
+        if (keys.length) parts.push(`Wants to use ${escapeHtml(keys.map(grantItemLabel).join(', '))}.`);
         if (permissions.length) parts.push(`Wants your permission to ${escapeHtml(grantPhrases(permissions).join(', '))}.`);
         // The same fact the readiness line carries: the grant exists, for an earlier version of the files.
         const earlier = new Set(grants.earlier_grant ? [...(grants.earlier_grant.keys || []), ...(grants.earlier_grant.permissions || [])] : []);
@@ -523,6 +526,11 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
 
     for (const companion of Object.keys(skill.retained_companions || {})) {
         trays.push(trayHtml({ sentence: `Waiting for ${escapeHtml(companion)} to exit.` }));
+    }
+    const left = Object.entries(skill.left_running || {}).map(([pid, program]) => `${escapeHtml(program || 'a program')} (process ${escapeHtml(pid)})`);
+    if (left.length) {
+        trays.push(trayHtml({ sentence: `Left running: ${left.join(', ')}.`,
+            note: `This skill started ${left.length === 1 ? 'it' : 'them'} apart from itself. Close ${left.length === 1 ? 'it' : 'them'} yourself if you don’t need ${left.length === 1 ? 'it' : 'them'}.` }));
     }
     const secrets = secretConfigTray(skill);
     if (secrets.tray) trays.push(secrets.tray);

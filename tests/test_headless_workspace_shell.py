@@ -14,7 +14,6 @@ import sys
 import pytest
 
 from ouroboros.contracts.task_constraint import TaskConstraint
-from ouroboros.tools.core_file_tools import _repo_read
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from ouroboros.workspace_preflight import _infer_tools_from_manifests
 
@@ -24,6 +23,7 @@ from tests._headless_cli_shared import (  # noqa: F401  (autouse fixture applies
     _managed_worker_pool_available,
 )
 
+from tests._file_tools import repo_read
 from tests._typed_guard_shared import _shell_guard_text
 
 
@@ -46,7 +46,7 @@ def test_workspace_context_routes_project_files_and_keeps_system_tools_reachable
         workspace_mode="external",
     )
 
-    assert "workspace" in _repo_read(ctx, "README.md")
+    assert "workspace" in repo_read(ctx, "README.md")
     registry = ToolRegistry(repo_dir=system_repo, drive_root=data)
     registry.set_context(ctx)
     commit_result = registry.execute("commit_reviewed", {"commit_message": "nope"})

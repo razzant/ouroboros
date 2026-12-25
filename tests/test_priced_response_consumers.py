@@ -32,8 +32,8 @@ def _priced_usage(cost):
 class StreamConsumer:
     """Only the SDK socket is replaced; retries use real physical sends and receipts."""
 
-    def __init__(self, cost, *, asynchronous=False, failure=httpx.ReadError, recover=False, stop=None):
-        self.cost, self.asynchronous, self.failure = cost, asynchronous, failure
+    def __init__(self, cost, *, failure=httpx.ReadError, recover=False, stop=None):
+        self.cost, self.failure = cost, failure
         self.recover, self.stop, self.calls = recover, stop, 0
 
     def default_model(self):
@@ -46,7 +46,7 @@ class StreamConsumer:
                            finish="stop" if complete else None)],
                     read_error=None if complete else self.failure("socket response incomplete"))
         try:
-            response = run_driver(wire, asynchronous=self.asynchronous)
+            response = run_driver(wire)
         except Exception:
             if self.stop:
                 self.stop()
@@ -72,10 +72,9 @@ def presence(root, monkeypatch, consumer):
     return loop.run_llm_loop(**kwargs)
 
 
-@pytest.mark.parametrize(("recover", "asynchronous", "cost"), [(False, False, 0.0), (True, True, 1.25)])
-def test_real_inline_presence_recovers_priced_incomplete_stream_with_shared_wait(
-        isolated, monkeypatch, cost, asynchronous, recover):
-    consumer = StreamConsumer(cost, asynchronous=asynchronous, recover=recover)
+@pytest.mark.parametrize(("recover", "cost"), [(False, 0.0), (True, 1.25)])
+def test_real_inline_presence_recovers_priced_incomplete_stream_with_shared_wait(isolated, monkeypatch, cost, recover):
+    consumer = StreamConsumer(cost, recover=recover)
     text, usage, trace = presence(isolated, monkeypatch, consumer)
     assert consumer.calls == (2 if recover else 1)
     rows = ledger_rows(isolated)

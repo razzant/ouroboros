@@ -6,8 +6,9 @@ import { fmt, isEnglish, lookupString, missKeyFor, withPassiveLookups } from './
 import { formatBytes, isSize, number } from './storage_format.js';
 import { setInlineStatus } from './ui_primitives.js';
 
-/** The code the writers answer 409 with when the target exists (gateway/files.py PATH_ALREADY_EXISTS). */
+/** The codes the writers answer 409 with: the target exists, or the file is no longer the text a Save began from (gateway/files.py). */
 export const PATH_ALREADY_EXISTS = 'path_already_exists';
+export const FILE_CHANGED = 'file_changed';
 
 /** One sentence: `template` is the English the memory is keyed by, `params` its values; a value that is itself a fact
  *  is said first and stands in the sentence like any other value. */
@@ -82,13 +83,13 @@ export const refreshFailed = (done, err) => [done, say('Folder refresh failed: {
 
 /**
  * The words of an action that failed. A writer that found its target there answers 409 with `code` and the
- * `name` it met (`collision` is the template the action says it with); an older or other answer, a lost connection or an
- * unknown code reads as it came inside the static wrapper, never parsed for its English.
+ * `name` it met: the action's own sentence, `collision`, says that and is the whole answer. An older or other answer, a
+ * lost connection or an unknown code reads as it came inside the static wrapper, never parsed for its English.
  */
 export function requestFailed(err, collision = '') {
     const body = err?.status === 409 && err.body && typeof err.body === 'object' ? err.body : null;
     const name = collision && body?.code === PATH_ALREADY_EXISTS && typeof body.name === 'string' && body.name ? body.name : '';
-    return say('Request failed: {detail}', { detail: name ? say(collision, { name }) : detailOf(err) });
+    return name ? say(collision, { name }) : say('Request failed: {detail}', { detail: detailOf(err) });
 }
 
 /**

@@ -246,8 +246,9 @@ _HTTP_REJECTION: ContextVar = ContextVar("mcp_http_rejection", default=None)
 def answering_session(base: Any) -> Any:
     """``base`` (the SDK's ``ClientSession``) noting when its ``tools/call`` was answered: the server's JSON-RPC
     ``result`` or ``error`` with that call's id, seen as it arrives, before the SDK parses or checks it
-    (``mcp_call_answered``). A failure after it (the server's error whatever its code, a result the SDK refuses,
-    a timeout or a close during the SDK's output-schema listing) carries ``mcp_server_answered``. The SDK's
+    (``mcp_call_answered``). The server's ``error`` is its whole answer, so the call returns it as an ``isError``
+    result in the server's words; a failure after an answer (a result the SDK refuses, a timeout or a close
+    during the SDK's output-schema listing) carries ``mcp_server_answered``. The SDK's
     stand-ins for no answer never arrive so: a closed connection and a request timeout are made inside the
     session, and an HTTP 404 to the call's POST is its transport's (``http_transport``). Every session of a
     call, a task session's too, is built from this class and runs one call at a time."""
@@ -256,26 +257,42 @@ def answering_session(base: Any) -> Any:
 
     class AnsweringSession(base):
         mcp_call_answered = False
-        _mcp_call_id = None
+        _mcp_call_id = _mcp_call_error = None
 
         async def call_tool(self, *args: Any, **kwargs: Any) -> Any:
             # The call's tools/call is the next request this session sends: it takes the next id.
             self._mcp_call_id, self.mcp_call_answered = getattr(self, "_request_id", None), False
+            self._mcp_call_error = None
             try:
                 return await super().call_tool(*args, **kwargs)
             except BaseException as exc:
+                if self._mcp_call_error is not None and getattr(exc, "error", None) == self._mcp_call_error:
+                    return _error_answer(self._mcp_call_error)
                 if self.mcp_call_answered:  # the answer arrived; what failed came after it
                     exc.mcp_server_answered = True
                 raise
+            finally:
+                self._mcp_call_id = None  # a late duplicate must not change the last call's observation
 
         async def _handle_response(self, message: Any) -> None:
-            raw = getattr(getattr(getattr(message, "message", None), "root", None), "id", None)
+            root = getattr(getattr(message, "message", None), "root", None)
+            raw = getattr(root, "id", None)
             answered = getattr(self, "_normalize_request_id", lambda value: value)(raw) if raw is not None else None
             if answered is not None and answered == self._mcp_call_id and answered not in (_HTTP_STANDINS.get() or ()):
-                self.mcp_call_answered = True
+                self.mcp_call_answered, self._mcp_call_error = True, getattr(root, "error", None)
             await super()._handle_response(message)
 
     return AnsweringSession
+
+
+def _error_answer(error: Any) -> Any:
+    """A server's JSON-RPC ``error`` to a ``tools/call`` as the ``isError`` result it means: its message, code and data."""
+    from mcp.types import CallToolResult, TextContent
+
+    text = f"{error.message} (JSON-RPC error {error.code})"
+    if error.data is not None:
+        text += "\n" + json.dumps(error.data, ensure_ascii=False, default=str)
+    return CallToolResult(content=[TextContent(type="text", text=text)], isError=True)
 
 
 def with_answer(session: Any, exc: BaseException) -> BaseException:
@@ -418,6 +435,14 @@ def call_answered(exc: BaseException) -> bool:
     return any(getattr(error, "mcp_server_answered", False) is True for error in _leaves(exc))
 
 
+def call_no_send(exc: BaseException, *, joined: bool) -> tuple[bool, bool]:
+    """Project a failure's no-send evidence as (settled, exit unconfirmed); a reply contradicts either."""
+    if call_answered(exc):
+        return False, False
+    closing = getattr(exc, "mcp_unsent_closing", False) is True
+    return joined and not closing, closing
+
+
 def failure_mark(exc: BaseException) -> tuple[bool, str] | None:
     """What a failed call says of its server: ``(True, "")`` when its answer arrived first (``mcp_server_answered``:
     the caller still gets the error), None for a local refusal (pause, store, model wait, accounting, a task
@@ -427,7 +452,7 @@ def failure_mark(exc: BaseException) -> tuple[bool, str] | None:
 
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from ouroboros.mcp_oauth import MCPAuthRequired
-    from ouroboros.mcp_task_session import TaskSessionUnavailable
+    from ouroboros.mcp_task_session import TaskSessionStopped, TaskSessionUnavailable
     from ouroboros.model_wait import ModelWaitInterrupted
     from ouroboros.owner_pause import OwnerPauseRefused
     from ouroboros.store import StoreError
@@ -436,8 +461,8 @@ def failure_mark(exc: BaseException) -> tuple[bool, str] | None:
     if call_answered(exc):
         return True, ""
     leaves = _leaves(exc)
-    local = (PhysicalDispatchInterrupted, TaskSessionUnavailable, ModelWaitInterrupted, OwnerPauseRefused, StoreError,
-             UsageAccountingError)
+    local = (PhysicalDispatchInterrupted, TaskSessionUnavailable, TaskSessionStopped, ModelWaitInterrupted,
+             OwnerPauseRefused, StoreError, UsageAccountingError)
     if any(isinstance(error, local) or not isinstance(error, Exception) for error in leaves):
         return None
     if any(isinstance(error, MCPAuthRequired) for error in leaves):

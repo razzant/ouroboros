@@ -333,7 +333,6 @@ def _stub_external_effects(srv: Any, result: Dict[str, Any], meter: CostMeter) -
         raise RuntimeError("cost contract: no model call is expected on these boundaries")
 
     llm.LLMClient.chat = refuse_model
-    llm.LLMClient.chat_async = refuse_model
     socket.getaddrinfo = loopback_only(meter, socket.getaddrinfo)
 
 
