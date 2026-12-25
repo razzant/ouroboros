@@ -300,12 +300,13 @@ def _native_reply_id(api, bot: str, chat_id: int, event: dict) -> int:
 def _quiet_progress(event: dict) -> bool:
     """A progress note Silent mode mutes and lets the next note of its episode replace: the
     model's own narration, or the host's typed technical progress (``host_progress``). A
-    problem the host types as ``task_incident``, and every other System row, keeps its sound
-    and is never replaced."""
+    problem the host types as ``task_incident``, a reply that waits for the owner
+    (``action_required``), and every other System row, keeps its sound and is never replaced."""
     if event.get("is_progress") is not True:
         return False
     return event.get("role") != "system" or (
-        event.get("system_type") == "host_progress" and not event.get("task_incident"))
+        event.get("system_type") == "host_progress" and not event.get("task_incident")
+        and _reply_wait_here(event) != "action_required")
 
 
 def _child_of(event: dict) -> str:
@@ -706,14 +707,15 @@ def _mirror_progress_enabled(settings: Dict[str, Any]) -> bool:
     return raw in ("on", "true", "1", "yes")
 
 
-def _reply_wait_here(event: Dict[str, Any]) -> bool:
-    """The host's two lines about a reply asked for in Telegram whose model is out of reach (``reply_wait``): that it
-    waits, and that the model answers again. The web shows the wait on a card; here typing has gone dark and nothing
-    else says why, so they come with progress hidden too, under the address the host proved for the turn
+def _reply_wait_here(event: Dict[str, Any]) -> str:
+    """The mark of a host line about a reply asked for in Telegram that waits for its model (``reply_wait``), or "":
+    ``entered`` with what it waits for, ``action_required`` when only the owner can end that wait, ``recovered`` once
+    the model answers again. The web shows the wait on a card; here typing has gone dark and nothing else says why, so
+    these lines come with progress hidden too, under the address the host proved for the turn
     (``chat_references.live_transport``). A reply asked for on the web has its card there."""
     transport = event.get("transport")
-    return isinstance(transport, dict) and transport.get("kind") == "telegram" \
-        and bool(transport.get("host_address") and transport.get("reply_wait"))
+    here = isinstance(transport, dict) and transport.get("kind") == "telegram" and transport.get("host_address")
+    return str(transport.get("reply_wait") or "") if here else ""
 
 
 def _child_row_held_for_root(api, event: Dict[str, Any]) -> bool:

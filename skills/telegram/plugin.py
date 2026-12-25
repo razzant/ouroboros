@@ -1052,8 +1052,8 @@ def _make_outbound(api, cue: TypingCue | None = None):
 
             # Progress telemetry and a root's own card rows → dropped by default (a child's row waits above,
             # then goes as before); the typing indicator already signals "working". Opt in via the toggle.
-            # A row the host types as a terminal receipt (Wrap up's saved work) is no progress: it goes; so do the two
-            # lines of a reply that waits for its model.
+            # A row the host types as a terminal receipt (Wrap up's saved work) is no progress: it goes; so do the
+            # lines about a reply that waits for its model.
             if (event.get("is_progress") or (event.get("card_row") and event.get("delegation_role") != "subagent"
                                              and event.get("terminal_receipt") != "retained_work")) and not (
                                                  _reply_wait_here(event) or _mirror_progress_enabled(local_settings)):
@@ -1095,14 +1095,16 @@ def _make_outbound(api, cue: TypingCue | None = None):
                 return
             client = _telegram_client(api, event, chat_id)
             # Honor the host's markdown hint: plain text (markdown=False) is sent verbatim so literal *, _, `, []
-            # aren't mis-parsed as Telegram formatting; an absent/True hint renders markdown→HTML as before.
-            parse_mode = "" if completion_summary or relayed or event.get("markdown") is False else "HTML"
+            # aren't mis-parsed as Telegram formatting; an absent/True hint renders markdown→HTML as before. So is a line
+            # about a reply that waits for its model: it names an account as it is.
+            parse_mode = "" if completion_summary or relayed or _reply_wait_here(event) or event.get("markdown") is False else "HTML"
             native = (rich_message_parts(text, getattr(client, "text_limit", 4096))
                       if parse_mode and _native_tables(event, chat_id, text) else [])  # none without a table
 
             # Silent mode mutes each authored message and the final answer, each its own message, and technical
             # progress, the host's typed notes included; only a one-message progress note is tracked, for the next
-            # note of its episode to replace. Any other host row, a typed problem among them, keeps its sound and run.
+            # note of its episode to replace. Any other host row, a typed problem among them, keeps its sound and run;
+            # a reply that waits for the owner ends the run, so that its recovery comes below it.
             host_row = event.get("role") == "system" and not _quiet_progress(event)
             quiet = _is_silent_mode_enabled(local_settings) and not host_row
             progress = quiet and event.get("is_progress") is True
@@ -1138,7 +1140,7 @@ def _make_outbound(api, cue: TypingCue | None = None):
 
             if single and msg_id:
                 _set_silent_msg(api, client.bot_id, chat_id, msg_id, episode=episode, positions=positions)
-            elif not host_row and not (single and shown):  # an unconfirmed replacement does not reset proven history
+            elif (not host_row or _reply_wait_here(event)) and not (single and shown):  # an unconfirmed replacement does not reset proven history
                 _clear_silent_msg(api, chat_id)
         except Exception as exc:
             _report_failure(api, "outbound", exc)

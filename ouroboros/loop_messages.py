@@ -634,13 +634,15 @@ def _visible_round_text(content: Any, *, strip: bool = True) -> str:
 def shown_round(author: Any, content: Any, msg: Dict[str, Any], *, replay: bool = False) -> Tuple[Any, Dict[str, Any]]:
     """``(content, msg)`` for ``_emit_round_progress`` at a model round's first showing: its visible words with a
     rejected Mermaid diagram repaired once, keyed by the call that wrote them (``mermaid_repair``; ``replay`` only
-    reads its row). ``msg`` and the transcript keep the words as written; a later showing passes them unchanged."""
+    reads its row), and short row ids in full. ``msg`` and the transcript keep the words as written; a later showing
+    passes them unchanged."""
+    from ouroboros.chat_chain import written_out
     from ouroboros.llm_messages import DISPLAY_KEY
     from ouroboros.mermaid_repair import delivered_text
 
     display = msg.get(DISPLAY_KEY)
     visible = _visible_round_text((display.get("text") or "") if isinstance(display, dict) else content)
-    shown = delivered_text(author, visible, field="progress", replay=replay) if visible else visible
+    shown = written_out(author, delivered_text(author, visible, field="progress", replay=replay)) if visible else visible
     return (content, msg) if shown == visible else (shown, {"content": shown})
 
 

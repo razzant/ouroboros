@@ -1297,36 +1297,38 @@ def quote_words(row: Mapping[str, Any], root: Any = None) -> str:
     return parts[0] if len(parts) == 1 else ""
 
 
-def memory_row_header(address: Mapping[str, Any], row: Mapping[str, Any], *, author: Mapping[str, Any]) -> str:
+def memory_row_header(address: Mapping[str, Any], row: Mapping[str, Any], *, author: Mapping[str, Any], named: tuple = ()) -> str:
     """The shared ``[<author label>; row:<chat_id>@<ts>#<sha12>]`` header for memory views,
     ``memory_read`` and page input. ``author`` is ``row_author``'s answer. The address prints time once at
     its original resolution. Lead with the row's recorded time if spelled differently from the address, or a
-    label when no time was recorded; a call's later version of earlier words names their first row (``version_of``)."""
+    label when no time was recorded; a call's later version of earlier words names their first row (``version_of``).
+    ``named``: the time and short id my memory view names the row by instead (``memory_view_rows.row_name``)."""
     from ouroboros.chat_chain import format_address
 
     label, address = _text(_mapping(author).get("label")) or "author not recorded", dict(address)
     stamp = "" if row.get("ts") is None else str(row["ts"])
-    when = "" if stamp and stamp == str(address.get("ts")) else f"{stamp or 'time not recorded'}; "
+    when, shown = named or ("" if stamp and stamp == str(address.get("ts")) else stamp or "time not recorded",
+                            format_address(address))
     first = _text(_mapping(row.get("version_of")).get("address"))
-    return f"[{when}{label}; {format_address(address)}{f'; later version of {first}' if first else ''}]"
+    return f"[{when}{'; ' if when else ''}{label}; {shown}{f'; later version of {first}' if first else ''}]"
 
 
 def render_memory_row(address: Mapping[str, Any], row: Mapping[str, Any], *, author: Mapping[str, Any],
                       indent: str = "", model_reply: bool = False, reaction_excerpt: bool = True,
-                      parent_reader: str = "", place_body: str | None = None, root: Any = None) -> str:
-    """Print the header, a space and ``render_row_text``; a model reply may link a late report.
+                      parent_reader: str = "", place_body: str | None = None, root: Any = None, named: tuple = ()) -> str:
+    """Print the header (``named``: its own), a space and ``render_row_text``; a model reply may link a late report.
     Pass through the wake's proved views and the reaction excerpt option to that renderer.
     ``indent`` keeps later ``## …`` lines from reading as view sections;
     ``memory_read`` prints them as recorded."""
     if model_reply and program_source(row) == "late_result":
         from ouroboros.chat_chain import format_address
 
-        return late_program_locator(format_address(dict(address)))
+        return late_program_locator("; ".join(named) or format_address(dict(address)))
     words = render_row_text(row, model_reply=model_reply, reaction_excerpt=reaction_excerpt,
                             parent_reader=parent_reader, place_body=place_body, root=root)
     if indent:
         words = words.replace("\n", "\n" + indent)
-    return memory_row_header(address, row, author=author) + " " + words
+    return memory_row_header(address, row, author=author, named=named) + " " + words
 
 
 def task_lineage_lookup(drive_root: Any):
