@@ -988,9 +988,10 @@ def test_a_saved_record_is_the_turns_own_and_never_its_seed(root):
 
     seed, built = _seed_and_built(root)
     tid = built["id"]
-    seed.update(_attempt=1, _budget_pause={"exact_continuation": True})
+    seed.update(_attempt=1, _budget_pause={"exact_continuation": True}, _worker_crashes=1)
     carried = saved_turn_record(seed, root, carried={**built, "_execution_owner": {"kind": "presence"}})
     assert carried["task_contract"] == built["task_contract"] and carried["_budget_pause"] == seed["_budget_pause"]
+    assert carried["_worker_crashes"] == 1  # the queue's own count of its crashes
     assert "_execution_owner" not in carried and carried["metadata"]["presence_request_waits"] is False
     # A record of another event is never taken; with no durable record either, the row keeps a typed refusal on its
     # own pause point, so the chooser never dispatches it (``worker_assignment._candidate_ineligible``).
