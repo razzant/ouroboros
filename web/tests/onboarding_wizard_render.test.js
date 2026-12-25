@@ -491,7 +491,7 @@ test('wizard renders and submits the edited owner draft on Finish', { timeout: 3
             OUROBOROS_MODEL_FALLBACKS: 'test/owner-fallback',
             TOTAL_BUDGET: 15.5,
             OUROBOROS_PER_TASK_COST_USD: 5.25,
-            OUROBOROS_RUNTIME_MODE: 'advanced',
+            OUROBOROS_RUNTIME_MODE: undefined,  // shown and not changed here: the server keeps what is saved
             subscriptionsConnected: false,
             skipSubscriptionPresets: false,
             consciousness: true,  // the step's position rides the one completion request (owner decision 2026-11-20)
