@@ -205,6 +205,18 @@ def author_of(tool_ctx: Any, text: Any, *, answer_sha256: str = "") -> int | Non
     return attempt if type(attempt) is int and attempt >= 0 else None
 
 
+SETTLED = "settled_messages"  # usage key: what a finish says became of my human's messages it held (``settled``)
+
+
+def settled(held: Any, names: Any) -> Dict[str, List[str]]:
+    """My human's messages a finishing run held, by the ``#…`` that ends each address: ``told``, those its author named
+    as settled (``finish_task(told=…)``), and ``left``, the others. Only a held message can be named; anything else in
+    ``names`` closes nothing, and never holds the finish."""
+    codes = ["#" + str(address).rpartition("#")[2] for address in (held if isinstance(held, dict) else ())]
+    said = {"#" + str(name).strip().rpartition("#")[2] for name in (names if isinstance(names, (list, tuple)) else ())}
+    return {"told": [code for code in codes if code in said], "left": [code for code in codes if code not in said]}
+
+
 def accepted_completion(tool_ctx: Any, usage: Dict[str, Any]) -> None:
     """What an accepted selection, ordinary or forced, leaves on the run's usage: its gist, with the attempt that
     staged or forced that sentence (``wake_summary_own``, proven own only beside the terminal's owner:
@@ -215,7 +227,9 @@ def accepted_completion(tool_ctx: Any, usage: Dict[str, Any]) -> None:
     for key, value in selected.items():
         if (key in {"wake_summary", "about_work_task_id"} and value) or (key == "fold_read" and value is True):
             usage[key] = value
+    usage.pop(SETTLED, None)
     if selected.get("wake_summary"):
+        usage[SETTLED] = settled(getattr(tool_ctx, "_held_owner_messages", None), selected.get("told"))
         usage.pop("wake_summary_own", None)
         if (by := written_by(tool_ctx, selected, "summary")) is not None:
             usage["wake_summary_own"] = by

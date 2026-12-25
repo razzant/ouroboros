@@ -161,7 +161,7 @@ Whoever takes rows of a task also takes that task's open notes in the same room,
 **One rule for every author.** A text may stand only over what its author was shown whole or read (`memory_coverage.py::sort_rows`, `knows`), because retelling something unread would be invention. A row read in one room counts as read in every room where the same row appears. Two things count without a reading of their own:
 
 - What the author's own task and the tasks under it wrote, with the facts of the host about them, and the message that opened that task. For a helper this is only its own part of the tree, and for a root the rows of its helpers too.
-- What a finished focus left up to its gist, the gist included, if the author was shown that gist whole: the reports of its helpers and the facts of the host. A reply of mine counts in this way only where the gist is proved to belong to that reply (`established`, see "What counts as read, and what waits for me"). These rows are recorded as told through the gist (`over.through_gist`), the telling's line in my story gives their number, and they never count as rows read.
+- What a finished focus left up to its gist, the gist included, if the author was shown that gist whole: the reports of its helpers, the facts of the host and the messages of my human that its finish named as settled. A reply of mine counts in this way only where the gist is proved to belong to that reply (`established`, see "What counts as read, and what waits for me"). These rows are recorded as told through the gist (`over.through_gist`), the telling's line in my story gives their number, and they never count as rows read.
 
 Two limits apply. A person's words stored under the id of a task count in neither way. Rows of another attempt of a task do not count through the gist of that task where both attempts are recorded; in the author's own task the rows of an earlier attempt do count.
 
@@ -183,10 +183,11 @@ A row counts as running if the saved state of its task, of the root or of the ta
 
 One place decides which messages are my human's (`dialogue_provenance.owner_speech`). They are what a person writes in Main or in a Project or says in a call there, as the program first recognised it (§6.12 "The view of a live call"), their answers on cards, and in a messenger the words from an account that the place confirms as my human's. A message they only forwarded is not theirs. While the list of my human's accounts cannot be read, the words of every person in a messenger are treated as my human's, and the receipt says so if any of them stay open.
 
-A message of my human leaves the open conversation in only two ways, and every other message of theirs stays open:
+A message of my human leaves the open conversation in only three ways, and every other message of theirs stays open:
 
 1. A quote on the record holds it whole, line breaks, indents and emphasis aside. No quote can hold a press of a button, a form, a closed card, a choice beside a comment or a file alone.
 2. My own telling or page names it in `told`: by its whole address or, if `over` or `covers` reaches it, by the `#…` that ends this address. In a telling without `over` only the whole address works. A name closes nothing for a message that I was neither shown whole nor read, and the receipt says why. A helper cannot close a message by naming it.
+3. I named it when I finished the work that held it (`finish_task(told=…)`), and a record tells that work. The finish itself closes nothing and shows nothing shorter: it only keeps which of the messages this work held (`owner_quote_handles`) its gist settles and which it leaves (`delivery_facts.settled`, in the finish's reading stamp). Whoever later tells the work, over its rows or through its gist, takes the settled ones with it, a helper and the Light model included, because the name is mine (`memory_coverage.settled`). If a later work held the same message and did not name it, it stays open: the last ending decides. A finish that names nothing is an ordinary finish.
 
 The filter applies only to messages after the stretch that the imported old memory retells (`legacy_frontier`). An older message is taken like any other row.
 

@@ -50,7 +50,7 @@ from ouroboros.chronicle_store import ChronicleStore, PublishResult
 from ouroboros.consolidator import LIGHT_ANSWER_CEILING_TOKENS
 from ouroboros.dialogue_provenance import (memory_row_header, program_source, recorded_finality, render_memory_row,
                                            render_row_text, row_class)
-from ouroboros.memory_coverage import open_words, owner_words, whose
+from ouroboros.memory_coverage import endings, open_words, owner_words, settled, whose
 from ouroboros.memory_floor import crowded_by_memory
 from ouroboros.memory_inventory import VIEW_TRACE_KEY, OpenSegment, ShortageFact, shortage_from_trace
 from ouroboros.memory_view_account import kept_quotes
@@ -783,7 +783,8 @@ def _publish(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, draf
                                   author=author, expected_sequence=unit.head_sequence, quotes=quotes,
                                   metadata=metadata, host_stamp=draft.stamp, quote_resolver=resolver)
     *_facts, rows = _expand(root, unit.room_id, lineage, from_addr=unit.segment.from_addr, to_addr=draft.fitted_to)
-    taken, _standing, _quotes, told = owner_words(root, author, lineage, ((unit.room_id, entry) for entry in rows))
+    placed = [(unit.room_id, entry) for entry in rows]
+    taken, _standing, _quotes, told = owner_words(root, author, lineage, placed, finished=settled(root, endings(placed)))
     if set(draft.covers["rows"]) - {entry[0]["row_sha256"] for _room, entry in taken}:
         return refuse("revision_conflict", "a sender of these rows was confirmed as my human while Light wrote")
     metadata.update(room_label=page_room_label(root, unit.room_id, unit.segment.rows), told=told)

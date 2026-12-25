@@ -1406,7 +1406,7 @@ def _finish_task(ctx: ToolContext, action: str, answer: str | None = None,
                  answer_sha256: str | None = None, rationale: str = "",
                  acceptance_subject: object = None, pending_review: str | None = None,
                  silent: bool = False, swarm_comparison: str | None = None, summary: str = "",
-                 fold_read: bool = False, about_work: str = "") -> str:
+                 fold_read: bool = False, about_work: str = "", told: list | None = None) -> str:
     """Stage an author act; a finish that owes no one words may choose silence: a self-started run (an
     own-clock or focused wake, a schedule-born root without a Presence binding), which may leave a gist
     for its human, a task that answers its place conversation or a program's note, a letter's own root, whose
@@ -1417,7 +1417,7 @@ def _finish_task(ctx: ToolContext, action: str, answer: str | None = None,
     request, error = completion_request(ctx, {
         "action": action, "answer": answer, "answer_sha256": answer_sha256, "rationale": rationale,
         "pending_review": pending_review, "silent": silent,
-        "swarm_comparison": swarm_comparison, "summary": summary, "fold_read": fold_read, "about_work": about_work,
+        "swarm_comparison": swarm_comparison, "summary": summary, "fold_read": fold_read, "about_work": about_work, "told": told,
     })
     if error:
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
@@ -1500,7 +1500,7 @@ def completion_request(ctx: ToolContext | None, arguments: object) -> tuple[dict
         "pending_review": arguments.get("pending_review"), "wake_silent": bool(silent) or None,
         "wake_summary": (not ignored and summary) or None, "fold_read": True if fold_read and not ignored else None,
         "swarm_comparison": arguments.get("swarm_comparison"), "ignored": ignored or None,
-        "about_work_task_id": work or None,
+        "about_work_task_id": work or None, "told": (summary and not ignored and arguments.get("told")) or None,
     }, allow_empty=bool(silent), had_summary=bool(summary))
 
 
