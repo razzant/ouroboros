@@ -55,7 +55,7 @@ def arm(ctx):
 
     result = json.loads(_continue_in_background(ctx, "continue the same work"))
     assert result["status"] == "detach_armed", result
-    assert "browser" in result["note"] and "REPL" in result["note"]
+    assert "browser session" in result["note"] and "task-session connections" in result["note"]
 
 
 def park(limit, task):

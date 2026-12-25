@@ -38,7 +38,6 @@ import argparse
 import json
 import os
 import pathlib
-import platform
 import shlex
 import shutil
 import subprocess
@@ -87,20 +86,6 @@ def _pass_slots(argv: list[str], workers: int) -> int:
         if arg == "--workers" and index + 1 < len(argv) and argv[index + 1].isdecimal():
             return min(int(argv[index + 1]), workers)
     return 1
-
-
-def _github_identity() -> dict:
-    """The commit, run and attempt this invocation runs under, spelled as tests/ci_evidence.py `_identity` writes them
-    (empty strings outside Actions). selection.json carries it: a pass that lost its public journal and export still
-    leaves its private inventory here, and this record alone says which run wrote it."""
-    return {name: os.environ.get("GITHUB_" + name.upper(), "") for name in ("sha", "run_id", "run_attempt")}
-
-
-def _system() -> str:
-    """linux, windows or the host's lowercase name, as tests/ci_verdicts.py `platform_name` spells a session's system
-    (spelled out here: this module's top level stays stdlib, and a fixture checkout may lack that file)."""
-    value = platform.system().lower()
-    return "linux" if value.startswith("linux") else "windows" if value.startswith(("win", "cygwin")) else value
 
 
 def _fold(current: int, code: int) -> int:
@@ -391,9 +376,7 @@ def _selected(args, evidence) -> int:
     # Retained diagnostics; process ownership belongs to _run, as in the full CLI.
     root = evidence or pathlib.Path(tempfile.mkdtemp(prefix="ouroboros-selected-"))
     root.mkdir(parents=True, exist_ok=True)
-    # What binds this invocation's files to the run (see `_github_identity`); the deferral below keeps it.
-    identity = {"github": _github_identity(), "system": _system()}
-    record = {**selection.record(), **identity}
+    record = selection.record()
     record["inventory"] = {}
     # One reading divides the xdist pass; each part then reserves for itself, and a run that holds slots now may have ended.
     admitted = admission(_cpu_default(), alone=True)
@@ -405,7 +388,7 @@ def _selected(args, evidence) -> int:
         fell_back = []
         selection = _defer_full(selection, fell_back)
         outcomes = dict.fromkeys((*parts(selection.files, admitted), "serial"), "skipped")
-        record = {**selection.record(), **identity, "inventory": {}, "outcomes": outcomes, "deferred_full": True,
+        record = {**selection.record(), "inventory": {}, "outcomes": outcomes, "deferred_full": True,
                   **({"selection_problem": fell_back[0]} if fell_back else {})}
         output.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     code, node = _node_lane(selection.node_tests) if selection.node_tests else _node_lane()  # (): its glob finds none

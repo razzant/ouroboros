@@ -232,10 +232,10 @@ def _run_deterministic_preflight(
         # Record what the skill requests (transparency in the review block) but
         # NEVER auto-grant a skill that FAILED the deterministic preflight gate
         # (invalid manifest, binary payload, path escape).
-        from ouroboros.skill_loader import requested_core_setting_keys, requested_skill_permissions
+        from ouroboros.skill_loader import asked_keys, requested_skill_permissions
 
         manifest = getattr(skill, "manifest", None)
-        outcome.requested_keys = requested_core_setting_keys(list(getattr(manifest, "env_from_settings", []) or []))
+        outcome.requested_keys = asked_keys(manifest) if manifest else []
         outcome.requested_permissions = requested_skill_permissions(
             list(getattr(manifest, "permissions", []) or []), list(getattr(manifest, "subscribe_events", []) or []))
     return outcome
@@ -803,7 +803,8 @@ def review_candidate_tool(ctx, name, candidate, *, source_binding=None, reviewer
     from ouroboros import review_pause
     from ouroboros.skill_candidate import prepare_candidate
     from ouroboros.skill_dependencies import manual_install_specs_for_skill, payload_declared_install_specs
-    from ouroboros.skill_grant_follow import requested_core_setting_keys, requested_skill_permissions
+    from ouroboros.skill_grant_follow import requested_skill_permissions
+    from ouroboros.skill_loader import asked_keys
     from ouroboros.skill_source_install import SkillInstallError
     from ouroboros.tools.commit_gate import resolve_root_task_id
 
@@ -825,7 +826,7 @@ def review_candidate_tool(ctx, name, candidate, *, source_binding=None, reviewer
             preview = {"base_hash": staged.base_hash, "content_hash": staged.skill.content_hash, "bucket": staged.bucket,
                        "permissions": list(manifest.permissions or []),
                        "permission_grants_requested": requested_skill_permissions(manifest.permissions, manifest.subscribe_events),
-                       "keys_requested": requested_core_setting_keys(manifest.env_from_settings),
+                       "keys_requested": asked_keys(manifest),
                        "automatic_dependencies": payload_declared_install_specs(staged.skill),
                        "manual_dependencies": manual, "dependency_warnings": warnings,
                        # Even an identical release replaces the installation that owns form grants and dependencies.
@@ -924,8 +925,11 @@ def _persist_projection(ctx: Any, skill: Any, drive_root: pathlib.Path, outcome:
         skill.review = state
     from ouroboros.skill_grant_follow import finish_local_edit_grants
 
-    finish_local_edit_grants(drive_root, skill)
-    _apply_auto_grant_outcome(outcome, skill, auto_grant_if_enabled(drive_root, skill))
+    try:
+        finish_local_edit_grants(drive_root, skill)
+        _apply_auto_grant_outcome(outcome, skill, auto_grant_if_enabled(drive_root, skill))
+    except OSError as exc:  # the verdict is saved and stands; what it would have granted is asked for on the page
+        outcome.error = f"{outcome.error}; the verdict is saved, but its grants could not be ({exc})".strip("; ")
 
 
 __all__ = [

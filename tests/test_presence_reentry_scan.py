@@ -104,7 +104,7 @@ def test_tiny_pages_keep_one_oversized_row_whole_and_survive_rotation(tmp_path, 
 
 
 def test_huge_unicode_row_pages_exact_json_through_the_real_tool_result_cap(tmp_path):
-    from ouroboros.loop_tool_execution import _truncate_tool_result
+    from tests._tool_result_delivery_shared import first_show
 
     registry, ctx = _actor(tmp_path)
     cursor = pc._chat_cursor(tmp_path)
@@ -117,7 +117,7 @@ def test_huge_unicode_row_pages_exact_json_through_the_real_tool_result_cap(tmp_
     def consume(args):
         result = registry.execute("get_task_result", args)
         assert len(result) < 24_000
-        observed = _truncate_tool_result(result, "get_task_result", args)
+        observed = first_show(tmp_path, "get_task_result", result, args)["result"]
         assert observed == result  # the actual loop boundary preserves each bounded tool answer
         return json.loads(observed)["presence_reentry_source"]
 

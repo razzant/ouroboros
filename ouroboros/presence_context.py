@@ -124,15 +124,16 @@ def _previous_turn_line(previous: Mapping[str, Any]) -> str:
                 "It is back as the same turn, is still the responsible author and may reply; do not redo its work.")
     if previous.get("continuing"):
         return (f"Previous turn in this conversation (task {previous.get('task_id')}, yielded {finished}) left the "
-                f"conversation while its result awaits review, outcome so far {previous.get('outcome')}: {body}.{work} "
-                "It is still the responsible author and may reply again after its review.")
+                f"conversation while its work waits (a review, an answer or a Resume), outcome so far "
+                f"{previous.get('outcome')}: {body}.{work} "
+                "It is still the responsible author and may reply again when that wait ends.")
     if previous.get("author_status") in _HELD_AUTHOR:  # the queue keeps its saved work (``continuation_status``)
         return (f"Previous turn in this conversation (task {previous.get('task_id')}, yielded {finished}) left the "
                 f"conversation with its work saved, outcome so far {previous.get('outcome')}: {body}.{work} "
                 + _HELD_AUTHOR[previous["author_status"]])
     if previous.get("author_status"):
         return (f"Previous turn in this conversation (task {previous.get('task_id')}, yielded {finished}) left the "
-                f"conversation while its result awaited review, outcome so far {previous.get('outcome')}: {body}.{work} "
+                f"conversation while its work waited, outcome so far {previous.get('outcome')}: {body}.{work} "
                 f"Its author is no longer live (task status {previous['author_status']}) and will not reply by itself; "
                 "nothing restarts it automatically.")
     return (f"Previous turn in this conversation (task {previous.get('task_id')}, finished {finished}, "
@@ -532,8 +533,8 @@ def _continuing_section(value: Mapping[str, Any]) -> str:
     if not continuing:
         return ""
     return ("## Continuing turns in this conversation (host-authored facts)\n\n"
-            "These earlier turns yielded the conversation while their results await review or their saved work "
-            "waits. A running one stays responsible for its own result and may still reply; a saved one is kept by "
+            "These earlier turns yielded the conversation while their work waits (a review, an answer or a Resume). "
+            "A running one stays responsible for its own result and may still reply; a saved one is kept by "
             "the queue and continues only on the owner's Resume or the queue's return, then may still reply "
             "(custody_unknown: that custody cannot be read now, not lost); any other status means its author is "
             "no longer live and nothing restarts it. get_task_result reads one where your tools include it.\n\n"

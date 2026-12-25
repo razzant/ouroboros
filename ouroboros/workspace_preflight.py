@@ -16,7 +16,7 @@ import stat
 import subprocess
 import sys
 import uuid
-from typing import Any, Dict, Iterable, List, NamedTuple, Tuple
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 from ouroboros import work_domain
 from ouroboros.session_scratch import _owned_directory
@@ -76,31 +76,28 @@ _MANIFEST_TYPES = {
 }
 
 
-def collect_workspace_preflight(workspace_root: pathlib.Path) -> Dict[str, Any]:
-    """Collect a compact, read-only snapshot of a target workspace."""
+def collect_workspace_preflight(workspace_root: pathlib.Path, report: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Collect a compact, read-only snapshot of a target workspace. ``report``, the caller's own dict, holds each part as it
+    is measured, the starting commit first: a caller that stops waiting or meets a failure keeps what was read."""
 
+    report = {} if report is None else report
     added_dirs = bootstrap_process_path()
     root = work_domain.settle(workspace_root)
-    manifests = _collect_manifests(root)
+    head, head_state = git_head_basis(root)
+    report.update(schema_version=1, created_at=utc_now_iso(), workspace_root=str(root),
+                  git={"head": head, "head_state": head_state}, path_bootstrap={"added_dirs": added_dirs})
+    branch = _git_stdout(root, ["git", "rev-parse", "--abbrev-ref", "HEAD"], timeout=5) or ""
+    report["git"] = {**report["git"], "branch": branch.strip()}
+    report["manifests"] = manifests = _collect_manifests(root)
     inferred_tools = sorted(set(_infer_tools_from_manifests(manifests)))
     probe_tools = sorted(set(_platform_curated_tools()).union(inferred_tools))
-    tools = _probe_tools(probe_tools)
-    git = _git_snapshot(root)
-    return {
-        "schema_version": 1,
-        "created_at": utc_now_iso(),
-        "workspace_root": str(root),
-        "git": git,
-        "manifests": manifests,
-        "tools": tools,
-        "path_bootstrap": {
-            "added_dirs": added_dirs,
-        },
-    }
+    report["tools"] = _probe_tools(probe_tools)
+    report["git"] = {**report["git"], **_git_status(root)}
+    return report
 
 
 def summarize_workspace_preflight(preflight: Dict[str, Any]) -> Dict[str, Any]:
-    """Return the task-metadata/prompt-safe preflight summary."""
+    """Return the task-metadata/prompt-safe preflight summary. A part nobody measured is None or absent, never empty."""
 
     git = preflight.get("git") if isinstance(preflight.get("git"), dict) else {}
     manifests = preflight.get("manifests") if isinstance(preflight.get("manifests"), list) else []
@@ -139,18 +136,19 @@ def summarize_workspace_preflight(preflight: Dict[str, Any]) -> Dict[str, Any]:
             "head": str(git.get("head") or ""),
             "head_state": str(git.get("head_state") or ("known" if git.get("head") else "unknown")),
             "branch": str(git.get("branch") or ""),
-            "dirty": bool(git.get("dirty")),
-            "status_count": int(git.get("status_count") or 0),
+            "dirty": git.get("dirty"),
+            "status_count": git.get("status_count"),
         },
-        "manifests": manifest_summary,
-        "tools": {
+        **({"manifests": manifest_summary} if "manifests" in preflight else {}),
+        **({"tools": {
             "available": available,
             "missing": missing,
             # Present only when a which-found tool failed its exec probe (or
             # follows a broken interpreter) — the healthy-path summary stays
             # byte-identical.
             **({"broken": broken} if broken else {}),
-        },
+        }} if "tools" in preflight else {}),
+        **({"error": preflight["error"]} if preflight.get("error") else {}),
     }
 
 
@@ -160,19 +158,22 @@ def render_workspace_preflight_summary(summary: Dict[str, Any]) -> str:
     git = summary.get("git") if isinstance(summary.get("git"), dict) else {}
     tools = summary.get("tools") if isinstance(summary.get("tools"), dict) else {}
     manifests = summary.get("manifests") if isinstance(summary.get("manifests"), list) else []
+
+    def listed(names: Any, part: str) -> str:  # an empty list says "none" only where somebody looked
+        return ", ".join(names or []) or ("<none detected>" if part in summary else "<unknown>")
+
     lines = [
         "workspace_preflight:",
         f"- git_head: {git.get('head') or '<unknown>'}",
         f"- git_branch: {git.get('branch') or '<unknown>'}",
-        f"- git_dirty: {bool(git.get('dirty'))} ({int(git.get('status_count') or 0)} status entries)",
-        "- manifests: "
-        + (", ".join(str(item.get("path") or "") for item in manifests if isinstance(item, dict)) or "<none detected>"),
+        "- git_dirty: " + ("<unknown>" if git.get("dirty") is None else f"{git['dirty']} ({git.get('status_count')} status entries)"),
+        "- manifests: " + listed([str(item.get("path") or "") for item in manifests if isinstance(item, dict)], "manifests"),
         # "on PATH" is what shutil.which actually measured; "available" over-
         # claimed executability (a broken binary on PATH counted as available).
         # The structured summary keys stay unchanged — they ride durable
         # task metadata and old rows must keep replaying.
-        "- tools_on_path: " + (", ".join(tools.get("available") or []) or "<none detected>"),
-        "- tools_missing_from_path: " + (", ".join(tools.get("missing") or []) or "<none detected>"),
+        "- tools_on_path: " + listed(tools.get("available"), "tools"),
+        "- tools_missing_from_path: " + listed(tools.get("missing"), "tools"),
     ]
     broken = [item for item in (tools.get("broken") or []) if isinstance(item, dict)]
     if broken:
@@ -791,15 +792,13 @@ def git_head_basis(root: pathlib.Path, *, work_probe=None) -> Tuple[str, str]:
     return "", "unknown"
 
 
-def _git_snapshot(root: pathlib.Path) -> Dict[str, Any]:
-    head, head_state = git_head_basis(root)
-    branch = _git_stdout(root, ["git", "rev-parse", "--abbrev-ref", "HEAD"], timeout=5).strip()
+def _git_status(root: pathlib.Path) -> Dict[str, Any]:
+    """What is uncommitted; nothing where Git did not answer: nobody looked, which is not "clean"."""
     status = _git_stdout(root, ["git", "status", "--porcelain=v1", "--untracked-files=all"], timeout=8)
+    if status is None:
+        return {}
     entries = [line for line in status.splitlines() if line.strip()]
     return {
-        "head": head,
-        "head_state": head_state,
-        "branch": branch,
         "dirty": bool(entries),
         "status_count": len(entries),
         "status_porcelain": entries[:200],
@@ -976,7 +975,7 @@ def _apply_node_exec_probe(tools: Dict[str, Dict[str, Any]]) -> None:
             entry["reason"] = "interpreter_broken"
 
 
-def _git_stdout(root: pathlib.Path, cmd: List[str], *, timeout: int) -> str:
+def _git_stdout(root: pathlib.Path, cmd: List[str], *, timeout: int) -> Optional[str]:
     from ouroboros.git_observation import host_git_env
     try:
         result = work_domain.run(
@@ -989,8 +988,8 @@ def _git_stdout(root: pathlib.Path, cmd: List[str], *, timeout: int) -> str:
             env=host_git_env(),
         )
     except Exception:
-        return ""
-    return result.stdout if result.returncode == 0 else ""
+        return None
+    return result.stdout if result.returncode == 0 else None
 
 
 __all__ = [

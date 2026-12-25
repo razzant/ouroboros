@@ -56,6 +56,10 @@ def test_a_refusal_that_quotes_the_contract_is_kept_as_words_and_an_earlier_vers
     [actor] = run.actors
     late = review_failure_facts({**actor, "status": actor["outcome"]["status"], "reported_cause": ""})["reported_cause"]
     assert actor["reason"] and late.startswith("I reviewed NOTHING")  # its words, not the host's note that none were read
+    lost = {**actor["outcome"], "answers": {"result": {"status": "unanswered", "error": "1 FAIL did not say whether it is critical or advisory",
+                                                        "discarded": [{"reason": "a race"}]}}}
+    assert review_failure_facts({**actor, "status": "parse_failure", "reported_cause": "", "outcome": lost})["reported_cause"] == (
+        "1 FAIL did not say whether it is critical or advisory: a race")
     raw = triad_review.parse_seat_answer({**actor, "text": actor["raw_text"]}, ["result"]).to_dict()
     facts = _facts([raw], surface="result")
     record = ledger.write_record(tmp_path, ledger.build_commit_gate_record(facts, drive_root=tmp_path))
@@ -75,6 +79,10 @@ def test_a_refusal_that_quotes_the_contract_is_kept_as_words_and_an_earlier_vers
     record = ledger.write_record(tmp_path, ledger.build_commit_gate_record(_facts([raw], surface="result"), drive_root=tmp_path))
     [seat] = uncounted_answers(lambda: tmp_path, record)
     assert seat["words"] == "Tests: 14 passed.\n\nIts earlier report:\n\nThe lock is never released."
+    unread = {**raw, "usage": {"paired_output": {"final": {"gap": "not read whole"}, "earlier": {"gap": "artifact gone"}, "votes": False}}}
+    unread = ledger.write_record(tmp_path, ledger.build_commit_gate_record(_facts([unread], surface="result"), drive_root=tmp_path))
+    [seat] = uncounted_answers(lambda: tmp_path, unread)  # two texts nobody could read are no empty answer
+    assert seat["words"] == "(not read: not read whole)\n\nIts earlier report:\n\n(not read: artifact gone)"
     assert [source["role"] for source in _card(record)["sources"]] == ["response"]
 
     saved = {"outcome_id": "op:seat", "operation_id": "op", "slot_id": "seat", "parts": ["result"], "transport": "success",
@@ -112,6 +120,36 @@ def test_what_a_reviewer_wrote_beside_a_counted_objection_reaches_the_author(tmp
     assert _card(record)["answers"][part]["uncounted"] == (1 if part == "skill" else 2)
 
 
+def test_the_card_says_when_the_light_model_read_the_verdict_from_a_story(tmp_path):
+    """The seat's saved answer is the reviewer's story; its vote is the outcome read from it, and the card says by whom."""
+    story = "I read every file of the change and found nothing to report."
+    raw = {**triad_review.parse_seat_answer({"slot_id": "s1", "model": "m", "text": "[]"}, ["result"]).to_dict(), "raw_text": story}
+    record = ledger.build_wave_record(_facts([raw], surface="result"), surface="result", drive_root=tmp_path)
+    record.rows[0]["effective"]["verdict_method"] = "light_model_extraction"
+    record = ledger.write_record(tmp_path, record)
+    card = _card(record)
+    assert (card["semantic_verdict"], card["read_by_light"], [s["role"] for s in card["sources"]]) == ("PASS", True, ["response"])
+    [source] = [s for s in record["rows"][0]["source_refs"] if s["role"] == "response"]
+    assert ledger.read_source(tmp_path, "task-1", source).decode("utf-8") == story
+    from ouroboros.review_projection import seat_verdicts
+    from ouroboros.skill_review_history import _render_ledger_review_detail
+    from ouroboros.skill_review_output import render_skill_review_block
+    from ouroboros.tools.review_result import _findings_text
+    from ouroboros.tools.review_skill import legacy_actor_records
+
+    def told():  # what Ouroboros reads: its result's handback, a commit's seat rows, a skill's block, live and saved
+        return [_findings_text(SimpleNamespace(task_id="task-1"), record), json.dumps(seat_verdicts(record)),
+                _render_ledger_review_detail(tmp_path, "demo", record)["markdown"],
+                render_skill_review_block({"skill_name": "demo", "status": "clean", "raw_actor_records": legacy_actor_records(record)})]
+    from ouroboros.review_seat_outcome import room_seat_words
+
+    assert [("Light model" in text or '"read_by_light": true' in text) for text in told()] == [True] * 4
+    late = {**record["rows"][0], "slot_id": "seat", "raw_text": "I found nothing."}  # an ended task's room line
+    assert room_seat_words(late, record["rows"][0]) == "result PASS; read by the Light model from its story"
+    record["rows"][0]["effective"]["verdict_method"] = "strict"
+    assert "read_by_light" not in _card(record) and not any("Light model" in text or "read_by_light" in text for text in told())
+
+
 @pytest.mark.parametrize("part", ["result", "skill", "change"])
 def test_an_empty_answer_is_called_empty_and_a_row_that_kept_no_text_is_not(tmp_path, part):
     """An empty answer lost nothing. A row of an earlier version whose text was not saved must not claim that."""
@@ -122,6 +160,7 @@ def test_an_empty_answer_is_called_empty_and_a_row_that_kept_no_text_is_not(tmp_
     record = ledger.write_record(tmp_path, ledger.build_wave_record(_facts([raw], surface=part), surface=part, drive_root=tmp_path))
     [seat] = uncounted_answers(lambda: tmp_path, record)
     assert seat["words"] == "" and "returned an empty answer" in seat["said"] and _card(record)["sources"] == []
+    assert _card(record)["reported_cause"] == "It returned an empty answer."
     [older] = uncounted_answers(lambda: tmp_path, {**record, "rows": [{**seat, "source_refs": []}]})
     assert older["words"] == "(no text of its answer was saved)" and "no verdict could be read" in older["said"]
     ctx = SimpleNamespace()

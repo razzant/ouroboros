@@ -258,18 +258,19 @@ def test_conformance_gate_is_the_gate_not_run_success(tmp_path, fake_route):
 def test_narrative_clean_verdict_survives_via_light_extraction(tmp_path, fake_route):
     """D19's whole point: a session that says 'no issues found' in prose now
     yields a recognised CLEAN verdict — via the light model, not via loosening
-    the constitutional predicate."""
+    the constitutional predicate. What anybody opens as its answer is its own
+    story with Light's reading after it, on the live read and when the saved
+    receipt is collected again."""
+    story = ("I read the staged diff and the touched files. Everything is consistent; "
+             "I found no issues worth reporting.")
     fake_route.manifest_capabilities = {}
-    fake_route.detail = _terminal_detail(
-        "I read the staged diff and the touched files. Everything is consistent; "
-        "I found no issues worth reporting."
-    )
+    fake_route.detail = _terminal_detail(story)
     llm = FakeLLM(reply="[]")
-    result = run_review_request(_agent_request(), slots=[_agent_slot()],
-                                drive_root=tmp_path, llm=llm)
+    request = _agent_request(policy={"parts": ["result"], "output_shape": "array"})
+    result = run_review_request(request, slots=[_agent_slot()], drive_root=tmp_path, llm=llm)
     actor = result.actors[0]
-    assert actor["raw_text"] == "[]"
-    assert empty_array_is_verified_clean(actor["raw_text"])
+    shown = f"{story}\n\nThe Light model read it as:\n\n```json\n[]\n```"
+    assert (actor["raw_text"], actor["outcome"]["verdict"], actor["quorum_contribution"]) == (shown, "PASS", True)
     assert actor["usage"]["verdict_method"] == "light_model_extraction"
     # Exactly one session launch and exactly one extraction call.
     assert len(fake_route.instances[0].start_requests) == 1
@@ -284,6 +285,10 @@ def test_narrative_clean_verdict_survives_via_light_extraction(tmp_path, fake_ro
             (tmp_path / "logs" / "events.jsonl").read_text().splitlines()]
     assert any(r.get("type") == "review_slot_capability_delta"
                and r.get("verdict_method") == "light_model_extraction" for r in rows)
+    from ouroboros.review_operation import recover_review_producer
+
+    again = recover_review_producer(tmp_path, request, _agent_slot(), actor)
+    assert (again.raw_text, again.outcome) == (shown, actor["outcome"])
 
 
 def test_narrative_findings_pass_through_strict_untouched(tmp_path, fake_route):

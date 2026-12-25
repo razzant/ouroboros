@@ -1118,7 +1118,7 @@ def test_reset_keeps_what_belongs_to_the_installation_and_to_processes_that_outl
     for name in ("installation_scope.json", "process_ledger.jsonl", "owned_processes.json",
                  "extension_companions.json", "server_process.json", SERVER_LOCK_NAME):
         kept[name] = _write(root / "state" / name, f"invented {name}".encode())
-    cleared = ("queue_snapshot.json", "migrations.json", "auth_secret.key", "skills/demo/enabled.json",
+    cleared = ("queue_snapshot.json", "migrations.json", "auth_secret.key", "network_password.digest", "skills/demo/enabled.json",
                "headless_tasks/invented/data/note.txt", "delegate_recovery/invented.json")
     for name in cleared:
         _write(root / "state" / name, b"the previous profile's")
@@ -1599,11 +1599,10 @@ def test_panic_requests_every_physical_stop_before_any_persistence_and_never_wai
     with pytest.raises(SystemExit):
         control.execute_panic_stop(  # a stalled log handler and a held clock lock block nothing either
             SimpleNamespace(stop=lambda: release.wait(30)),
-            lambda **kw: order.append("workers"), data_dir=root, panic_exit_code=99,
+            data_dir=root, panic_exit_code=99,
             log=SimpleNamespace(critical=lambda *a, **k: release.wait(30)))
     release.set()
     assert time.monotonic() - started < 15  # every write bounded, never awaited
-    assert "workers" not in order  # lifelines own pooled child requests
     assert not [step for step in order if isinstance(step, tuple) and step[0] == "port"]  # no port sweep
     assert order.index("flag") < order.index("state")
     assert (root / "state" / "panic_stop.flag").read_text() == "panic"
