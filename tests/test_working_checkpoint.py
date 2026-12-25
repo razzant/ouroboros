@@ -858,10 +858,11 @@ def test_a_forced_draft_repeating_a_stale_answer_is_its_own_only_after_recovered
     assert text == words and usage.get("terminal_origin") != "model_final"
     if recovered:
         assert returned["forced_finalization"]["source"] == "forced_model_incomplete"
-        assert "STALE" not in usage.get("terminal_host_notice", "")
+        assert "out of date" not in usage.get("terminal_host_notice", "")
     else:
         assert returned["forced_finalization"]["source"] == "forced_model_incomplete_stale_evidence_resume_required"
-        assert "STALE-EVIDENCE NOTICE" in usage["terminal_host_notice"]
+        assert "⚠️ This answer was written at an earlier step of the work. The answer may be out of date" in usage[
+            "terminal_host_notice"], "the same evidence at a newer step: neither a change nor a gap"
         assert ctx._delivery_candidate.acceptance_binding["stale_evidence"] is True
 
 
@@ -1108,7 +1109,7 @@ def test_restored_answer_observes_new_owner_clarification(tmp_path, monkeypatch,
                 assert "best_valid_final_answer" not in trace
     elif mode in reserve_drafts:
         assert result == reserve_drafts[mode] and trace["forced_finalization"]["source"] == "forced_model_incomplete"
-        assert usage.get("terminal_origin") != "model_final" and "STALE" not in usage.get("terminal_host_notice", "")
+        assert usage.get("terminal_origin") != "model_final" and "out of date" not in usage.get("terminal_host_notice", "")
     else:
         assert result == revised
     assert len(sent) == expected_calls

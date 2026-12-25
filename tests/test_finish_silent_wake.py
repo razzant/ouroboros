@@ -992,7 +992,7 @@ def test_forced_retention_of_stale_quiet_bytes_stays_internal(wake, monkeypatch)
     shown = sends(pending)
     assert len(shown) == 1 and shown[0]["text"].startswith("⚠️ This run chose to finish without a message")
     assert INTERNAL not in _spoken(wake, pending, bus)
-    assert "STALE-EVIDENCE NOTICE" in stored["terminal_host_notice"] and stored["result"] == INTERNAL
+    assert "may be out of date" in stored["terminal_host_notice"] and stored["result"] == INTERNAL
 
 
 def _batch(*calls):
