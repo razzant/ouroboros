@@ -107,7 +107,7 @@ test('the bar follows Telegram\'s fullscreen when the host tells it, and a room 
     }
 });
 
-test('in the shared row Main\'s title shows whole or not at all; elsewhere it keeps its ellipsis', () => {
+test('in the shared row the status word shows where it fits and Main\'s title shows whole or not at all; elsewhere it keeps its ellipsis', () => {
     const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
     let work = null;
     const heard = new Map();
@@ -132,9 +132,15 @@ test('in the shared row Main\'s title shows whole or not at all; elsewhere it ke
             liveCardRecords: new Map(), pendingSubmissions: new Map() });
         nextFrame();
         assert.equal(titleRow.dataset.title, 'off', 'a title the shared row would cut is not shown at all');
-        root.dataset.telegramFullscreen = 'expanded';
+        const trigger = header.querySelector('.rw-trigger');
+        assert.equal(trigger.dataset.word, undefined, 'and the word that fits shows');
+        root.dataset.pointer = 'coarse';
+        heard.get('ouro:layout-changed')(); nextFrame();
+        assert.equal(trigger.dataset.word, undefined, 'under a finger too: this row is Telegram\'s');
+        Object.assign(root.dataset, { telegramFullscreen: 'expanded' });
         heard.get('ouro:host-chrome')(); nextFrame();
         assert.equal(titleRow.dataset.title, undefined, 'outside the shared row the title keeps its ellipsis');
+        assert.equal(trigger.dataset.word, 'off', 'and a phone shows the mark alone');
     } finally {
         globalThis.window.addEventListener = realAdd;
         work?.destroy?.();
@@ -143,9 +149,7 @@ test('in the shared row Main\'s title shows whole or not at all; elsewhere it ke
 });
 
 // DESIGN "A room's bar is the law of places" (owner 17.11 2A; 27.11.2026, #4369 item 3): under Room commands Search
-// this chat comes first, and the consciousness row keeps its place before Restart and the budget. The capsule draws no
-// caret in this row, not even the narrow bar's ⋯: Telegram's own ⌄ ··· stand beside it (style.css; drawn in and out of
-// fullscreen in tests/test_room_work_browser.py).
+// this chat comes first, and the consciousness row keeps its place before Restart and the budget.
 test('in Telegram\'s shared row Search this chat leads Room commands and the consciousness row follows it', () => {
     const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
     let work = null;

@@ -250,7 +250,7 @@ def test_a_seats_inline_rows_reach_its_readers_only_as_far_as_its_delivery_went(
         'refused late': ('not_dispatched', False), 'unknown late': ('pending', True)}[outcome], seat
     if outcome.endswith('late'):  # the collector read the engine's custody itself, never a gap of this harness
         refused = outcome == 'refused late'
-        assert ('definitively refused' if refused else 'no run was ever bound') in str(
+        assert ('closed without a run' if refused else 'no run was ever bound') in str(
             seat.get('not_dispatched_reason' if refused else 'error')), seat
     [mind] = [line for line in text.splitlines() if line.startswith('- ask a1 on revision 1:')]
     expected_status = {'answered': 's1 (m/a): answered', 'refused': 's1 (requested m/a): not sent — ',

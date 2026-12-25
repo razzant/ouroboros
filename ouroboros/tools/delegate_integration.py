@@ -752,8 +752,8 @@ def _write_result_commit_artifacts(entry: _RunCustody, snapshot: Dict[str, Any],
         added = [path for meta, path in rows if meta[4] == "A"]
         changed = [path for meta, path in rows if meta[4] != "A"]
         baseline_entries = {path: f"{meta[0][1:]} {meta[2]}" for meta, path in rows if meta[4] != "A"}
-        diffstat = _git_env(clone, "diff-tree", "-r", "--stat", "--no-renames", base, result["result_sha"],
-                            env=env).stdout.decode("utf-8", "replace").strip()
+        diffstat = _git_env(clone, "-c", "core.quotePath=false", "diff-tree", "-r", "--stat", "--no-renames", base,
+                            result["result_sha"], env=env).stdout.decode("utf-8", "backslashreplace").strip()
         # Each new file held out of C under the evidence folder, in the reason every reader of an
         # exclusion knows (format_patch_exclusions counts it as evidence, never a lost deliverable).
         held = sorted(set(_nul_paths(_git_env(clone, "ls-files", "-z", "--cached", "--others", "--exclude-standard",

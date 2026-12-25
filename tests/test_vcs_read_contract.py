@@ -244,15 +244,18 @@ def test_a_wrong_repository_or_path_says_where_it_was_looked_for_and_what_it_lac
     # what the refusal names is served: the root itself without repository, and the plain folder as path
     assert registry.execute_result("vcs_read", {"action": "identity"}).status == "ok"
     assert "plain/" in registry.execute_result("vcs_read", {"action": "status", "path": "plain"}).text
-    for path in ("../note.txt", str(root.parent / "elsewhere.txt"), ":(glob)*", " "):
+    literal, beyond = f"is not a literal path inside {root}: ", f"resolves outside {root}. Nothing was read."
+    elsewhere = str(root.parent / "elsewhere.txt")  # on Windows it starts with a drive letter, not "/": the last check refuses it
+    for path, said in (("../note.txt", literal), (elsewhere, literal if elsewhere.startswith("/") else beyond),
+                       (":(glob)*", literal), (" ", literal)):
         refused = registry.execute_result("vcs_read", {"action": "log", "path": path})
-        assert refused.code == "TOOL_ARG_ERROR" and f"path={path!r} is not a literal path inside {root}: " in refused.text, refused.text
+        assert refused.code == "TOOL_ARG_ERROR" and f"path={path!r} {said}" in refused.text, refused.text
     try:
         (project / "out").symlink_to(root.parent)
     except OSError:
         return  # this host cannot create symlinks
     refused = registry.execute_result("vcs_read", {"action": "log", "path": "out"})
-    assert f"path='out' resolves outside {root}. Nothing was read." in refused.text, refused.text
+    assert f"path='out' {beyond}" in refused.text, refused.text
 
 
 def test_protected_history_is_judged_on_the_entry_git_reads_not_a_symlinks_target(world):

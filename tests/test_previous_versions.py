@@ -10,6 +10,7 @@ import pytest
 
 from ouroboros import artifacts
 from ouroboros.contracts.task_constraint import TaskConstraint
+from ouroboros.desktop_files import open_copy
 from ouroboros.tools import shell_outputs
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from tests._workspace_git import git_repository, world_git
@@ -90,7 +91,7 @@ def test_the_same_text_written_once_more_leaves_the_file_the_persons(place):
     """A work that first wrote the very text the file held took it for its own, and its first real change kept nothing."""
     base, registry = place
     note = base / "home" / "note.txt"
-    note.write_text("first\nsecond\n", encoding="utf-8")
+    note.write_bytes(b"first\nsecond\n")  # ``write_text`` gives Windows its own line ends, and that is another file
     work = registry("again")
 
     def write(text):
@@ -172,6 +173,67 @@ def test_nothing_is_kept_where_nothing_of_a_persons_is_lost(place, monkeypatch):
     for result in results:
         assert result.startswith(("✅", "OK")) and "revious version" not in result, result
     assert not list((base / "data").glob("task_results/artifacts/*/source_handles/previous_versions"))
+
+
+@pytest.mark.parametrize("mode, cap", [("light", ""), ("advanced", ""), ("cyber_pro", ""), ("cyber_pro", "light")])
+def test_a_document_opened_from_chat_is_the_persons_and_the_data_beside_it_is_not(place, monkeypatch, mode, cap):
+    """Open hands another program a copy that stands in the data folder, where a person corrects it. "I corrected the
+    report, finish it there" then changed it without keeping or saying anything, for all of that folder counted as
+    Ouroboros's own; a command that declared it was refused, and Light refused every change of it."""
+    base, registry = place
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(base))  # an installation lies in its owner's home folder
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", mode)
+    data, capped = base / "data", {"task_metadata": {"runtime_mode_cap": cap}} if cap else {}
+    report = pathlib.Path(open_copy(data, "report.md", lambda handle: handle.write(b"as delivered\n"))["path"])
+
+    def corrected(name, tool, call, target=report):
+        """The answer of a call on a file that holds the person's words, and what it says it kept of them."""
+        target.write_bytes(b"first\nsecond\n")
+        result = registry(name, **capped).execute_result(tool, call)
+        return result, [pathlib.Path(copy).read_bytes() for _path, copy, _size in KEPT.findall(result.text)]
+
+    def copied_over(target, **extra):
+        code = f"import shutil; shutil.copyfile({str(base / 'home' / 'new.md')!r}, {str(target)!r})"
+        return {"cmd": [sys.executable, "-c", code], "cwd": "task_drive", "outputs": [str(target)], **extra}
+
+    (base / "home" / "new.md").write_bytes(b"finished\n")
+    for tool in WRITERS:
+        result, kept = corrected(tool, tool, {key: value for key, value in _change(
+            tool, str(report), "second", "second changed", "").items() if key != "root"})
+        assert (result.status, kept, result.meta.get("artifact_registered")) == ("ok", [b"first\nsecond\n"], True), result.text
+        assert b"second changed" in report.read_bytes()
+    result, kept = corrected("spelled", "edit_text", _change(  # named as a place of the data folder
+        "edit_text", report.relative_to(data).as_posix(), "second", "second changed", "runtime_data"))
+    assert (result.status, kept) == (("blocked", []) if "light" in (mode, cap) else ("ok", [b"first\nsecond\n"])), result.text
+    for name, extra in (("beside", {}), ("inside", {"cwd": str(report.parent), "outputs": [report.name]})):
+        result, kept = corrected(name, "run_command", copied_over(report, **extra))
+        assert (result.status, kept, report.read_bytes()) == ("ok", [b"first\nsecond\n"], b"finished\n"), result.text
+    result, kept = corrected("undeclared", "run_command", {**copied_over(report), "outputs": [], "cmd": [
+        sys.executable, "-c", f"open({str(report)!r}, 'w').write('finished')"]})
+    assert "ARTIFACT_OUTPUT_UNDECLARED" in result.text and report.name in result.text, result.text
+
+    # Its memory and state stay its own: beside that folder, under a like name, and behind a link that leads out of it.
+    (data / "memory").mkdir()
+    way_out = report.parent / "way out.md"
+    (data / "memory" / "WORLD.md").write_bytes(b"")
+    try:
+        way_out.symlink_to(data / "memory" / "WORLD.md")
+    except OSError:  # Windows without the right to make links
+        way_out = data / "memory" / "WORLD.md"
+    for number, own in enumerate((data / "memory" / "WORLD.md", data / "opened_files.md", way_out)):
+        edit = _change("edit_text", str(own), "second", "third one", "user_files")
+        result, kept = corrected(f"own{number}", "edit_text", edit, own)
+        assert (result.status == "ok") == (mode == "cyber_pro" and not cap) and not kept, result.text
+        result, kept = corrected(f"told{number}", "run_command", copied_over(own), own)
+        assert (result.status == "ok") == (mode == "cyber_pro") and not kept, result.text
+        result, kept = corrected(f"bare{number}", "edit_text", {key: edit[key] for key in edit if key != "root"}, own)
+        assert (result.status == "ok") == (mode != "light" and not cap) and not kept, result.text
+    if way_out.is_symlink():  # nor does a link put in that folder's stead make theirs what it leads to
+        (data / "opened_files").rename(base / "moved")
+        (data / "opened_files").symlink_to(data, target_is_directory=True)
+        own = data / "memory" / "WORLD.md"
+        result, kept = corrected("stead", "edit_text", _change("edit_text", str(own), "second", "third one", "user_files"), own)
+        assert (result.status == "ok") == (mode == "cyber_pro" and not cap) and not kept, result.text
 
 
 @pytest.mark.parametrize("mode, cap", [("advanced", ""), ("cyber_pro", ""), ("cyber_pro", "light")])
@@ -342,7 +404,8 @@ def test_a_document_a_command_changes_is_kept_before_it_runs(place, monkeypatch)
             "cmd": [sys.executable, "-c", f"open({changed_one!r}, 'wb').write(b'<p>final</p>')"], "cwd": str(folder),
             "outputs": names})
         [(path, copy, _size)] = KEPT.findall(result.text)
-        assert path.endswith(changed_one) and pathlib.Path(copy).read_bytes() == b"<p>draft %d</p>" % number, result.text
+        assert pathlib.Path(path) == folder / changed_one, result.text
+        assert pathlib.Path(copy).read_bytes() == b"<p>draft %d</p>" % number, result.text
         [stayed] = {*folder_of_kept.iterdir()} - held  # no copy of the one it left as it was
         assert stayed.samefile(copy)
 

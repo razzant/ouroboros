@@ -537,12 +537,14 @@ def _invocation_ids(drive, kind):
     return [row["invocation_id"] for row in custody.custody_rows(drive) if row.get("type") == kind]
 
 
-@pytest.mark.parametrize("stage", ["launch_fence", "paid_stamp", "row_landed_reported_false"])
+@pytest.mark.parametrize("stage", ["launch_fence", "paid_stamp", "row_landed_reported_false", "never_connected"])
 def test_a_recorded_start_that_provably_never_ran_releases_its_new_copy(repo, tmp_path, writable_engine, monkeypatch, stage):
     """After its START_REQUESTED write the attempt never entered its POST (the launch fence, a failed paid stamp, a
-    row that landed although its write reported otherwise), and the invocation reads back ``failed_definite``
-    without a run for this seat and copy: receipt, then release. An entered POST never releases (below)."""
+    row that landed although its write reported otherwise) or that POST never got a connection, and the invocation
+    reads back ``failed_definite`` without a run for this seat and copy: receipt, then release. An answered POST
+    never releases (below)."""
     from ouroboros import review_execution
+    from tests._delegated_transport_shared import never_connected
 
     drive = tmp_path / "drive"
     source = review_checking.freeze_checking_source(repo, data_root=drive, subject=review_checking.SUBJECT_INDEX)
@@ -551,6 +553,8 @@ def test_a_recorded_start_that_provably_never_ran_releases_its_new_copy(repo, tm
         _fenced_before_post(monkeypatch)
     elif stage == "paid_stamp":
         monkeypatch.setattr(review_execution, "invoke_review_paid_stamp", _raise(OSError("paid stamp outcome unknown")))
+    elif stage == "never_connected":
+        FakeGateway.start_error = never_connected()
     else:
         record = custody.record_start_requested
         monkeypatch.setattr(custody, "record_start_requested", lambda *a, **k: record(*a, **k) and False)
@@ -561,7 +565,7 @@ def test_a_recorded_start_that_provably_never_ran_releases_its_new_copy(repo, tm
     [token] = _invocation_ids(drive, custody.START_REQUESTED)
     assert custody.invocation_record(drive, token)["state"] == "failed_definite" and "pending_invocation_id" not in state
     assert getattr(caught.value, "delegated_start_unrequested", None) is not True  # its start row was written
-    assert FakeGateway.instances[-1].start_requests == []
+    assert len(FakeGateway.instances[-1].start_requests) == (stage == "never_connected")
     receipt = caught.value.checking_evidence
     assert receipt["status"] == "retained" and pathlib.Path(receipt["evidence_dir"], "summary.json").is_file(), receipt
     assert not area.exists() and _git(repo, "worktree", "list", "--porcelain").count("worktree ") == 1

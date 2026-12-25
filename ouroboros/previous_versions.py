@@ -9,8 +9,9 @@ can still open.
 
 Nothing is kept of a new file, of an append (the former bytes are the beginning of the file), of what Ouroboros owns
 itself (a folder that differs only in letter case counts as the same, as for every guard), of a skill, or inside an
-isolated copy of a project, whose original stands untouched in its own folder. Of what a command changes only the files
-it declared as ``outputs`` are seen here (``keep_before_command``); what it wrote without declaring counts as somebody
+isolated copy of a project, whose original stands untouched in its own folder. A document that a person opened from chat
+lies in the data folder and is theirs all the same (``opened_from_chat``). Of what a command changes only the files it
+declared as ``outputs`` are seen here (``keep_before_command``); what it wrote without declaring counts as somebody
 else's from then on.
 """
 
@@ -196,15 +197,15 @@ def _persons_file(ctx: Any, binding: Any) -> bool:
     from ouroboros.config import SETTINGS_PATH
     from ouroboros.contracts.task_constraint import normalize_task_constraint
     from ouroboros.settings_launch_inputs import settings_control_path
-    from ouroboros.tool_access_user_files import ouroboros_owns
+    from ouroboros.tool_access_user_files import opened_from_chat, ouroboros_owns
 
-    if binding.skill_name or binding.root not in {"user_files", "active_workspace"}:
+    target = pathlib.Path(binding.target_path)
+    if binding.skill_name or binding.root not in {"user_files", "active_workspace"} and not opened_from_chat(ctx, target):
         return False
     if binding.root == "active_workspace":
         constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None))
         if "self_worktree" in {getattr(ctx, "workspace_mode", ""), constraint.surface if constraint else ""}:
             return False  # an isolated copy: the original stands in the project's own folder
-    target = pathlib.Path(binding.target_path)
     return not ouroboros_owns(ctx, target) and settings_control_path(target, SETTINGS_PATH) is None
 
 

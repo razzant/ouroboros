@@ -2412,10 +2412,11 @@ html[data-layout="stack"] .chat-find {
     gap: inherit;
 }
 .chat-saved-preview > .chat-load-older-note { align-self: center; }
-/* The transcript's typing bubble: the shared moving mark (status_mark.js) in the bubble's secondary ink, on a line of
-   its own height. */
-.typing-bubble { opacity: 0.7; color: var(--text-secondary); }
+/* The transcript's typing bubble: the shared mark (status_mark.js) on a line of its own height, its moving dots in the
+   live chip's ink, its still ones grey. */
+.typing-bubble { color: var(--text-meta); }
 .typing-bubble > .typing-mark { height: 20px; }
+.typing-bubble > .typing-mark[data-shape="moving"] { --mark-ink: var(--status-live-fg); }
 
 
 .onboarding-overlay {
@@ -5788,8 +5789,8 @@ html[data-layout="stack"] #content > .page:not(#page-chat) {
 }
 /* The stack layout's header is one row of at most 56px at normal scale: `☰ · title · status … chip · Panic`
    (owner Q4=A; no separate ⋯, owner 25.10). Nothing wraps: the title ellipsizes, Restart and the budget are rows of the
-   room status's Shade (page_header.js places them), and the status that took them ends in ⋯ instead of its caret
-   (room_work.js, owner 27.11.2026). */
+   room status's Shade (page_header.js places them), and under a finger the status shows its mark alone
+   (room_work.js fitWord). */
 html[data-layout="stack"] .page-header,
 html[data-layout="stack"] .app-page-header {
     min-height: 56px;
@@ -14472,16 +14473,24 @@ html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-head
     inset: var(--ui-hit-inset);
 }
 html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) > .app-page-leading:empty { display: none; }
-/* The name's capsule is the door to the work list without a caret here: Telegram's own ⌄ (minimise) stands in the same
-   row, and two ⌄ of two meanings side by side read as one. The status keeps its mark. */
-html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) .app-page-title-row > .rw-trigger {
+/* The name's capsule is the door to the work list here too, its insets closer. */
+html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) .app-page-title-row > .rw-trigger:not([data-word="cut"]) {
     min-width: 0; padding-inline: 4px 6px; margin-inline-start: 0;
 }
-html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) .app-page-title-row > .rw-trigger > .rw-caret { display: none; }
 html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) .app-page-title-row { padding-inline: 11px 2px; }
-html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) .chat-header-btn { padding-inline: 12px; }
-/* Main's title goes whole or not at all here (room_work.js fitWord). */
-html[data-telegram-fullscreen="active"][data-layout="stack"] .chat-page-header .app-page-title-row[data-title="off"] > .app-page-title { display: none; }
+/* Panic is compact in every state, so it never moves with the status; the row's gap keeps a lone mark's finger reach
+   clear of it. */
+html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) > :is(.app-page-actions, .app-page-trailing) { padding-inline-start: 0; }
+html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) > :is(.app-page-actions, .app-page-trailing) .chat-header-btn { padding-inline: var(--space-2); }
+/* A word cut with no mark beside it (Starting…) is all the status shows: its capsule takes the smallest
+   insets, so the word's start reads beside Panic also at 360 px. */
+html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) .app-page-title-row:has(> .rw-trigger[data-word="cut"]:not([hidden])) { padding-inline: 2px; }
+html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) .app-page-title-row > .rw-trigger[data-word="cut"] {
+    min-width: min(100%, var(--touch-target-min)); margin-inline-start: 0; padding-inline: 2px;
+}
+/* Main's title goes whole or not at all here, and a Project's name gives way to that word when its start does not fit
+   (room_work.js fitWord). */
+html[data-telegram-fullscreen="active"][data-layout="stack"] .app-page-title-row[data-title="off"] > .app-page-title { display: none; }
 /* Telegram's Back closes the open room and the open drawer (both layers.js layers, so Telegram shows its Back whenever
    either is open), so their own × is not drawn: the drawer's rail starts with its places and its card right under
    Telegram's row. Keyed on the row itself, not on Back's flag, so nothing jumps while a layer closes. */

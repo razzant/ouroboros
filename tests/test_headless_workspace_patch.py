@@ -550,6 +550,19 @@ def test_workspace_patch_supports_unborn_sha256_git_worktree(tmp_path):
     assert any(item["kind"] == "workspace_patch" for item in artifacts)
 
 
+def test_the_start_and_the_end_of_a_work_name_a_file_as_it_is_written(tmp_path):
+    """The file a work starts from and the summary of what it changed gave a Russian name as digits, cut in the middle."""
+    from ouroboros.workspace_preflight import _git_status
+
+    repo = repository(tmp_path / "repo")
+    (repo / "отчёт.md").write_bytes(b"one\n")
+    commit(repo)
+    (repo / "отчёт.md").write_bytes(b"two\n")
+    assert _git_status(repo)["status_porcelain"] == [" M отчёт.md"]
+    _artifacts, manifest = write_workspace_patch_artifacts(repo, tmp_path / "artifacts", task={})
+    assert manifest["diffstat"].startswith(" отчёт.md | "), manifest
+
+
 def test_workspace_patch_allows_external_workspace_first_commit(tmp_path):
     from ouroboros.workspace_preflight import collect_workspace_preflight, summarize_workspace_preflight
 

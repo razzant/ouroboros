@@ -889,7 +889,7 @@ def get_tools():
             "op": {"enum": ["sql", "json", "jsonl", "blob"], "type": "string"},
             "db": {"enum": ["current", "money", "packs"], "type": "string", "default": "current",
                    "description": ("op=sql only. money: unknown_unmetered in summaries counts the rows without a known price; "
-                                   "attempts.cost_usd lacks imported amounts kept as strings in extra.")},
+                                   "attempts keeps some imported amounts only as strings in extra.")},
             "query": {"type": "string", "maxLength": 16384, "description": "One read-only SQL statement; BLOB cells return {hex:...}."},
             "kind": {"type": "string", "enum": ["task_result", *_FILES], "description": (
                 "knowledge_history: a row for each global knowledge write (when, topic, mode, writer, focus, task, summary, "

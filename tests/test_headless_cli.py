@@ -230,7 +230,7 @@ def test_a_run_delivery_that_fails_is_named_and_hides_no_other(tmp_path, monkeyp
     monkeypatch.setattr(client, "request", lambda method, *_a, **_kw: {"task_id": "done"} if method == "POST" else result)
     monkeypatch.setattr(cli, "open_url", lambda *_a, **_kw: Body(b"diff --git a/a b/a\n"))
     monkeypatch.setattr(cli, "_client", lambda *args, **kwargs: client)
-    absent = tmp_path / "absent"
+    absent = tmp_path / "ab\\sent"  # a backslash on every system: the path is told as it is, ready to copy
     patch = (absent if failing == "patch_folder" else tmp_path) / "result.patch"
     saved = (absent if failing == "result_folder" else tmp_path) / "result.json"
     flags = ["--jsonl"] if jsonl else []
@@ -241,8 +241,8 @@ def test_a_run_delivery_that_fails_is_named_and_hides_no_other(tmp_path, monkeyp
     assert saved.exists() is (failing != "result_folder") and patch.exists() is (failing == "result_folder")
     problems = [line for line in said.err.splitlines() if line.startswith("error: ")]
     assert len(problems) == 1 and "task done" in problems[0]
-    assert {"no_changes": "no changes", "download": "broke off", "patch_folder": repr(str(patch)),  # as OSError spells it
-            "result_folder": repr(str(saved))}[failing] in problems[0]
+    assert {"no_changes": "no changes", "download": "broke off", "patch_folder": str(patch),
+            "result_folder": str(saved)}[failing] in problems[0]
 
 
 @pytest.mark.parametrize("command", ["tail", "follow"])

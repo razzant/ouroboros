@@ -1056,9 +1056,8 @@ Two shapes carry a tone, and they are not interchangeable:
 - **A status sentence** — `.ui-status[data-tone]`. Foreground only, rendered as
   dot + text. Filling it would turn every inline status into a badge and make
   "connected" the loudest thing on the panel. A room's status beside its title is
-  its word and status mark (the sentence's own green dot only at rest), with a caret
-  when it opens (the shell's ⋯ where its bar has folded its own controls into the
-  list, §10), never a filled chip.
+  its word and one status mark (the sentence's own green dot only at rest), never a
+  filled chip.
 - **A status chip** — `.ui-chip[data-tone]`. The full triple, because the chip
   *is* the status and has nothing else to carry it.
 
@@ -1726,24 +1725,24 @@ Reviews in their actual nodes.
 
 ### Room work status
 
-The room bar follows its title with a word in status ink and the same mark as the sidebar. A preparing turn adds its step (`Preparing · Building context`); `Thinking` requires a sent model call. At rest the control has no frame; hover/open adds a neutral tint, with a caret when it opens (the shell's ⋯ where its bar has folded its own controls into the list, §10). A host-dated silent work leads its quiet line with `No recorded progress since 14:02` (after a recorded Stop), until its own progress. Keep status ink, no amber or new mark.
+The room bar follows its title with a word in status ink and the same mark as the sidebar. A preparing turn adds its step (`Preparing · Building context`); `Thinking` requires a sent model call. At rest the control has no frame; hover/open adds a neutral tint; nothing follows the mark, no caret or ⋯: the capsule itself opens the list. A host-dated silent work leads its quiet line with `No recorded progress since 14:02` (after a recorded Stop), until its own progress. Keep status ink, no amber or new mark.
 A work comprises a request, its Continue episodes and live subagents, delegated runs or post-answer upkeep. Bar, work list, sidebar, cards and tray render the server's state; a nested card shows its own member and external work. Activity uses the chip's queue words and the work's controls, never raw codes. Parked helpers, and helpers asleep with nothing left to wake them, close when an ended root's tree falls quiet; a live member can keep them resumable and amber visible. Without a projected state (e.g. Main's owner-action message or an old card), map the recorded census phase through the table pinned to `mark_of`. Show an owner move only on `can_resume`, `requires_owner_action` or the card's own question. The room says its busiest work:
 working, then queued, waiting, paused, and its mark is the server's status mark
-(Status marks): moving dots while anything in it runs (a paused work's finishing review too), still dots while it queues or waits on
-something that ends by itself, two bars while paused, a faint ring when
-unconfirmed. While something waits for the owner the mark is amber (Status marks)
-beside the room's word; a Pause is not the owner's turn. On a narrow bar a question waiting for the owner's answer is
+(Status marks), moving while anything in it runs (a paused work's finishing review too).
+While something waits for the owner the mark is amber beside the room's word; a Pause is not the owner's turn. On a narrow bar a question waiting for the owner's answer is
 the question glyph in the amber dot's place, in the same hue; moving dots keep their shape and an action keeps the dot. What waits is the server's `turn`: a question
 a task stands on (`question`), one still unanswered while its work goes on or after it ended
 (`open_question`: the set Main's pill counts, kept across a read that does not vouch against it), an owner
-action. At rest `Online` keeps its green dot, a status sentence's own, or shows the amber one. Only what the
+action. Only what the
 client alone knows lies over the server's mark: `Reconnecting…` (a ring; `· server answers`
 once the core answered and a later attempt still failed: an observation, never a cause),
 `Updating…` (a ring) after 300 ms of history recovery, the owner's own unconfirmed send and the
 owner's own Stop press (moving), and `Starting…` with the boot phases that refine it
-(no work mark; the owner's amber stays). The transcript's typing bubble shows only while the room's work moves and
-no card speaks for it. The title
+(no work mark; the owner's amber stays). The title
 ellipsizes first, and a new word never moves a neighbour or resizes the bar.
+The transcript's typing bubble stands under the owner's last message, unless it is in doubt, until its own work
+puts words, a question or its card there; another work's card never hides it. Its dots move in a live chip's ink
+with that work, else stand grey. Work that answers no message here shows it only while no card runs.
 Pressing the status, or ↓/↑ on it, opens that
 room's work and only that room's as one floating list under the bar's capsules, the same in every
 room (an opaque sheet starting at the status, up to the last control or one reading column, whichever is narrower): one row per work, the owner's unconfirmed sends, and unfinished cards an
@@ -4180,8 +4179,10 @@ row, which stays the window's. Widgets cards end at its named band with crisp ed
 feed passes under its bar's frosted edge ("A room's edges"); other moving content fades by principle 9. Empty band space still drags the window. In stack layout the header is one row of 44px controls,
 a page's 18px below a browser's top: one leading control (the picture on a room or section list, the round Back when
 owed), destination name, status, then a room's consciousness chip and Panic. Tabs or filters occupy one line below;
-chip rails run to the page's edges (a desk's Logs fades its rail short of Clear), with no outer events panel on a phone. A short row drops the status word whole after its start step, keeping its mark; Main's title ellipsizes before
-its chip or Panic yields (in Telegram's fullscreen a room's row is Telegram's: "Telegram's shared row").
+chip rails run to the page's edges (a desk's Logs fades its rail short of Clear), with no outer events panel on a phone. A phone's
+capsule (a finger's) shows the room's name and the mark in every state, so its width holds; elsewhere, a desk's narrow
+window too, a short row drops the word whole after its start step. With no mark (`Starting…`) the word stays, cut if it
+must be; Main's title ellipsizes before its chip or Panic yields (in Telegram's fullscreen a room's row is Telegram's: "Telegram's shared row").
 A Project's name keeps one line inside its capsule, at the controls' size and weight (`--type-body`, 600), and ends
 in an ellipsis, so its capsule keeps the bar's height (owner 2026-11-01, A·14; it replaces the second line of
 2026-10-28). The name keeps its own direction, so a right-to-left interface still shows a Latin name's start. The
@@ -4189,9 +4190,9 @@ whole name stays reachable: it is the title's hover text and accessible name, an
 title opens even in an empty Project, starts with it, wrapped. Where the room covers Main (a phone, a finger's docked
 column) a name still cut leaves the consciousness chip its brain and mark, its accessible name keeping the whole
 state. Panic and × never yield (audit №2, owner 2026-10-28T22:09Z; sidebar names wait for the navigation decision).
-Beside Main on a desk only a name showing fewer than three letters and an ellipsis takes the chip's word, then, if
-needed, the bar takes the scale's smaller gaps and insets, Panic keeping its word, height and place (#5001; the three
-letters are an implementation choice).
+Beside Main on a desk, alike in every status, only a name showing fewer than three letters and an ellipsis takes the
+chip's word, then, if needed, the bar takes the scale's smaller gaps and insets, Panic keeping its word, height and
+place (#5001; the three letters are an implementation choice).
 In Extensions, Back names the return. Each page owns its actions: Skills keeps Refresh and Update all in the header; MCP controls stay with the server.
 Files keeps location and actions in the band, its divider at the window top; the filter and the Hidden files switch
 head the list, which scrolls under the shared fade. In the stack layout, outside Telegram's fullscreen row, two rows
@@ -4213,9 +4214,9 @@ Mac, where a room's bar stands level with the traffic lights, a room's bar is th
 height, keeps clear of Telegram's two controls and centres its capsules on theirs, at the composer's height with the
 touch reach. Telegram reports the row's height but not its controls' widths, so the bar keeps a reserve for each
 (`html[data-telegram-back]` says whether Telegram draws its Back or its Close, `web/modules/host_telegram.js`). The
-name's capsule opens the work list without a caret, since Telegram's ⌄ stands in the same row; Main's title shows
-whole or not at all, as the status word does, so a narrow phone may show the status mark alone (from 360 px; at
-320 px even the mark is cut). The consciousness chip
+status word shows where it fits; Main's title shows whole or not at all, as the word does, so a narrow phone may
+show the status mark alone (from 360 px; at 320 px even the mark is cut). `Starting…`, with no mark, keeps its start
+before a Project's name. The consciousness chip
 becomes a row of the work list (below). The room's and the drawer's × give way to Telegram's Back, which closes them
 (both are layers). The work list and consciousness sheet hang below at page width. Typing keeps the same row.
 
@@ -4254,9 +4255,8 @@ ink over a light veil, still glass beside its neighbours.
 
 A room's bar is the law of places (owner 24.10): it holds what has a state and the emergency exit, and a
 command lives under the capsule of the state it changes; there is no separate ⋯ or More: the status opens the room's
-list, whose last group, `Room commands`, starts with `Search this chat` in every room; where a narrow bar has folded its
-own controls into that group, its status ends in ⋯ instead of its caret, and a bar that folds nothing (a Project's)
-keeps its caret. Main's bar holds its status, the consciousness chip, Restart, Panic and the budget;
+list, whose last group, `Room commands`, starts with `Search this chat` in every room.
+Main's bar holds its status, the consciousness chip, Restart, Panic and the budget;
 whenever the bar itself is narrow, on a phone or in a narrow window, Restart and the budget follow in that group as
 `Restart` and `Budget` — the same controls, placed by the bar's width. In Telegram's shared row the consciousness chip joins them as the row `Consciousness`, its
 next wake and mark beside the name, before Restart and the budget (owner 17.11, 2A).
@@ -4290,7 +4290,7 @@ can still land. Keep one line per computer with unconfirmed stops, Finish count 
 (`web/modules/remote_sessions.js`).
 In Main and Project, the bar has no continuous backing strip:
 the title and status share one floating capsule (`--chip-float`, non-shrinking
-mark and caret, or ⋯, with inline inset), and each command is its own floating capsule
+mark with inline inset), and each command is its own floating capsule
 (owner 21.10). No band, mask or clip is drawn under or between them, so the capsules float over the transcript
 (owner 2026-11-01); at the edge the transcript under them is darkened and blurred ("A room's edges"). Nothing hangs under the bar but its lists and search; a page
 has no caption line, its sidebar row and its tabs name it.
