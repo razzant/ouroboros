@@ -114,8 +114,9 @@ def run_folder_parameters(whose: str, waits: str, without_right: str = "") -> di
             f"{whose} that writes in Git. copy: it works in a private copy, and what it brings waits {waits}. in_place: "
             "it edits the folder its task may write; nothing waits, only Git takes the edits back, and they mix with those of "
             "anyone else who writes there. Omitted: copy, except in the folder of a self_worktree helper, a private copy already: "
-            "there in_place, unless another run may still be writing in it or the continued run had a copy. A copy there lets "
-            "this one run be rejected whole, and two runs write side by side.")},
+            "there in_place, unless another run may still be writing in it, the continued run had a copy, or it is a copy of my "
+            "body and the helper may not change protected files. A copy there lets this one run be rejected whole, and two runs "
+            "write side by side.")},
         "directory_strategy": {"type": "string", "enum": ["direct", "copy"], "description": (
             f"{whose} that writes in a folder without Git. direct (default): it edits the files themselves, and nothing takes "
             "that back whole. copy: it works on copies of the scope_paths, and what it brings waits to be applied." + without_right)},
@@ -147,23 +148,25 @@ def in_place_refusal(authority, selector_root, workspace, mode, strategy, scope_
                  f"workspace='in_place' was refused: {reason}. Nothing was started.", definitely_unrun=True) if reason else None
 
 
-def placed_workspace(workspace, root, task_id, gateway, authority, target_root, strategy, scope_paths, continues) -> str:
+def placed_workspace(ctx, workspace, root, gateway, authority, target_root, strategy, scope_paths, continues) -> str:
     """Where a start's writer works: the ``workspace`` it names, else ``in_place`` where TARGET_ROOT already is the
     private copy of the starting task itself (``headless.native_capture_owner``: that folder is captured whole as the
     task's result, which its parent accepts or rejects) and ``copy`` everywhere else (owner 26.12). The default refuses
-    nothing, mixes no two writers and moves no continued run: the copy stays beside a direct writer that may still be
-    live there, after a run that worked in a copy (``continues``), on an engine that cannot reach this folder, and
-    where a fact cannot be read."""
+    nothing, mixes no two writers, moves no continued run and drops no check: the copy stays beside a direct writer that
+    may still be live there, after a run that worked in a copy (``continues``), on an engine that cannot reach this
+    folder, in a body copy whose starter may not write protected paths, and where a fact cannot be read."""
     from ouroboros import work_domain
     from ouroboros.delegate_custody_current import run
     from ouroboros.headless import native_capture_owner
+    from ouroboros.workspace_copies import guarded_body_copy
 
     if workspace:
         return workspace
+    task_id = str(ctx.task_id or "")
     try:
         own = (not _never_in_place(authority, "", authority.mode, strategy, scope_paths)
                and not getattr(gateway, "stages_workspace", False) and work_domain.exists(Path(target_root) / ".git")
-               and native_capture_owner(root, task_id, target_root)
+               and native_capture_owner(root, task_id, target_root) and not guarded_body_copy(ctx)
                and (not continues or is_in_place_run(run(root, continues)))
                and not live_direct_writers(root, task_id, target_root))
     except Exception:
@@ -243,9 +246,8 @@ def started_receipt(payload, resource_ref, target_root, *, durable, investigatio
                  f"{target_root} (workspace='in_place'): its edits land there as it makes them")
         payload["note"] = (lead + where + ". Nothing is captured for apply or reject (integrate_delegated_patch refuses); "
                            "undo through git. Do not edit the same files meanwhile and do not start a second in-place "
-                           "writer in this folder: their edits would mix. When this folder is the Ouroboros body or a copy "
-                           "of it, its protected paths are not checked for this writer: only whoever applies or commits the "
-                           "work is checked."
+                           "writer in this folder: their edits would mix. The protected paths of the Ouroboros "
+                           "body are not checked for this writer (the commit gate still checks them)."
                            + ("" if asked else " Use delegate_wait for its result.") + "\n" + receipt)
         return
     direct = resource_ref.get("strategy") == "direct"

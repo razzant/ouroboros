@@ -50,14 +50,22 @@ def _target(ctx) -> pathlib.Path:
     return pathlib.Path(ctx.workspace_root).resolve()
 
 
-def _helper(surface="self_worktree"):
-    """``_start(prepare=...)``: the starter's stored row, as admission writes it. ``self_worktree`` is a helper in its
-    own private copy; ``external_workspace`` writes a folder it shares; ``genesis`` a new project, no copy of anything."""
+def _helper(surface="self_worktree", *, body=False, grant=False):
+    """``_start(prepare=...)``: the starter and its stored row, as admission makes them. ``self_worktree`` is a helper in
+    its own private copy (``body``: of Ouroboros itself; ``grant``: with the right to its protected paths);
+    ``external_workspace`` writes a folder it shares; ``genesis`` a new project, no copy of anything."""
+    from ouroboros.contracts.task_constraint import normalize_task_constraint
     from ouroboros.task_results import write_task_result
 
-    return lambda ctx: write_task_result(ctx.drive_root, ctx.task_id, "running", workspace_root=str(ctx.workspace_root),
-                                         task_constraint={"mode": "acting_subagent", "surface": surface,
-                                                          "write_root": str(ctx.workspace_root)})
+    def admitted(ctx):
+        root = str(ctx.workspace_root)
+        raw = {"mode": "acting_subagent", "surface": surface, "write_root": root, "protected_paths_grant": grant}
+        ctx.task_constraint = normalize_task_constraint(raw)
+        if surface == "self_worktree":
+            ctx.task_metadata = {**ctx.task_metadata, "workspace_copy": {"execution_root": root, "source_is_system_repo": body}}
+        write_task_result(ctx.drive_root, ctx.task_id, "running", workspace_root=root, task_constraint=raw)
+
+    return admitted
 
 
 # --------------------------------------------------------------------------- the shape rule
@@ -119,7 +127,7 @@ def test_an_omitted_place_is_the_task_own_private_copy_and_never_a_refusal(tmp_p
     folder, other = tmp_path / "copy", tmp_path / "other"
     for root in (folder, other):
         (root / ".git").mkdir(parents=True)
-    ctx = SimpleNamespace(drive_root=tmp_path, task_id="helper", workspace_root=folder)
+    ctx = SimpleNamespace(drive_root=tmp_path, task_id="helper", workspace_root=folder, task_metadata={})
     _helper()(ctx)
     if not facts.get("git", True):
         (folder / ".git").rmdir()
@@ -129,10 +137,31 @@ def test_an_omitted_place_is_the_task_own_private_copy_and_never_a_refusal(tmp_p
     assert task_results.load_task_result(tmp_path, "helper")["task_constraint"]["surface"] == "self_worktree"
     authority = SimpleNamespace(investigation=facts.get("investigation", False), mode="agent",
                                 access=facts.get("access", "workspace_write"))
-    assert placed_workspace(facts.get("workspace"), tmp_path, "helper",
+    assert placed_workspace(ctx, facts.get("workspace"), tmp_path,
                             SimpleNamespace(stages_workspace=facts.get("remote", False)), authority,
                             str(other if facts.get("elsewhere") else folder), facts.get("strategy"),
                             facts.get("scope_paths"), "") == placed, case
+
+
+@pytest.mark.parametrize("mode, body, grant, placed", [
+    ("advanced", True, True, "copy"),  # below Pro nobody writes them
+    ("pro", True, False, "copy"),  # the grant is asked of the helper when it applies its run's copy: that check stays
+    ("pro", True, True, "in_place"),
+    ("cyber_pro", True, False, "in_place"),
+    ("pro", False, False, "in_place"),  # another project has no protected paths
+])
+def test_the_default_keeps_the_check_of_protected_paths_in_a_body_copy(tmp_path, monkeypatch, mode, body, grant, placed):
+    from ouroboros.delegate_directory import placed_workspace
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", mode)
+    monkeypatch.delenv("OUROBOROS_BOOT_RUNTIME_MODE", raising=False)
+    (tmp_path / "copy" / ".git").mkdir(parents=True)
+    ctx = SimpleNamespace(drive_root=tmp_path, task_id="helper", workspace_root=tmp_path / "copy", task_metadata={})
+    _helper(body=body, grant=grant)(ctx)
+    authority = SimpleNamespace(investigation=False, mode="agent", access="full")
+    for named, expected in ((None, placed), ("in_place", "in_place"), ("copy", "copy")):  # a word of its own always holds
+        assert placed_workspace(ctx, named, tmp_path, SimpleNamespace(), authority, str(ctx.workspace_root),
+                                None, None, "") == expected
 
 
 SOURCED = {"observation_seq": 1, "source_ref": {"sha256": "a" * 64}}
@@ -222,9 +251,9 @@ def test_a_start_that_names_no_place_makes_no_second_copy_of_a_private_one(tmp_p
 
 def test_an_omitted_place_never_puts_a_second_writer_beside_a_live_one(tmp_path, monkeypatch):
     def start(run_id, **kwargs):
-        return _start(tmp_path, monkeypatch, acting=True, run_id=run_id, **kwargs)[1]
+        return _start(tmp_path, monkeypatch, acting=True, run_id=run_id, prepare=_helper(), **kwargs)[1]
 
-    assert start("run-first", prepare=_helper())["workspace"] == "in_place"
+    assert start("run-first")["workspace"] == "in_place"
     assert start("run-beside")["workspace"] == "copy"  # run-first may still be writing there
     assert start("run-chosen", start_kwargs={"workspace": "in_place"})["workspace"] == "in_place"  # a word of its own
     for run_id in ("run-first", "run-chosen"):
@@ -344,7 +373,7 @@ def test_an_omitted_place_never_moves_a_continued_run(tmp_path, monkeypatch, fir
     _settle(tmp_path, "run-1", ctx.task_id)
     if disposed:
         assert "Rejected" in _integrate_delegated_patch(ctx, "run-1", "reject", "not wanted")
-    request, payload, _ctx, calls = _start(tmp_path, monkeypatch, acting=True, run_id="run-2",
+    request, payload, _ctx, calls = _start(tmp_path, monkeypatch, acting=True, run_id="run-2", prepare=_helper(),
                                            start_kwargs={"continue_from": "run-1"})
     assert payload["status"] == "started" and len(calls) == 1, payload
     root = pathlib.Path(request["execution"]["workspaceRoot"]).resolve()

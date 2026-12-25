@@ -519,7 +519,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             if preparation.access in SESSION_ACCESS_PROFILES or continuation.snapshot:
                 target_root = record_auth["target_root"]
                 authority_source = record_auth["source"]
-                if placed_workspace(workspace, drive, str(ctx.task_id or ""), gateway, authority, target_root, directory_strategy, scope_paths, continuation_token) == "in_place":
+                if placed_workspace(ctx, workspace, drive, gateway, authority, target_root, directory_strategy, scope_paths, continuation_token) == "in_place":
                     snapshot, snap_error, resource_ref, run_binding, service = in_place_start(continuation.snapshot, target_root, in_place_scratch(ctx, gateway, route, authority, invocation_id, target_root))
                 elif continuation.snapshot:
                     snapshot = continuation.snapshot

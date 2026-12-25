@@ -322,6 +322,17 @@ def protected_write_admitted(runtime_mode: str, *, acting: bool, grant: bool) ->
         not acting or grant or mode_has_unrestricted_agency(runtime_mode))
 
 
+def guarded_body_copy(ctx: Any) -> bool:
+    """Whether CTX's helper works in a copy of the body whose protected paths it may not write itself: what a run of its
+    own did to them is then checked only when it applies that run's private copy (``delegate_directory.placed_workspace``)."""
+    from ouroboros.contracts.task_constraint import normalize_task_constraint
+    from ouroboros.tools.subagent_integration import _integration_runtime_mode
+
+    constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None))
+    return is_system_copy(ctx) and not protected_write_admitted(
+        _integration_runtime_mode(ctx), acting=True, grant=bool(constraint and constraint.protected_paths_grant))
+
+
 def protected_apply_refusal(*, path: str, runtime_mode: str, action: str, grant_ok: bool) -> str:
     """The protected-path refusal of both integration doors, naming the cause that holds.
 
