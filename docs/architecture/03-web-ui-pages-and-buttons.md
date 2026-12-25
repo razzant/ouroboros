@@ -52,7 +52,7 @@ Pages
   files.js, files_say.js — Files, and its status lines
   extensions.js, section_levels.js, skills.js, skill_*.js — Extensions: skills, their cards and publishing
   mcp_settings.js, mcp_header_fields.js, mcp_import_dialog.js, mcp_receipts.js, mcp_recovery.js — MCP servers in Extensions: editing, importing, recovering
-  widgets.js, widget_*.js, masonry.js — the Widgets board, its frames and its columns; Browse, cards, Settings and sharing use the same renderers
+  widgets.js, widget_*.js, masonry.js — the Widgets board, its frames and its columns; Browse uses the same columns; cards, Settings and sharing use the same renderers
 Settings and accounts (§3.2)
   settings_ui.js, settings_home.js, settings_rows.js, settings_controls.js, settings_policy.js — the pages, the searchable home, the rows, how they save, which settings a deployment prescribes
   settings_provider_cards.js, settings_catalog.js, settings_connections.js, *_preset.js, connection_*.js — providers, their models, keys and ready-made forms
@@ -138,7 +138,7 @@ System follows Telegram's own scheme inside the Mini App and `prefers-color-sche
 
 **Frames.** The frame of a skill gets neither my design tokens (`web/ui.css`) nor my human's theme choice, only the light or dark colour scheme of my page. A module frame, and a route page that loads the bridge, can ask my page for the current theme ("Module widget bridge" below), and `render.appearance` records the appearance that the skill's author intends (CREATING_SKILLS).
 
-**Notifications.** A room that my human has left is quiet and only keeps some messages for its return. So `notifications.js` holds one socket subscription for the whole page, outside the rooms. It hears only live messages of the socket, so neither history nor a reconnect raises an alert (DESIGN §9). A message's facts about the start and end of work, and its `system_type`, decide what kind of event it is. It has its own check of the room, by the rule of §4.1 "Frame addressing"; my own traffic, with a chat number of zero or below, raises no alert. If a message is stamped for a room the page has not learned yet, `app.js` reads the state once (`onUnknownRoom`) and the message is tried once more.
+**Notifications.** A room that my human has left draws nothing: it keeps some messages for its return and raises an alert only for an incident. So `notifications.js` holds one socket subscription for the whole page, outside the rooms. It hears only live messages of the socket, so neither history nor a reconnect raises an alert (DESIGN §9). A message's facts about the start and end of work, and its `system_type`, decide what kind of event it is. `notifications.js` has its own check of the room, by the rule of §4.1 "Frame addressing"; my own traffic, with a chat number of zero or below, raises no alert. If a message is stamped for a room the page has not learned yet, `app.js` reads the state once (`onUnknownRoom`) and the message is tried once more.
 
 A click on an alert finds the Project in the full registry, never guessing from the size of the chat number or relying on the partial sidebar. If the lookup fails, the view stays where it is and the page says so. A notice about a message from a chat that is part of Main, such as my human's private Telegram chat, opens Main.
 
