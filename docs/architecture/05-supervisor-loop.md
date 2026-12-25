@@ -1,8 +1,10 @@
 # 5. Supervisor Loop
 
-My supervisor (`server.py::_run_supervisor()`) takes messages, assigns work and wakes me. `start_task` starts work, `schedule_followup` books it for later, `manage_schedules` changes bookings, and `query_data` (`queue_snapshot`) shows the queue.
+My supervisor takes messages, assigns work and wakes me. `manage_schedules` books it.
 
-Words such as work, root, helper, worker, delegated run, room, wake, Stop, Pause, Continue and Panic are explained in §10 "Words used here". **Presence** is my part in outside chats, and a connector is the skill that links such a chat to me. My **consciousness** starts my own wakes, and **Evolution** is my work on my own code (both: §6.1). How work waits, ends and is stopped is covered in §5.1.
+The loop runs in `server.py::_run_supervisor()`. `start_task` starts work, `schedule_followup` books it for later, and `query_data` (`queue_snapshot`) shows the queue.
+
+Words such as work, root, helper, worker, delegated run, room, wake, Stop, Pause, Continue and Panic are explained in §10 "Words used here". **Presence** is my part in outside chats, and a connector is the skill that links such a chat to me. My **consciousness** starts my own wakes, and **Evolution** is my work on my own code (both: §6.13). How work waits, ends and is stopped is covered in §5.1.
 
 Where to look first:
 
@@ -19,7 +21,7 @@ The supervisor (`server.py::_run_supervisor()`) is one thread of the server. Eac
 2. It checks that the event bus is alive and then finds workers that died. The bus comes first, because without it a silent worker proves nothing.
 3. It serves what workers sent and then what my human wrote.
 4. It ends work whose time has run out (`enforce_due_task_timeouts`).
-5. It starts the background passes that are due, tells the senders of refused notes and refused requests to start work about the refusal (§6.1 "Owner routing verbs"), and starts the pass that writes the figures on display.
+5. It starts the background passes that are due, tells the senders of refused notes and refused requests to start work about the refusal (§6.7 "Owner routing verbs"), and starts the pass that writes the figures on display.
 6. It checks whether a waiting Restart may happen now. If none waits, it may queue a cycle of Evolution.
 7. It gives queued work to workers.
 8. It hands the queue's changes to the thread that writes them (`publish_queue_changes`).
@@ -233,7 +235,9 @@ Turns of my human in Main and in rooms, my wakes, turns in outside chats and the
 
 **After an incomplete start.** At a start only the saved queue itself is checked, and not `queue.alive`, the stamp of a running supervisor. If that read or another step of its recovery failed, or if a damaged queue was set aside, the children delete no task tree and no service log until a later start leaves no gap, because the owner may be among what was not recovered.
 
-**Reading whole tasks.** A stored task can be hundreds of kilobytes long, so nothing that runs again and again may open all of them. The list by status (`GET /api/tasks?status=…`) opens whole records only for up to one page of rows whose place in the list is certain and for the rows whose place is still uncertain, 256 at a time. A row is certain once its task has ended, no retry or successor is linked to it and its files are saved. Two things still grow: each open row is read one by one (issue #6151), and a list that requests every matching task (`limit=0`) opens them all. So a question about what runs now should use `queue_only=1`, which reads no task record (`ouroboros/task_store.py`, `ouroboros/gateway/tasks.py`).
+**Reading whole tasks.** A stored task can be hundreds of kilobytes long, so nothing that runs again and again may open all of them. The list by status (`GET /api/tasks?status=…`) opens whole records only for up to one page of rows whose place in the list is certain and for the rows whose place is still uncertain, 256 at a time. A row is certain once its task has ended, no retry or successor is linked to it and its files are saved. Two things still grow: each open row is read one by one (issue #6151), and a list that requests every matching task (`limit=0`) opens them all. So a question about what runs now should use `queue_only=1`, which reads no task record (`ouroboros/task_store.py`, `ouroboros/gateway/tasks.py`). The page is cut last, after the opened rows were brought up to date, filtered and sorted.
+
+Whether a stored row alone settles its place in a list by status is worked out in the transaction that writes the task (`task_status`, the column `list_stable`). Two jobs repair older rows and never touch one that was written meanwhile: `hot_facts` fills in columns that an older version left empty, and `list_order` judges again ended tasks that an older rule held uncertain.
 
 ### Keeping the computer awake
 
