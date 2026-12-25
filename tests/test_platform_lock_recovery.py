@@ -65,6 +65,21 @@ def test_a_number_that_lives_again_frees_the_lock_of_the_dead_one(tmp_path, monk
     assert (fd is not None) is taken
 
 
+def test_a_process_asks_for_its_own_birth_until_it_is_told_and_for_anothers_each_time(monkeypatch):
+    """Every lock on Windows stamps its writer's birth, and each one asked the system for it anew."""
+    from ouroboros import process_identity
+
+    own, other, asked = os.getpid(), os.getpid() + 1, []
+    answers = {own: iter([None, "win-filetime:7"]), other: iter(f"win-filetime:{n}" for n in (20, 21, 22))}
+    monkeypatch.setattr(process_identity, "_OWN", (0, ""))
+    monkeypatch.setattr(process_identity, "process_kernel_birth", lambda pid: asked.append(pid) or next(answers[pid]))
+    assert [platform._birth(own) for _look in range(4)] == ["", *["win-filetime:7"] * 3]  # no answer is not kept
+    assert [platform._birth(other) for _look in range(2)] == ["win-filetime:20", "win-filetime:21"]
+    monkeypatch.setattr(os, "getpid", lambda: other)  # a fork: its own birth, never its parent's
+    assert [platform._birth(other) for _look in range(2)] == ["win-filetime:22"] * 2
+    assert asked == [own, own, other, other, other]
+
+
 def test_fresh_lock_of_reaped_process_is_recovered_within_caller_budget(tmp_path):
     child = subprocess.Popen([sys.executable, "-c", "pass"])
     child.wait(timeout=10)
