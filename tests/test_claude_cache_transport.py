@@ -399,6 +399,22 @@ def test_a_catalog_is_kept_only_for_the_build_that_answered_it(connected, monkey
     assert sum("model-sources" in p for p in asked) == 1 + bool(replaced)  # whichever build serves now is asked for its own
 
 
+def test_a_catalog_read_before_the_build_is_known_is_returned_but_not_kept(connected):
+    """No handshake had proven the build when the fit's read began. The fit still gets its catalog, and the build that is
+    known afterwards is asked for its own options."""
+    engine, path = _Engine(), "/v2/model-sources/claude/models"
+    known, engine.build = engine.build, None
+    asked, answer = connected(engine), engine[path]
+
+    def read(request):
+        engine.build = known
+        return answer(request)
+
+    engine[path] = read
+    assert model_catalog("claude", requested_model=LISTED)["models"] == [ROW]
+    assert _offered() == BOTH and sum("model-sources" in p for p in asked) == 2
+
+
 def test_a_build_is_asked_once_and_one_without_the_options_again_later(connected, monkeypatch):
     now = 1_000.0
     monkeypatch.setattr(source, "time", SimpleNamespace(monotonic=lambda: now))
