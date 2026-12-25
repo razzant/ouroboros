@@ -110,7 +110,7 @@ def _build_network_meta(bind_host: str, bind_port: int) -> dict:
         # Use unbracketed form so URL construction can re-bracket IPv6 uniformly.
         lan_ip = unbracketed
 
-    auth_warning = get_network_auth_startup_warning(bind_host) or ""
+    auth_warning = get_network_auth_startup_warning(bind_host, shown=True) or ""
     if lan_ip:
         host_in_url = f"[{lan_ip}]" if ":" in lan_ip else lan_ip
         reachability = "lan_reachable"

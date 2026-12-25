@@ -1444,7 +1444,7 @@ def test_a_transient_preimage_read_failure_does_not_drop_a_saved_choice(monkeypa
 
     with monkeypatch.context() as fault:
         fault.setattr(pathlib.Path, "open", flaky_open)
-        with pytest.raises(SettingsDocumentUnreadable, match="nothing was written"):
+        with pytest.raises(SettingsDocumentUnreadable, match="nothing was saved"):
             _owner_update_settings(edit)
     assert reads == 2 and isolated_settings.read_bytes() == original
     _owner_update_settings(edit)
