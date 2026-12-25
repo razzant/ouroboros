@@ -530,7 +530,7 @@ _SCHEMAS = {
             "path": {"type": "string", "description": "add: a folder on this computer."},
             "name": {"type": "string", "description": "add: the source's name."},
             "trust": {"type": "string", "enum": ["trusted", "review"]},
-            "source_id": {"type": "string", "description": "trust/remove: the source id."},
+            "source_id": {"type": "string", "description": "trust/remove: the id as listed."},
             "owner_source": _OWNER_SOURCE,
         },
     },

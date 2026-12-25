@@ -505,9 +505,11 @@ def test_only_a_built_in_row_nobody_can_read_takes_the_built_in_trust_away(row, 
     assert builtin_trust({sources.SOURCES_SETTING: "[{" if row == "no list" else json.dumps([row])}) == trust
 
 
-def test_a_saved_value_that_is_no_list_connects_nothing_and_no_edit_replaces_it(saved):
+def test_a_saved_value_that_is_no_list_connects_nothing_and_no_edit_replaces_it(saved, monkeypatch):
     from ouroboros import config
 
+    # The default sources, back at the end, are on the network: reading their list must not fetch them here.
+    monkeypatch.setattr("ouroboros.skill_source_catalog.refresh_in_background", lambda *_args: False)
     saved.write('[{"id": "team",')
     before = config.SETTINGS_PATH.read_bytes()
     body = saved.client.get("/api/skill-sources").json()
