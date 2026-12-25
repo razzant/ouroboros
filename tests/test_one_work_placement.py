@@ -60,7 +60,9 @@ def test_same_work_moves_without_pulling_siblings(runtime, entrance):
         host = SimpleNamespace(DRIVE_ROOT=root, RUNNING=workers.RUNNING, PENDING=workers.PENDING,
                                append_jsonl=append_jsonl)
         ctx.event_queue = SimpleNamespace(put_nowait=lambda event: _handle_ensure_project_scope(event, host))
-        assert _move_to_project(ctx, project_name="Room").startswith("OK:")
+        receipt = _move_to_project(ctx, project_name="Room")
+        address = f"room:{get_project(root, 'room')['chat_id']}"  # what an ordinary edit of a note's claims names
+        assert receipt.startswith(f"OK: this work (one) lives in project 'Room' (room, {address}). "), receipt
     else:
         async def body():
             return {"task_id": "one", "project_id": "room", "name": "Room"}
@@ -76,6 +78,35 @@ def test_same_work_moves_without_pulling_siblings(runtime, entrance):
     assert append_placement_notice(ctx, messages)
     assert not append_placement_notice(ctx, messages)
     assert len(messages) == 1 and "Knowledge is not automatically reloaded" in messages[0]["content"]
+
+
+@pytest.mark.parametrize("later", [None, {"name": "Room", "chat_id": 4242}], ids=["gone", "changed"])
+@pytest.mark.parametrize("answer", ["at once", "a later round"])
+def test_a_move_names_the_room_its_own_placement_recorded(runtime, monkeypatch, answer, later):
+    from ouroboros import projects_registry
+    from ouroboros.tools.control import _move_to_project
+    from ouroboros.utils import append_jsonl
+    from supervisor.events_project_routing import _handle_ensure_project_scope
+    from tests._sent_acts import told
+
+    root, repo, workers = runtime
+    workers.RUNNING["one"] = {"task": {"id": "one", "project_id": "", "workspace_root": str(repo)}}
+    loop = SimpleNamespace(DRIVE_ROOT=root, RUNNING=workers.RUNNING, PENDING=workers.PENDING, append_jsonl=append_jsonl)
+
+    def placed(event):  # the registry row goes, or changes, between the recorded placement and the reading of it
+        _handle_ensure_project_scope(event, loop)
+        monkeypatch.setattr(projects_registry, "get_project", lambda *_args, **_kwargs: later)
+
+    ctx = SimpleNamespace(task_id="one", task_metadata={}, task_contract={}, project_id="", drive_root=root,
+                          budget_drive_root=root, pending_events=[], unconfirmed_routing_acts=[],
+                          event_queue=SimpleNamespace(put_nowait=placed) if answer == "at once" else None)
+    said = _move_to_project(ctx, project_name="Room")
+    if answer != "at once":
+        assert "requested; until it lands" in said and "room:" not in said, said
+        placed(ctx.pending_events.pop())
+        [said] = told(root, ctx)
+    room = f"room:{project_binding_for_task(root, 'one')['project_chat_id']}"
+    assert (f"(room, {room}). " if answer == "at once" else f"(room): delivered in project {room}, recorded ") in said, said
 
 
 def test_bound_elsewhere_is_rename_and_creates_nothing(runtime):

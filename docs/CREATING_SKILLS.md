@@ -1566,9 +1566,10 @@ Use the connector's ordinary content-hash-bound skill token for:
   heard (`change_actor_unknown`; `/identity` `presence_change_context: 1`).
 - Optional message facts: `reply_to_message` (`message_id`; author `from`/`sender_chat` with
   `first_name`/`last_name`/`title`/`display_name`/`name`, `username`, `id`; `text`/`caption`; `forward_origin`;
-  `attachments[].file_name`), `reply_to_message_id`, `quote.text` (alone: author not recorded), `media_group_id`
-  with integer `media_group_position`, and `entities`/`caption_entities` `text_link` entries (UTF-16
-  `offset`/`length` into `event.text`, `url`), rendered without changing `event.text`.
+  `attachments[].file_name`), `reply_to_message_id`, `quote.text` (alone: author not recorded) with `quote.position`
+  (its UTF-16 offset there), `media_group_id` with integer `media_group_position`, and
+  `entities`/`caption_entities` `text_link` entries (UTF-16 `offset`/`length` into `event.text`, `url`),
+  rendered without changing `event.text`.
 - Optional `event.message.forward_origin` (any non-empty value; a string as given, or a mapping naming `sender_user`,
   `sender_user_name`, `sender_chat`/`chat`, `author_signature`, epoch `date`): another author's words (a forward, or
   another person's text the event copies under the sender), never recorded as the sender's own;
@@ -1710,7 +1711,8 @@ context lists them all, and it may hand this exact message to one (`tell_task(ar
 `arrival="<source_event_id>"` for a later message of that conversation delivered to it). So does
 living work that is not reading at that moment (preparing, past its final close): its waking
 message is never only heard. Queued, held, cancelling,
-owner-paused and money-paused work receives nothing and is not resumed. Each arrival has one
+owner-paused and money-paused work receives nothing and is not resumed (a turn can still leave
+your human's own message, quoted, with queued or paused work). Each arrival has one
 holder, recorded on its room row before any mail is written: a retry after a lost answer goes to
 that holder alone, and one whose effect there cannot be proven goes to a focus that is told so,
 never to another work.
@@ -1769,7 +1771,11 @@ work and exact owner words. Roots that turn starts, and their Continue, are the
 owner's ordinary work related to the source binding: they keep the owner's tools and
 admission, and the place lists, reads and cancels them. A place's `tell_task` reaches any
 running work as a task's words, signed with the place and who opened the turn it comes from:
-context the work judges, never an owner directive. Nothing
+context the work judges, never an owner directive. Your human's own message goes with it exactly,
+as their words, when the turn names it in `quote`, or gives it with `arrival` to a work of another
+room or one that reads nothing now. The turn sees the address of theirs that opened it; the host
+checks the account, edits, deletions and your own posts before it quotes. It passes none on to
+another room by itself. Nothing
 gives this work an automatic external-final route. Inline `wait_for_answer=true`
 uses the narrow Presence continuation park: idle custody lends conversation and
 active slot, then reacquires both before reentry; otherwise it waits holding

@@ -145,7 +145,7 @@ def test_a_file_absent_from_the_workspace_is_a_miss_that_names_where_it_looked(w
     for tool, name, _field in SENDS:
         result = registry.execute_result(tool, {"file_path": name})
         assert (result.status, result.code, result.text) == (
-            "error", "LEGACY_TOOL_ERROR", f"⚠️ File not found: {name} (resolved: {(workspace / name).resolve()})")
+            "error", "TOOL_ARG_ERROR", f"⚠️ File not found: {name} (resolved: {(workspace / name).resolve()})")
     assert world.events == []
 
 

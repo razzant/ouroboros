@@ -530,6 +530,43 @@ def _start_rooms(ctx: ToolContext, project_id: Any, display_name: str, source: A
     return pid, target, ""
 
 
+def _claim_note_choice(ctx: ToolContext, claim_note: Any, display_name: str, project_id: str, *, chosen_from: str,
+                       scoped: bool) -> tuple[Dict[str, Any], str, str]:
+    """``(event fields, published refusal, ignored argument's line)`` of the one note a start links to the room it
+    creates, before any effect; ``chosen_from``: the name, where it chose the room's id. The link is this turn's own
+    ``knowledge_write``, so the turn needs that call and its host facts ride along; the supervisor writes it off its
+    drain loop, before the work is queued (``promotion_source.prepare_promotion``)."""
+    from ouroboros.promotion_source import claim_refusal
+    from ouroboros.tools.arg_feedback import ignored_argument_note, repair_call_available
+
+    given = claim_note if isinstance(claim_note, dict) else {}
+    chosen = {key: str(given.get(key) or "").strip() for key in ("topic", "expected_revision")}
+    asked = claim_note.strip() if isinstance(claim_note, str) else claim_note
+    if not asked or (given and set(given) <= set(chosen) and not any(chosen.values())):
+        return {}, "", "" if claim_note is None else ignored_argument_note(
+            "claim_note", claim_note, "it names no note, so this start links none")
+    if set(given) != set(chosen) or not all(isinstance(given[key], str) and chosen[key] for key in chosen):
+        why = (f"claim_note={claim_note!r} must hold exactly topic and expected_revision, of one global note as "
+               "knowledge_read shows it")
+    elif not display_name:
+        why = ("claim_note links the room that project_name creates; for an existing room, write its room:<chat_id> into "
+               "the note's claims with knowledge_write(scope='global')")
+    elif scoped:
+        why = "claim_note needs a new room, and this work's retained scope creates none"
+    elif not repair_call_available(ctx, "knowledge_write"):
+        why = "claim_note is your own knowledge_write, and this work may not call it"
+    else:
+        why = claim_refusal(canonical_data_root(ctx), project_id, chosen, chosen_from)
+    if why:
+        return {}, publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
+            f"⚠️ TOOL_ARG_ERROR (start_task): {why}. Nothing was created or scheduled."))), ""
+    from ouroboros.knowledge import focus_signature
+
+    return {"claim_note": chosen, "claim_author": {
+        "task_id": str(getattr(ctx, "task_id", "") or ""), "focus": focus_signature(ctx)["focus"],
+        "route": (getattr(ctx, "_accumulated_usage", None) or {}).get("_observed_route") or None}}, "", ""
+
+
 def _start_task(
     ctx: ToolContext,
     objective: str,
@@ -552,6 +589,7 @@ def _start_task(
     review_answer: bool = False,
     owner_source: str = "",
     mine: Optional[bool] = None,
+    claim_note: Any = None,
 ) -> str:
     """Start separate new work; the caller keeps its identity and obligations."""
     from ouroboros.owner_words import cited_owner_basis
@@ -599,6 +637,13 @@ def _start_task(
     pid, room_id, id_error = _start_rooms(ctx, project_id, display_name, source, private=bool(private))
     if id_error:
         return id_error
+    claim, claim_error, claim_ignored = _claim_note_choice(
+        ctx, claim_note, display_name, pid, chosen_from="" if str(project_id or "").strip() else display_name,
+        scoped=bool(presence_carrier) and not private
+        and "capability_ceiling" in (getattr(ctx, "task_contract", None) or {}))
+    if claim_error:
+        return claim_error
+    chosen.update(claim)
     from ouroboros.tools.control_models import start_choice, refuse
 
     try:
@@ -755,7 +800,7 @@ def _start_task(
         f"{repo_root_note}.{kind_note}{_files_note(evt, files)} {RETURN_PROMISE} " + _result_path_note(metadata, tid)
         + (" It is the owner's private work: nothing it does reaches this conversation by itself, "
            "and it is not this turn's deferred work." if private else "")
-        + (f"\n{effort_note}" if effort_note else "")
+        + "".join(f"\n{note}" for note in (effort_note, claim_ignored) if note)
         + (f"\nFor a reply confirming this handoff, use finish_task(about_work={tid!r}, …) so Replies address it."
            if replyable else "")
     )
