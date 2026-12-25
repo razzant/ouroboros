@@ -656,6 +656,7 @@ def test_a_servers_own_failure_is_known_by_its_status_before_any_word(status, wo
      "provider_error"),
     # What does name the key or its money still does: the status, a whole code, a phrase.
     (403, {"error": {"message": "Forbidden"}}, "auth_error"),
+    (403, {"error": {"message": "The model acme/billing-assistant-v2 needs access."}}, "auth_error"),
     (400, {"error": {"code": "unauthorized", "message": "The key was refused."}}, "auth_error"),
     (400, {"error": {"code": "billing_hard_limit_reached", "message": "Billing hard limit has been reached."}},
      "quota_exhausted"),
@@ -670,6 +671,24 @@ def test_a_refused_field_or_an_unknown_name_is_no_refused_key(status, body, kind
     error.body = body
     error.physical_attempt_capture = SimpleNamespace(state="unresolved", provider="openai-compatible", route_is_loopback=False,
                                                      provider_status_code=status)
+    assert classify_llm_exception(error).kind == kind
+
+
+@pytest.mark.parametrize(("vendor", "words", "kind"), [
+    ("extra_forbidden", "Extra inputs are not permitted: reasoning_effort", "bad_request"),
+    ("invalid_function_parameters", "Invalid schema for function 'billing_report'", "provider_error"),
+    # The word itself, or a code of money, still says it.
+    ("", "Unauthorized", "auth_error"),
+    ("", "Your account is not active, please check your billing details.", "quota_exhausted"),
+    ("billing_error", "Add money to go on.", "quota_exhausted"),
+])
+def test_the_engines_refusal_without_a_status_takes_a_name_for_a_name(vendor, words, kind):
+    """A subscription's refusal that the engine could not name itself comes with no status at all."""
+    from ouroboros.llm_claudexor import ClaudexorModelError
+
+    error = ClaudexorModelError({"code": "provider_failed", "message": words, "retryable": False,
+                                 "context": {"vendorCode": vendor}})
+    error.provider_response_received = True
     assert classify_llm_exception(error).kind == kind
 
 

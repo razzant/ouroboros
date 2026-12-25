@@ -496,7 +496,7 @@ _NON_RETRYABLE_PROVIDER_MARKERS = {
         "prefill", "unsupported", "invalid request", "400",
     ),
 }
-# Where the status speaks of the request itself, these may stand in a field's or a model's name (``extra_forbidden``).
+# Parts of names too (``billing_report``): in a sentence only the word itself counts, under a request's status only the whole code.
 _BARE_WORDS = frozenset({"billing", "unauthorized", "forbidden"})
 from ouroboros.failure_classification import (
     RECEIVED_SERVER_CODES,
@@ -677,7 +677,8 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     if not server_side and not broken:  # words name a refusal only where nothing firmer speaks
         for kind, markers in _NON_RETRYABLE_PROVIDER_MARKERS.items():
             # A known final status is the status: digits inside a sentence (a count like 4026546) never restate it.
-            if any(not status_code and re.search(rf"\b{marker}\b", low) if marker.isdigit() else marker in low
+            if any(not status_code and re.search(rf"\b{marker}\b", low) if marker.isdigit()
+                   else re.search(rf"(?<![_-]){marker}(?![_-])", low) if marker in _BARE_WORDS else marker in low
                    for marker in markers if marker not in bare):
                 return LlmErrorClassification(kind, False, status_code, provider_code, untyped=untyped)
     if status_code in {400, 401, 402, 403, 422}:

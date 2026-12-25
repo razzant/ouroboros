@@ -1443,6 +1443,8 @@ def provider_code_kind(provider_code: str, non_retryable_markers: Mapping[str, T
     code = str(provider_code or "").strip().lower()
     if not code:
         return ""
+    if code == "extra_forbidden":  # a validator's word for a request's unknown field, no refused key
+        return "bad_request"
     for kind, markers in non_retryable_markers.items():
         if code == kind:
             return kind
