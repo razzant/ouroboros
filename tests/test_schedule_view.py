@@ -95,41 +95,39 @@ def test_withdrawal_reports_only_known_work_facts(facts, expected):
     assert "withdrawal" not in decorate(original, NOW)
 
 
-def test_digest_orders_standing_first_then_attention_then_one_shots():
-    """Enabled standing rows stand outside the bound, and so does a row whose occurrence is held; a switched-off or
-    withdrawn one with nothing outstanding is a count beside the reader; other attention, then one-shots, share the
-    bound."""
-    rows = [row("once"), row("held", hold={"reason": "capacity", "detail": "Busy"}),
-            row("waiting", followup_wait="origin_unavailable"),
-            row("active", trigger={"type": "cron", "expr": "0 * * * *"}),
-            row("paused", trigger={"type": "cron", "expr": "0 * * * *"}, enabled=False),
-            row("withdrawn", trigger={"type": "cron", "expr": "0 * * * *"}, delete_requested_at="then"),
-            row("history", completed_at="done", enabled=False)]
-    short = digest(rows, NOW, limit=1)
-    assert [entry["id"] for entry in short["standing"]] == ["active"]
-    assert [entry["id"] for entry in short["attention"]] == ["held", "waiting"] and not short["one_shots"]
-    assert short["omitted_count"] == 1 and short["inactive_standing_count"] == 2
-    full = digest(rows, NOW)
-    assert [entry["status"] for entry in full["standing"]] == ["active"]
-    assert full["attention"][0]["waiting_reason"] == "capacity"
-    assert full["one_shots"][0]["id"] == "once" and full["omitted_count"] == 0
-    assert full["inactive_standing_count"] == 2 and full["pointer"] == "manage_schedules(action='list')"
-    assert "Check the report" not in json.dumps(full)
+def test_live_one_time_rows_stand_nearest_first_and_rows_that_start_nothing_are_only_counted():
+    """What starts by itself and what is owed is named, whatever its age and number; a row switched off or withdrawn
+    that owes nothing is a count beside the reader and never takes the place of a live promise."""
+    dead = [row(f"dead-{n}", enabled=False, trigger={"type": "once", "run_at": "2026-09-26T06:00:00+00:00"})
+            for n in range(9)]
+    later = [row(f"day-{n:02}", trigger={"type": "once", "run_at": f"2026-11-{n:02}T09:00:00+03:00"}) for n in range(30, 0, -1)]
+    rows = [*dead, row("failed", enabled=False, last_error="Scheduled task was not queued."),
+            row("held", hold={"reason": "capacity", "detail": "Busy"}), row("waiting", followup_wait="origin_unavailable"),
+            _cron("active"), _cron("paused", enabled=False), _cron("withdrawn", delete_requested_at="then"),
+            row("taken-back", delete_requested_at="then"), row("history", completed_at="done", enabled=False),
+            row("unreadable", trigger={"type": "once", "run_at": "someday"}), *later,
+            row("naive", trigger={"type": "once", "run_at": "2026-11-02T06:00:00"}, timezone="Asia/Tokyo")]
+    view = digest(rows, NOW)
+    assert list(view) == ["standing", "one_shots", "attention", "switched_off_count", "pointer"]
+    assert [entry["id"] for entry in view["standing"]] == ["active"]
+    # Nearest first in each row's own zone: 06:00 of 2 November in Tokyo comes before 09:00 of it in Moscow.
+    assert [entry["id"] for entry in view["one_shots"]] == ["day-01", "naive", *(f"day-{n:02}" for n in range(2, 31)),
+                                                            "unreadable"]
+    assert [entry["id"] for entry in view["attention"]] == ["failed", "held", "waiting"]
+    assert view["attention"][1]["waiting_reason"] == "capacity"
+    assert view["switched_off_count"] == 9 + 3 and view["pointer"] == "manage_schedules(action='list')"
+    assert "dead-" not in json.dumps(view) and "Check the report" not in json.dumps(view)
 
 
-def test_a_held_occurrence_says_since_when_and_why_and_every_held_row_is_listed():
+def test_a_held_occurrence_says_since_when_and_why():
     """A row whose due occurrence cannot start (``hold``) is owed work: its entry carries the hold's ``since`` and its
-    whole detail (``held_since``, ``held_detail``), never ``retry_after``, which moves every pass; held rows stand
-    outside the bound, which the other rows still keep, and the count of what it left out stays exact."""
+    whole detail (``held_since``, ``held_detail``), never ``retry_after``, which moves every pass."""
     why = "this schedule does not record which folder it runs in; " + "x" * 300
     hold = {"reason": "resource_intent_unknown", "detail": why, "since": "2026-10-01T08:00:00+00:00",
             "retry_after": "2026-10-21T12:01:00+00:00"}
-    held = [row(f"held-{n}", hold=dict(hold), occurrence={"phase": "claimed", "task_id": f"t{n}", "due_at": "then"})
-            for n in range(9)]
-    view = digest([*held, row("waiting", followup_wait="origin_unavailable"),
-                   *(row(f"once-{n}") for n in range(8))], NOW)
-    assert [entry["id"] for entry in view["attention"]] == [*(f"held-{n}" for n in range(9)), "waiting"]
-    assert len(view["one_shots"]) == 7 and view["omitted_count"] == 1
+    held = row("held", hold=dict(hold), occurrence={"phase": "claimed", "task_id": "t", "due_at": "then"})
+    view = digest([held, row("waiting", followup_wait="origin_unavailable")], NOW)
+    assert [entry["id"] for entry in view["attention"]] == ["held", "waiting"] and not view["one_shots"]
     entry = view["attention"][0]
     assert entry["waiting_reason"] == "resource_intent_unknown" and entry["held_since"] == hold["since"]
     assert entry["held_detail"] == why  # whole: a cut would need a mark and a reader
@@ -145,9 +143,8 @@ def _cron(sid, **kw):
 
 
 def test_every_enabled_standing_row_stands_with_its_last_run_and_only_that_runs_outcome():
-    """More enabled standing rows than the bound all stand, each with its last run printed with its offset in the
-    schedule's own zone; the cached outcome only when it is that run's, else pending observation; never ran when no
-    run is recorded. The bound still holds attention and one-shots."""
+    """Every enabled standing row stands, its last run printed with its offset in the schedule's own zone; the cached
+    outcome only when it is that run's, else pending observation; never ran when no run is recorded."""
     done = {"task_id": "run-0", "state": "completed", "quiet": True, "line": "Private"}
     rows = [_cron(f"cron-{n}", last_run_at="2026-11-20T06:00:00.123456+00:00", last_task_id=f"run-{n}",
                   last_outcome={**done, "task_id": "run-0"}) for n in range(10)]
@@ -163,7 +160,7 @@ def test_every_enabled_standing_row_stands_with_its_last_run_and_only_that_runs_
     assert standing["naive"]["last_run_at"] == "2026-11-20T09:00:00+03:00"  # a stored zone-less instant: the row's zone
     assert standing["fresh"]["outcome"] == {"state": "never_ran"} and "last_run_at" not in standing["fresh"]
     assert "outcome" not in standing["note"] and standing["note"]["last_run_at"] == "2026-11-20T09:00:00+03:00"
-    assert len(view["one_shots"]) == 8 and view["omitted_count"] == 1 and view["inactive_standing_count"] == 0
+    assert len(view["one_shots"]) == 9 and view["switched_off_count"] == 0
     assert "never_ran" not in json.dumps(view["one_shots"]) and "Private" not in json.dumps(view)
 
 
@@ -179,24 +176,26 @@ def test_a_switched_off_standing_row_with_an_outstanding_effect_stands_under_att
     paused, withdrawn = _cron("paused", enabled=False, **fact), _cron("gone", enabled=False, delete_requested_at="then", **fact)
     view = digest([paused, withdrawn, _cron("idle", enabled=False)], NOW)
     assert [entry["id"] for entry in view["attention"]] == ["paused", "gone"] and not view["standing"]
-    assert view["inactive_standing_count"] == 1  # the one with nothing outstanding
+    assert view["switched_off_count"] == 1  # the one with nothing outstanding
     if "occurrence" in fact:
         assert view["attention"][0]["occurrence"] == {"phase": "admitted", "task_id": "run", "due_at": "then"}
     if "last_task_id" in fact:
         assert view["attention"][0]["outcome"] == {"state": "pending_observation"}
         observed = _cron("seen", enabled=False, last_task_id="run", last_outcome={"task_id": "run", "state": "failed"})
-        assert digest([observed], NOW)["inactive_standing_count"] == 1, "its last run observed: nothing in flight"
-    # A one-shot keeps its own groups: a run in flight alone does not move it.
+        assert digest([observed], NOW)["switched_off_count"] == 1, "its last run observed: nothing in flight"
+    # A live one-shot stays among the live ones while only its run is in flight; switched off, it is attention too.
     group = "one_shots" if "occurrence" in fact or "last_task_id" in fact else "attention"
     assert [entry["id"] for entry in digest([row("once", **fact)], NOW)[group]] == ["once"]
+    for off in ({"enabled": False}, {"delete_requested_at": "then"}, {"delete_requested_at": "then", "completed_at": "done"}):
+        assert [entry["id"] for entry in digest([row("once", **off, **fact)], NOW)["attention"]] == ["once"]
 
 
 def test_nothing_to_show_is_no_digest():
     assert digest([], NOW) == {}
     assert digest([row("history", completed_at="done", enabled=False), "not a row"], NOW) == {}
     switched_off = digest([_cron("idle", enabled=False)], NOW)
-    assert switched_off == {"standing": [], "attention": [], "one_shots": [], "omitted_count": 0,
-                            "inactive_standing_count": 1, "pointer": "manage_schedules(action='list')"}
+    assert switched_off == {"standing": [], "one_shots": [], "attention": [], "switched_off_count": 1,
+                            "pointer": "manage_schedules(action='list')"}
 
 
 @pytest.mark.parametrize("at,enabled,marked", [
@@ -205,7 +204,7 @@ def test_nothing_to_show_is_no_digest():
 ])
 def test_paused_past_due_one_shot_is_marked(at, enabled, marked):
     raw = row(enabled=enabled, trigger={"type": "once", "run_at": at})
-    entry = digest([raw], NOW)["one_shots"][0]
+    entry = digest([{**raw, "last_error": "not queued"}], NOW)["attention"][0]
     assert ("time_passed_on" in entry) is marked
     # Activity groups the same fact the model reads.
     assert ("time_passed_on" in decorate(raw, NOW)) is marked
