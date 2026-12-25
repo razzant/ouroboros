@@ -75,7 +75,7 @@ STEPS: Dict[str, str] = {
     "update_ouroboros": ("Update Ouroboros to a newer version in Dashboard → Updates; where it runs from a container "
                          "image, deploy a newer image."),
     "deploy_newer_ouroboros": "Ask the administrator of this deployment for a newer version of Ouroboros.",
-    "retry_self": "Ouroboros keeps trying by itself.",  # a schedule's watch, whose next check is already set
+    "retry_self": "Ouroboros keeps trying by itself.",  # its next check is already set
     "restore_access": "Restore the existing access, for example by re-enabling the connection. Ouroboros keeps trying by itself.",
     "rebind_watch": "Ask Ouroboros to set up this subscription again with the connection or item you want to use.",
     "restore_saved_queue": ("With Ouroboros stopped, restore the task queue from a working backup and keep the current "
@@ -84,6 +84,9 @@ STEPS: Dict[str, str] = {
                              "(or your provider dashboard)."),
     "contact_org_admin_key": ("This key is managed by your organization; contact your administrator to check its "
                               "balance or permissions."),
+    "sign_in_again": "Sign in again from this work's card in the app; the reply then continues by itself.",
+    "sign_in_then_retry": "Sign in again from this work's card in the app, then press Try again there.",
+    "try_on_card": "Once access is back, press Try again on this work's card in the app; other choices are there too.",
 }
 _MISSES: Dict[Tuple[str, str], Tuple[int, set[str]]] = {}
 _MISSES_CAP = 2_000  # per dictionary revision; the generator's own queue is bounded too
@@ -385,9 +388,9 @@ def _localized_lines(lines: list, localized) -> str | None:
     return "\n".join(line if isinstance(line, str) else " ".join(line) for line in said)
 
 
-def composed(code: str, parts: list[dict]) -> Tuple[str, Dict[str, Any]]:
+def composed(code: str, parts: list[dict], *, step: str = "") -> Tuple[str, Dict[str, Any]]:
     """Several independent clauses in one English row and one structured notice."""
-    meta = fields(code, parts=parts)
+    meta = fields(code, parts=parts, step=step)
     return " ".join(_english_part(part) for part in meta["notice"].get("parts", ())), meta
 
 
