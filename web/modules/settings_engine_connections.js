@@ -24,8 +24,8 @@ import { ENGINE_TRUST_KEY, MAC_NAME, THIS_COMPUTER, adoptListing, engineTrustMap
 import { runTestSession, testSessionHtml, testSessionWords, testable } from './computer_test_session.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { installHtml } from './engine_install_card.js';
-import { harnessPresentation } from './harness_presentation.js';
-import { fmtInto } from './i18n.js';
+import { failureSentence, failureValue, harnessPresentation } from './harness_presentation.js';
+import { fmt, fmtInto, tx } from './i18n.js';
 import { bindModelChoosers, modelChooserHtml, updateModelChooser } from './model_chooser.js';
 import { controlIcon } from './page_icons.js';
 import { CONFIRMATION_FIELD, confirmRecipients, recipientsOf } from './recipient_disclosure.js';
@@ -40,16 +40,16 @@ export const ENGINE_CONNECTIONS_KEY = 'OUROBOROS_ENGINE_CONNECTIONS';
 export { readRemoteEngines };
 
 /** What the card says behind its More (DESIGN "Settings": a paragraph waits behind More). */
-export const engineDetails = () => 'Ouroboros attaches to the Claudexor engine already running there over SSH; it never '
+export const engineDetails = () => fmt('Ouroboros attaches to the Claudexor engine already running there over SSH; it never '
     + 'starts, updates or stops it, and installs Claudexor there only when you press Install on an empty server. A session there works on a copy of the task\'s folder on that computer; '
-    + `its changes come back to ${MAC_NAME} as files when it ends, and the copy stays there until that session's `
-    + `retention ends. Models paid by key are always called from ${MAC_NAME}. A model of that engine you choose for `
+    + 'its changes come back to {local} as files when it ends, and the copy stays there until that session\'s '
+    + 'retention ends. Models paid by key are always called from {local}. A model of that engine you choose for '
     + 'Main or a role only answers there, under that computer\'s accounts, while the tools it calls run on '
-    + `${MAC_NAME}. A choice that names a computer is never moved to another one, ${MAC_NAME} included: `
+    + '{local}. A choice that names a computer is never moved to another one, {local} included: '
     + 'switched off, removed or unreachable, it is refused, and a session keeps the computer it began on. Emergency Stop '
     + `closes this computer's tunnel at once, so its stop may not reach that computer: a session there stops by itself at the `
     + 'time its card names, or when the stop is delivered, and is shown unconfirmed until then. The access token opens '
-    + 'the whole engine; Ouroboros acts only on its own runs and never shows it.';
+    + 'the whole engine; Ouroboros acts only on its own runs and never shows it.', { local: MAC_NAME });
 
 /** What a session on another computer receives (the consent, said exactly before "I trust <name> with this"). */
 export const SESSION_RECEIVES = Object.freeze([
@@ -90,23 +90,24 @@ export function owedStopsLine(owed) {
 export function removedOwedLine(connections) {
     return (connections || []).filter((row) => row?.removed).map((row) => {
         const count = owedCount(row.owed_stops);
-        return count ? `Emergency Stop: ${count} ${count === 1 ? 'run is' : 'runs are'} not yet confirmed stopped on `
-            + `${row.name}, which is no longer saved; the stop is delivered only after a computer named ${row.name} `
-            + 'with the same SSH destination and engine home is saved again, and the work may continue there until then.'
-            : '';
-    }).filter(Boolean).join(' ');
+        return count ? fmt(`Emergency Stop: {n} ${count === 1 ? 'run is' : 'runs are'} not yet confirmed stopped on `
+            + '{name}, which is no longer saved; the stop is delivered only after a computer named {name} '
+            + 'with the same SSH destination and engine home is saved again, and the work may continue there until then.',
+        { n: count, name: row.name }) : '';
+    }).filter(Boolean).reduce((said, line) => (said ? fmt('{said} {line}', { said, line }) : line), '');
 }
 
 /** A computer's status word, tone, meta line and owed-stop line from this Mac's observation (docs/DESIGN.md §6). A
- *  form with unsaved edits is labelled as such: what was checked is the saved computer, said in the meta. */
+ *  form with unsaved edits is labelled as such: what was checked is the saved computer, said in the meta. The meta is
+ *  said here in the interface's language, around what SSH or the engine answered in its own words. */
 export function engineRowFacts({ draft = false, dirty = false, enabled = true, observation = {}, check = null,
     owed } = {}) {
-    if (draft) return { tone: 'neutral', label: 'Not saved', meta: 'Check saves it first', owed: '' };
+    if (draft) return { tone: 'neutral', label: 'Not saved', meta: tx('Check saves it first'), owed: '' };
     const seen = check || observation || {};
     const state = check ? (check.ok ? 'connected' : (check.code === 'remote_ssh_needs_interaction' ? 'needs_interaction' : 'failed'))
         : String(seen.state || 'unknown');
     const owedLine = owedStopsLine(owed);
-    const join = (...parts) => parts.filter(Boolean).join(' · ');
+    const join = (...parts) => parts.filter(Boolean).map((part) => ([seen.message, seen.code].includes(part) ? part : tx(part))).join(' · ');
     const off = enabled ? '' : 'Off: takes no new sessions';
     let facts;
     if (state === 'connected') {
@@ -115,7 +116,7 @@ export function engineRowFacts({ draft = false, dirty = false, enabled = true, o
         const mismatch = check ? Boolean(check.user_mismatch)
             : Number.isInteger(seen.transport_uid) && Number.isInteger(seen.engine_owner_uid) && seen.transport_uid !== seen.engine_owner_uid;
         const version = seen.engine_version ? `engine ${seen.engine_version}` : '';
-        const store = seen.store ? `store …${String(seen.store).slice(-6)}` : '';
+        const store = seen.store ? fmt('store …{id}', { id: String(seen.store).slice(-6) }) : '';
         // Without a Check the observation's own verdict decides (`sessions`: the last Check of this engine's store);
         // a tunnel nobody checked is only Connected, and an engine switched off is Off, never Ready.
         const unfit = check ? !takesSessions(check) : seen.sessions === 'refused';
@@ -156,9 +157,9 @@ const listWords = (words) => (words.length < 2 ? words.join('') : `${words.slice
 const harnessLabel = (id) => harnessPresentation(id).label || id;
 
 /** An empty, successfully read roster is not an installation check. Codex is one example. */
-const accountsNoneHelp = (name) => `On ${name || 'the server'}, open the Claudexor bin directory (wizard install: ~/.claudexor/remote/current/bin). `
+const accountsNoneHelp = (name) => fmt('On {name}, open the Claudexor bin directory (wizard install: ~/.claudexor/remote/current/bin). '
     + 'For Codex, run `./claudexor harness inspect codex`. If the program is missing, run `./claudexor harness install codex --yes`. '
-    + 'Sign in with `./claudexor auth login codex`, open its link in a private browser window, then press Check here.';
+    + 'Sign in with `./claudexor auth login codex`, open its link in a private browser window, then press Check here.', { name: name || { own: 'the server' } });
 
 /** A connected engine's accounts by agent: `{ state, rows: [{ harness, label, accounts, enabled }] }`. `enabled`
  * counts configured profiles eligible for a probe, not confirmed logins. `state` is
@@ -176,8 +177,8 @@ export function accountsThere(catalog) {
         const own = accounts.filter((account) => account.harness_id === harness);
         return { harness, label: harnessLabel(harness), enabled: own.some((account) => account.enabled !== false),
             accounts: own.map((account) => [account.label || account.profile_id,
-                account.enabled === false ? 'disabled' : '', account.location_refused === true ? 'unavailable in that location'
-                    : account.verification !== 'passed' ? 'login not verified' : '']
+                account.enabled === false ? tx('disabled') : '', account.location_refused === true ? tx('unavailable in that location')
+                    : account.verification !== 'passed' ? tx('login not verified') : '']
                 .filter(Boolean).join(', ')) };
     }) };
 }
@@ -199,28 +200,29 @@ export const takesSessions = (check) => Boolean(check?.ok && check.deadline !== 
  *  capability (update it), a server that is not Linux (updating does not help), or one that declares the capability
  *  outside its contract (update it, else report it). */
 export function deadlineWords(check, version, name) {
-    const silent = `cannot stop a session by itself if ${MAC_NAME} goes silent, so no session starts on ${name}`;
+    const say = (template) => fmt(template, { version, name, local: MAC_NAME, command: UPDATE_COMMAND });
+    const silent = 'cannot stop a session by itself if {local} goes silent, so no session starts on {name}';
     if (check?.deadline_code === 'remote_engine_platform_unsupported') {
         return { status: 'Not a Linux server', tone: 'error', next: 'Remote sessions need a Linux server in this version.',
-            meta: `${version} ${silent}: this version keeps a session's deadline on Linux servers only, so updating does not help.` };
+            meta: say(`{version} ${silent}: this version keeps a session's deadline on Linux servers only, so updating does not help.`) };
     }
     if (check?.deadline_code === 'remote_engine_boundary_weak') {
         return { status: 'Stops marked processes only', tone: 'error',
-            next: `Check the engine's service on ${name}; do not start a second copy.`,
-            meta: `${version} stops at a deadline only the processes marked as a session's, so no session starts on ${name}: `
+            next: say('Check the engine\'s service on {name}; do not start a second copy.'),
+            meta: say('{version} stops at a deadline only the processes marked as a session\'s, so no session starts on {name}: '
                 + 'sessions need its cgroup boundary. Only if this is your own dedicated, idle engine: turn on Delegate=yes in its '
                 + 'own service, restart that service and press Check. If it was started from a shell, stop it yourself, wait for '
                 + 'it to exit, and run its same foreground executable with the same engine home in such a service. Leave an '
-                + 'engine you do not manage as it is.' };
+                + 'engine you do not manage as it is.') };
     }
     if (check?.deadline_code === 'remote_engine_deadline_contract_mismatch') {
         return { status: 'Answers outside its contract', tone: 'error',
-            next: `Run \`${UPDATE_COMMAND}\` on ${name}; if it is already current, report it to Claudexor.`,
-            meta: `${version} declares a deadline with a stop grace outside 1–30 s, so it ${silent.replace('cannot', 'may not')}. `
-                + `Run \`${UPDATE_COMMAND}\` on ${name}; if it is already current, report it to Claudexor.` };
+            next: say('Run `{command}` on {name}; if it is already current, report it to Claudexor.'),
+            meta: say(`{version} declares a deadline with a stop grace outside 1–30 s, so it ${silent.replace('cannot', 'may not')}. `
+                + 'Run `{command}` on {name}; if it is already current, report it to Claudexor.') };
     }
-    return { status: 'Cannot keep a deadline', tone: 'error', next: `Run \`${UPDATE_COMMAND}\` on ${name}, then Check again.`,
-        meta: `${version} ${silent}. Run \`${UPDATE_COMMAND}\` on ${name}, then Check again.` };
+    return { status: 'Cannot keep a deadline', tone: 'error', next: say('Run `{command}` on {name}, then Check again.'),
+        meta: say(`{version} ${silent}. Run \`{command}\` on {name}, then Check again.`) };
 }
 
 /** What the server stops at a session's deadline (Check's `deadline_boundary`): every process of it, or the processes
@@ -238,22 +240,22 @@ export function checkSteps(check, catalog, { name = '', host = '' } = {}) {
     const steps = [];
     const reach = engineRowFacts({ check });
     steps.push({ key: 'connection', title: 'Connection', status: reach.label, tone: reach.tone,
-        meta: check.ok ? `Over SSH${host ? ` as ${host}` : ''}` : reach.meta });
+        meta: !check.ok ? reach.meta : host ? fmt('Over SSH as {host}', { host }) : tx('Over SSH') });
     if (!check.ok) return steps;
     const version = check.engine_version ? `Claudexor ${check.engine_version}` : 'Claudexor';
     steps.push(!takesSessions(check)
         ? { key: 'engine', title: 'Claudexor engine', ...deadlineWords(check, version, name) }
         : { key: 'engine', title: 'Claudexor engine', status: 'Can keep a deadline', tone: 'ok',
-            meta: `${version} · a session there stops by itself if ${MAC_NAME} goes silent${check.user_mismatch
-                ? ' · SSH logs in as another user than the engine: sessions there refuse' : ''}. ${boundaryWords(check.deadline_boundary)}` });
+            meta: fmt(`{version} · a session there stops by itself if {local} goes silent${check.user_mismatch
+                ? ' · SSH logs in as another user than the engine: sessions there refuse' : ''}. ${boundaryWords(check.deadline_boundary)}`, { version, local: MAC_NAME }) });
     const there = accountsThere(catalog);
     const enabled = there.rows.some((row) => row.enabled);
     steps.push({ key: 'accounts', title: 'Accounts there', status: there.state === 'ok' ? (enabled ? 'Accounts listed' : 'None enabled')
         : there.state === 'unread' ? 'Not read' : 'Not checked', tone: 'neutral',
-    meta: there.state === 'unread' ? `They could not be read (${there.code})`
-        : there.state !== 'ok' ? 'Read once it is reachable'
-            : (there.rows.map((row) => `${row.label} · ${row.accounts.join(', ') || 'no account listed'}`).join('. ') || 'No agent there')
-                + (enabled ? '' : `. ${there.rows.some((row) => row.accounts.length) ? 'Enable an account on the server, then press Check.' : accountsNoneHelp(name)}`) });
+    meta: there.state === 'unread' ? fmt('They could not be read ({reason})', { reason: there.code })
+        : there.state !== 'ok' ? tx('Read once it is reachable')
+            : (there.rows.map((row) => `${row.label} · ${row.accounts.join(', ') || tx('no account listed')}`).join('. ') || tx('No agent there'))
+                + (enabled ? '' : `. ${there.rows.some((row) => row.accounts.length) ? tx('Enable an account on the server, then press Check.') : accountsNoneHelp(name)}`) });
     return steps;
 }
 
@@ -341,7 +343,7 @@ async function engineWrite(name, change, label = '') {
     } catch (error) {
         if (error === GONE) return CHANGED;
         if (error === TAKEN) return { state: 'refused', effect: 'now', withheld: '', code: 'taken',
-            message: `Another computer is already named ${name}. Give this one another name.` };
+            message: fmt('Another computer is already named {name}. Give this one another name.', { name }) };
         throw error;
     }
 }
@@ -358,26 +360,26 @@ export function setEngineEnabled(name, on, label = '') {
 
 export { ENGINE_TRUST_KEY };
 
-const trustRefusal = (code, message) => ({ state: 'refused', effect: 'now', withheld: '', code, message });
+const trustRefusal = (code, message) => ({ state: 'refused', effect: 'now', withheld: '', code, message });  // said already
 
 /** One write for the checked row and what its check proved (`proven`: the store and SSH principal). `bind_saved_trust`
  *  still checks both against what this installation proves. */
 export async function setEngineTrusted(name, label, proven, { read = readSettings, expected, enable = false,
     stillShown = () => true } = {}) {
-    if (!proven?.store || !proven?.principal || !expected) return trustRefusal('engine_trust_unproven', 'Check it first: trust is given to the engine a check proved.');
+    if (!proven?.store || !proven?.principal || !expected) return trustRefusal('engine_trust_unproven', tx('Check it first: trust is given to the engine a check proved.'));
     let fresh;
     let rows;
     try {
         fresh = await read();
         rows = fresh?.[ENGINE_CONNECTIONS_KEY];
         if (typeof rows === 'string') rows = JSON.parse(rows);
-    } catch (error) { return trustRefusal('settings_unread', errorWords(error).text); }
+    } catch (error) { return trustRefusal('settings_unread', failureSentence(error)); }
     const trust = engineTrustMap(fresh);
     const tokens = fresh?._meta?.tokens;
     const keys = [ENGINE_CONNECTIONS_KEY, ENGINE_TRUST_KEY];
     if (!stillShown()) return CHANGED;
     if (!Array.isArray(rows) || !trust || keys.some((key) => !tokens?.[key])) {
-        return trustRefusal('settings_unread', 'The saved connection and its trust could not be read together. Check again.');
+        return trustRefusal('settings_unread', tx('The saved connection and its trust could not be read together. Check again.'));
     }
     const before = rows.find((row) => row?.name === name);
     if (!before || JSON.stringify(before) !== expected) return CHANGED;
@@ -398,17 +400,17 @@ export async function reviewEngineSends(name, label, { ask = openConfirmDialog, 
         await save({ [CONFIRMATION_FIELD]: { preview: true, engine: name } });
     } catch (error) {
         preview = recipientsOf(error);
-        if (!preview) return { text: errorWords(error).text, tone: 'danger' };
+        if (!preview) return errorWords(error, { authored: true });
     }
     if (!preview?.fingerprint) return { text: 'Nothing routes there now that you have not confirmed.', tone: 'muted' };
-    const answer = await confirmRecipients({ preview, dialog: ask, doc, title: `What goes to ${label}`, confirmLabel: 'Confirm' });
+    const answer = await confirmRecipients({ preview, dialog: ask, doc, title: fmt('What goes to {name}', { name: label }), confirmLabel: 'Confirm' });
     if (!answer) return { text: 'Nothing was changed.', tone: 'muted' };
     try {
         await save({ [CONFIRMATION_FIELD]: { ...answer, engine: name } });
         return { text: 'Confirmed: it is sent there from now on.', tone: 'ok' };
     } catch (error) {
-        return { text: recipientsOf(error) ? 'What goes there changed meanwhile: review it again.' : errorWords(error).text,
-            tone: 'danger' };
+        return recipientsOf(error) ? { text: 'What goes there changed meanwhile: review it again.', tone: 'danger' }
+            : errorWords(error, { authored: true });
     }
 }
 
@@ -420,7 +422,7 @@ export function engineSaveWords(outcome, saved = 'Saved') {
         { ...outcome, old: undefined, withheld: outcome.withheld || 'structure' });
     if (!line) return landed(outcome) ? { text: saved, tone: 'ok' } : {};
     const text = landed(outcome) && saved !== 'Saved' ? line.text.replace(/^Saved/, saved) : line.text;
-    return { text: line.note ? `${text}. ${line.note}` : text, tone: line.tone, details: line.details };
+    return { text: line.note ? fmt('{line}. {message}', { line: { own: text }, message: line.note }) : text, tone: line.tone, details: line.details };
 }
 
 /* ---- Pieces both pages and the card draw ------------------------------------------------------------------------- */
@@ -429,17 +431,17 @@ const switchHtml = (attrs, on) => `<label class="ui-switch"><input type="checkbo
     + '<span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>';
 const statusHtml = (text, tone) => `<span class="ui-status" data-tone="${escapeHtml(tone === 'error' ? 'danger' : tone)}">${escapeHtml(text)}</span>`;
 
-/** A row per step Check read (`checkSteps`). */
+/** A row per step Check read (`checkSteps`, whose meta is already said: it names computers and accounts). */
 export const stepsHtml = (steps) => steps.map((step) => `<div class="ui-row settings-row" data-kind="custom" data-computer-step="${step.key}">
-        <p class="ui-row-title">${escapeHtml(step.title)}</p><div class="ui-row-meta">${escapeHtml(step.meta)}</div>
+        <p class="ui-row-title">${escapeHtml(step.title)}</p><div class="ui-row-meta" data-i18n-fmt>${escapeHtml(step.meta)}</div>
         <div class="ui-row-actions">${statusHtml(step.status, step.tone)}</div></div>`).join('');
 
 /** Who receives it, as Check proved it: the SSH login and host this Mac's OpenSSH uses, and the engine's store. */
 export function recipientWords(check, label) {
     const target = check?.target || {};
     const who = [target.user, target.hostname].filter(Boolean).join('@');
-    const store = check?.store ? ` · engine store …${String(check.store).slice(-6)}` : '';
-    return `${label}${who ? ` (${who})` : ''}${store}. Your trust is bound to this engine: if another engine answers there, nothing new is sent until you trust it again.`;
+    const store = check?.store ? ` · ${fmt('engine store …{id}', { id: String(check.store).slice(-6) })}` : '';
+    return fmt('{recipient}. Your trust is bound to this engine: if another engine answers there, nothing new is sent until you trust it again.', { recipient: `${label}${who ? ` (${who})` : ''}${store}` });
 }
 
 /** What a session there receives, who receives it, and the owner's trust; Add engine opens once Check found it fit. */
@@ -448,8 +450,8 @@ function consentHtml(label, check, adding) {
     return `<h3 class="settings-card-title">What a session there receives</h3>
         <p class="settings-card-lead" data-computer-recipient>${escapeHtml(recipientWords(check, label))}</p>
         <ul class="settings-card-lead computer-receives">${SESSION_RECEIVES.map((line) => `<li>${escapeHtml(line)}</li>`).join('')}</ul>
-        <p class="settings-card-note">${escapeHtml(MAIN_RECEIVES)} Results come back to ${escapeHtml(MAC_NAME)} as files.</p>
-        <label class="ui-field ui-field-inline"><input class="ui-checkbox" type="checkbox" data-computer-trust> I trust ${escapeHtml(label)} with this</label>
+        <p class="settings-card-note">${escapeHtml(fmt(`${MAIN_RECEIVES} Results come back to {local} as files.`, { local: MAC_NAME }))}</p>
+        <label class="ui-field ui-field-inline"><input class="ui-checkbox" type="checkbox" data-computer-trust> ${escapeHtml(fmt('I trust {name} with this', { name: label }))}</label>
         <div data-computer-test-slot></div>
         <div class="ui-action-row"><button type="button" class="btn btn-save" data-computer-connect disabled>${action}</button>
             <span class="ui-result" data-consent-result role="status" aria-live="polite"></span></div>
@@ -586,7 +588,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
                     <p class="ui-row-title" id="${uid}-accepts">Accepts new sessions</p>
                     <div class="ui-row-meta"><span id="${uid}-accepts-meta"></span></div>
                     <div class="ui-row-actions">${switchHtml(`data-engine-accepts aria-labelledby="${uid}-accepts" aria-describedby="${uid}-accepts-meta"`, on)}</div></div>${silent.rowHtml()}</div>
-                <p class="settings-card-note computer-reach"><span class="ui-status" data-engine-status></span> <span data-engine-meta></span>
+                <p class="settings-card-note computer-reach"><span class="ui-status" data-engine-status></span> <span data-engine-meta data-i18n-fmt></span>
                     <button type="button" class="btn btn-ghost btn-sm" data-engine-check>Check</button>
                     <span class="ui-result" data-check-result role="status" aria-live="polite"></span></p>
                 <div class="settings-rows" data-computer-steps></div>
@@ -666,7 +668,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
             observation: status?.observation || {}, check, owed: status ? status.owed_stops : undefined });
         if (!dirty && renewal && facts.tone !== 'error') {
             Object.assign(facts, { label: 'Trust needs renewal', tone: 'warn',
-                meta: `${renewal === 'store' ? 'Engine store' : 'SSH computer or login'} changed. Nothing new is sent until you trust it again.` });
+                meta: tx(`${renewal === 'store' ? 'Engine store' : 'SSH computer or login'} changed. Nothing new is sent until you trust it again.`) });
         }
         mark.textContent = facts.label;
         mark.dataset.tone = facts.tone === 'error' ? 'danger' : facts.tone;
@@ -687,14 +689,14 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         if (accountsEl) {
             const there = accountsThere(catalog);
             const html = there.state === 'ok' ? (there.rows.map((each) => `<div class="ui-row settings-row" data-kind="custom" data-computer-harness="${escapeHtml(each.harness)}">
-                    <p class="ui-row-title">${escapeHtml(each.label)}</p><div class="ui-row-meta">${escapeHtml(each.accounts.join(' · ')
-                || `Sign in on ${labelOf(row)} to use it there`)}</div>
+                    <p class="ui-row-title">${escapeHtml(each.label)}</p><div class="ui-row-meta" data-i18n-fmt>${escapeHtml(each.accounts.join(' · ')
+                || fmt('Sign in on {name} to use it there', { name: labelOf(row) }))}</div>
                     <div class="ui-row-actions">${statusHtml(each.enabled ? 'Account listed' : each.accounts.length ? 'Disabled' : 'No account', 'neutral')}</div></div>`).join('')
                 || '<p class="settings-card-note">No agent there.</p>')
                 + (there.rows.some((each) => each.enabled) ? ''
                     : `<p class="settings-card-note">${escapeHtml(there.rows.some((each) => each.accounts.length)
                         ? 'Enable an account on the server, then press Check.' : accountsNoneHelp(labelOf(row)))}</p>`)
-                : `<p class="settings-card-note">${escapeHtml(there.state === 'unread' ? `The accounts there could not be read (${there.code}).`
+                : `<p class="settings-card-note">${escapeHtml(there.state === 'unread' ? fmt('The accounts there could not be read ({reason}).', { reason: there.code })
                     : 'Not read yet: Check reads them through the open connection.')}</p>`;
             if (accountsEl.innerHTML !== html) accountsEl.innerHTML = html;
         }
@@ -929,7 +931,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
             }
             NAMES.set(name, labelOf());
         } catch (error) {
-            if (!gone) say({ text: `Not checked: ${errorWords(error).text}`, tone: 'danger' });
+            if (!gone) say({ text: fmt('Not checked: {error}', { error: failureValue(error) }), tone: 'danger' });
             return;
         } finally {
             busy = false;
@@ -947,7 +949,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         paint();
         setButtonBusy(button, true);
         const sayCheck = (line) => (adding ? say(line) : setResult(find('[data-check-result]'), line));
-        sayCheck({ text: `Checking ${labelOf()}…`, tone: 'muted' });
+        sayCheck({ text: fmt('Checking {name}…', { name: labelOf() }), tone: 'muted' });
         try {
             const result = await api.engineConnectionCheck(name);
             if (gone || asked !== generation) return;
@@ -968,14 +970,14 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
             if (result.ok) preflight = null;
             else if (disk) keepInstallRead(disk, true);
             else if (preflight?.state === 'empty') preflight = null;
-            sayCheck(!result.ok ? { text: String(result.message || result.code || 'Check failed'), tone: 'danger' }
+            sayCheck(!result.ok ? { text: String(result.message || result.code || 'Check failed'), tone: 'danger', authored: Boolean(result.message || result.code) }
                 : !takesSessions(result) ? { text: deadlineWords(result, '', labelOf()).next, tone: 'danger' }
                     : { text: '', tone: 'muted' });
         } catch (error) {
             if (!gone && asked === generation) {
                 clearCheck();
                 if (preflight?.state === 'empty') preflight = null;
-                sayCheck({ text: `Not confirmed: ${error?.message || error}`, tone: 'danger' });
+                sayCheck({ text: fmt('Not confirmed: {error}', { error: error?.message || error }), tone: 'danger' });
             }
         } finally {
             busy = false;
@@ -1016,7 +1018,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
                 && (answer.ok !== true || (answer.state === 'succeeded' && typeof answer.answer === 'string' && answer.answer.trim()))
                 ? answer : { ok: false, message: 'No confirmed answer for this engine and the selected agent. Run a test session again.' };
         } catch (error) {
-            if (current()) asked.outcome = { ok: false, message: `Not confirmed: ${errorWords(error).text}` };
+            if (current()) asked.outcome = { ok: false, message: fmt('Not confirmed: {error}', { error: failureValue(error) }) };
         } finally {
             busy = false;
             if (!gone) { setButtonBusy(button, false); paint(); }
@@ -1035,7 +1037,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
             const outcome = await setEngineTrusted(name, label, proven, { read, expected: checkedRow, enable: adding,
                 stillShown: () => !gone && proof() === key && mayConnect(check, approved(), answered()) });
             if (gone) return;
-            if (landed(outcome) && adding) { left(`Added ${label}.`, name, outcome.message || ''); return; }
+            if (landed(outcome) && adding) { left(fmt('Added {name}.', { name: label }), name, outcome.message || ''); return; }
             if (landed(outcome) || ['unknown', 'changed_elsewhere'].includes(outcome.state)) {
                 await reload();
                 if (!gone) say(engineSaveWords(outcome, 'Trust saved'));
@@ -1064,7 +1066,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
             say({ text: `${tunnel} Disconnect sends no stop request to the remote engine or its sessions. `
                 + 'Check the work card for the last known session status.', tone: unconfirmed ? 'danger' : 'muted' });
         } catch (error) {
-            if (!gone && asked === generation) say({ text: `Not confirmed: ${error?.message || error}`, tone: 'danger' });
+            if (!gone && asked === generation) say({ text: fmt('Not confirmed: {error}', { error: error?.message || error }), tone: 'danger' });
         } finally {
             busy = false;
             if (!gone) { setButtonBusy(find('[data-engine-disconnect]'), false); paint(); }
@@ -1097,7 +1099,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
     async function remove(button) {
         const label = labelOf();
         const owed = owedStopsLine(status ? status.owed_stops : undefined);
-        const yes = await ask({ title: `Remove ${label}?`, confirmLabel: 'Remove', danger: true,
+        const yes = await ask({ title: fmt('Remove {name}?', { name: label }), confirmLabel: 'Remove', danger: true,
             body: 'This computer\'s tunnel to it closes. Sessions already running there continue, and a room, an agent or a '
                 + 'model that names it is refused until you choose again.'
                 + (owed ? ` ${owed}; removing it leaves those stops undelivered until it is saved again.` : '') });
@@ -1108,7 +1110,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
             return null;
         }, label);
         if (gone) return;
-        if (landed(outcome)) { left(`Removed ${label}.`, '', outcome.message || ''); return; }
+        if (landed(outcome)) { left(fmt('Removed {name}.', { name: label }), '', outcome.message || ''); return; }
         setButtonBusy(find('[data-editor-remove]'), false);
         if (outcome.state === 'changed_elsewhere') await reload();
         say(engineSaveWords(outcome));
@@ -1119,7 +1121,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
     // code and context) and offers the read-only Check again; nothing is read or installed again on its own.
     async function readPreflight() {
         try { return await api.engineConnectionPreflight(name); } catch (error) {
-            return { ok: false, code: 'request_failed', message: `Not confirmed: ${error?.message || error}` };
+            return { ok: false, code: 'request_failed', message: fmt('Not confirmed: {error}', { error: error?.message || error }) };
         }
     }
     function keepInstallRead(next, notRunning = false) {
@@ -1139,11 +1141,11 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         busy = true;
         paint();
         setButtonBusy(button, true);
-        setResult(find('[data-install-result]'), { text: `Installing Claudexor on ${labelOf()}…`, tone: 'muted' });
+        setResult(find('[data-install-result]'), { text: fmt('Installing Claudexor on {name}…', { name: labelOf() }), tone: 'muted' });
         let answer;
         try { answer = await api.engineConnectionInstall(name, digest); } catch (error) {
             // The request's own answer was lost: whether it installed is unknown, never a known failure.
-            answer = { ok: false, code: 'install_outcome_unknown', message: `This computer lost the answer: ${error?.message || error}` };
+            answer = { ok: false, code: 'install_outcome_unknown', message: fmt('This computer lost the answer: {error}', { error: error?.message || error }) };
         }
         if (gone) return;
         if (asked !== generation) { busy = false; setButtonBusy(button, false); paint(); return; }
@@ -1196,7 +1198,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         const shown = keepInstallRead(next);
         paint();
         if (!shown) setResult(find('[data-install-result]') || find('[data-editor-result]'), {
-            text: `This read did not complete (${String(next?.message || next?.code || 'no answer')}); what was known of the last install stays as shown.`, tone: 'warn',
+            text: fmt('This read did not complete ({reason}); what was known of the last install stays as shown.', { reason: next?.message || next?.code || { own: 'no answer' } }), tone: 'warn',
         });
     }
 
@@ -1250,12 +1252,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
     };
     // Shown again (a return, a reconnect): the read follows, and typed fields stay as typed.
     const onShown = (event) => { if (!working() && event.detail?.path === path) void reload({ keep: true }); };
-    const onLanguageChanged = () => {
-        if (gone) return;
-        const row = stored();
-        paintConnectionCopy(row, row && trustChanged(row));
-        silent.paint();  // its title and price are composed with the computers' names: fmt says them again
-    };
+    const onLanguageChanged = () => { if (!gone) paint(); };  // what names a computer or an account is composed: said again
     container.addEventListener('click', onClick);
     container.addEventListener('change', onChange);
     container.addEventListener('input', onInput);

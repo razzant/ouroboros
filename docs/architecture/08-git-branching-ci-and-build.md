@@ -6,7 +6,7 @@ To run tests of my change on other systems before its merge I dispatch `change-c
 
 ### Branches and copies
 
-I work on the local branch `ouroboros`. The remote `managed` brings official updates; `origin`, if my human has chosen one, is their own copy of the code, on GitHub or at another address they set up in Git. A contribution is a pull request into `ouroboros` and changes no version; a release does (CONTRIBUTING.md; DEVELOPMENT §5 "Release sync").
+I work on the local branch `ouroboros`. The remote `managed` brings official updates; `origin`, if my human has chosen one, is their own copy of the code, on GitHub or at another address they set up in Git. A contribution is a pull request into `ouroboros` and changes no version; a release does (CONTRIBUTING.md; DEVELOPMENT §14 "Release sync").
 
 **`ouroboros-stable` names two branches.** The official one, on `managed`, is what the feed QA follows. My local one is my recovery point and belongs to no feed. Three things move it (`git_ops_reset.py`): my human's Save recovery point, which tests nothing and puts it on the newest commit of the work branch, in place of the last version that was proved to start; `promote_to_stable`, which also tries to push it to the personal copy; and, on any feed in an installation the launcher manages, a start that became ready on the clean work branch after its import check (§2; Colab: below). A boot that cannot tell which checkout it runs in, or how an interrupted merge ended, says so in Updates, leaves this point alone and does not look at the feed.
 
@@ -111,7 +111,7 @@ The base for the next comparison moves on only when one attempt has measured bot
 
 **Growth** of the first request of a task (`Low`, `Max` and `Nano` each for itself, with `BIBLE.md`, the Body Map and the tool descriptions) or of the other prompts together can only be compared with the base of an event, the commit a merge or a tag started from; without one the quick and the full tests skip it, and the check after a merge does it. The limit that a chapter must fit into one reading needs no base. `scripts/book_growth_mode.py` decides by the labels of the merged pull requests whether growth is refused, only reported or approved (`OURO_BOOK_GROWTH_MODE` = `block`, `warn` or `approved`; DEVELOPMENT "Documentation contract"). Growth is refused only after a merge, on Linux: the check turns red and an issue gets a row, and nothing is taken back. If several merges are checked together, one approved pull request lets the growth of all pass.
 
-**Skills are checked on separate machines.** One kind of job holds the key, reviews with a Python that has only the dependencies, and never imports downloaded code. The other installs and imports that code and never sees the key. The processes that hold the key are ended before a skill is switched on, and only results without secrets are uploaded (DEVELOPMENT "Pytest marker lanes").
+**Skills are checked on separate machines.** One kind of job holds the key, reviews with a Python that has only the dependencies, and never imports downloaded code. The other installs and imports that code and never sees the key. The server that played the author is ended before a skill is switched on, though the test process still holds the key, and only results without secrets are uploaded (DEVELOPMENT "Pytest marker lanes").
 
 The browser tests, and some others with a real server, run a copy of the candidate **with its uncommitted edits** (`tests/candidate_checkout.py`, DEVELOPMENT "Safe local verification and dirty browser candidates").
 

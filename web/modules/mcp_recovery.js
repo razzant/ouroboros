@@ -343,15 +343,15 @@ export function fixHint(row, { envelope = null } = {}) {
     if (!row || typeof row !== 'object') return '';
     if (row.code === 'MCP_CONFIG_ERROR') return 'Its saved settings could not be loaded. Correct them here, Save, then press Test.';
     if (row.code === 'MCP_ID_AMBIGUOUS') {
-        return `${row.configured_count > 1 ? fmt('{n} configured servers use this ID', { n: row.configured_count })
-            : 'More than one configured server uses this ID'}, so none of them runs. ${TWINS_FIX}`;
+        return row.configured_count > 1 ? fmt(`{n} configured servers use this ID, so none of them runs. ${TWINS_FIX}`, { n: row.configured_count })
+            : `More than one configured server uses this ID, so none of them runs. ${TWINS_FIX}`;
     }
     if (envelope?.sdk_available === false) return 'MCP servers cannot run here, so this server can’t be checked now. The MCP servers list says why.';
     if (signInView(row)) return '';
     const problem = 'If its tools report a sign-in or access problem,';
     if (row.transport === 'stdio') {
-        return row.skill ? `The skill ${row.skill} runs this server and is set up on its card in Extensions › Skills. If the program also needs `
-            + 'its own sign-in or a permission of this computer, give it outside Ouroboros. Then retry what failed.'
+        return row.skill ? fmt('The skill {skill} runs this server and is set up on its card in Extensions › Skills. If the program also needs '
+            + 'its own sign-in or a permission of this computer, give it outside Ouroboros. Then retry what failed.', { skill: row.skill })
             : `${problem} check the program’s sign-in and command; arguments and environment are under More. Save, then press Test.`;
     }
     if (!['streamable_http', 'sse'].includes(row.transport)) return '';
@@ -377,7 +377,7 @@ export function twinsHtml(id, entries) {
     const raw = (text) => (text ? ` · <span data-i18n-skip>${escapeHtml(text)}</span>` : '');
     const rows = entries.map(({ entry, index, on, hidden }) => {
         const written = ['id', 'slug', 'name'].find((key) => String(entry[key] ?? '').trim());
-        return `<div class="ui-row settings-row" data-mcp-twin="${index}"><p class="ui-row-title">${escapeHtml(String(entry.name || written && entry[written] || 'MCP server'))}</p>
+        return `<div class="ui-row settings-row" data-mcp-twin="${index}"><p class="ui-row-title"${written ? ' data-i18n-authored' : ''}>${escapeHtml(String(entry.name || written && entry[written] || 'MCP server'))}</p>
             <p class="ui-row-meta"><span>${escapeHtml(fmt('Entry {n} of the saved list', { n: index + 1 }))}${raw(written ? `${written} "${entry[written]}"` : '')}`
             + ` · ${escapeHtml(VIA[entry.transport] || String(entry.transport || 'HTTP'))}${raw(entryReach(entry))} · ${on ? 'on' : 'off'}`
             + `${hidden ? ' · a saved key is hidden here' : ''}</span></p></div>`;

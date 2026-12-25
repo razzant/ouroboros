@@ -1,4 +1,5 @@
 import { apiFetch, openSignIn } from './api_client.js';
+import { fmt } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { pageOwnedByCore } from './ws.js';
 
@@ -102,8 +103,8 @@ function showSetupFrame(overlay) {
  * so a focused Try again keeps its focus.
  */
 function showReadinessFailure(overlay, detail, onRetry) {
-    const text = `Could not check whether Ouroboros is configured (${detail}). `
-        + 'Setup stays blocked until that check succeeds; it is checked again automatically.';
+    const text = fmt('Could not check whether Ouroboros is configured ({detail}). Setup stays blocked until that check succeeds; it is checked again automatically.',
+        { detail });
     const shown = overlay.querySelector('[data-onboarding-failure]');
     if (shown) {
         shown.querySelector('p').textContent = text;

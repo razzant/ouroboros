@@ -9,6 +9,7 @@ import { apiClient, apiFetch, cleanExtensionRoute, extensionRoutePrefix } from '
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { bridgeChunkBuffer, moduleBridgeScript, moduleResizeScript } from './widget_frame.js';
 import { boundedNumber, WIDGET_DISPOSE_ACK_TIMEOUT_MS, WIDGET_REQUEST_TIMEOUT_MS } from './widget_job.js';
+import { fmt } from './i18n.js';
 import { onThemeChange } from './theme_palette.js';
 import { openWidgetAssetLease, readWidgetAsset, revokeWidgetAssetLease, maintainWidgetAssetLease, reopenWidgetAssetLease } from './widget_assets.js';
 import { setWidgetCardFault } from './widget_card.js';
@@ -40,6 +41,7 @@ function createWidgetFrame(tab) {
     const iframe = document.createElement('iframe');
     iframe.className = 'widgets-frame';
     iframe.setAttribute('title', String(tab.title || tab.tab_id || tab.skill));
+    iframe.setAttribute('data-i18n-skip-attrs', '');  // a name, as the head shows it
     iframe.setAttribute('sandbox', WIDGET_FRAME_SANDBOX);
     iframe.setAttribute('allow', WIDGET_FRAME_ALLOW);
     iframe.setAttribute('allowfullscreen', '');
@@ -231,7 +233,7 @@ export async function mountModuleWidget(mount, tab, render, mountSignal = null, 
     }
     if (mountSignal?.aborted) { revokeWidgetAssetLease(lease); return; }
     if (resp && !resp.ok) {
-        mount.innerHTML = `<div class="skills-load-error">module load failed: ${escapeHtml(moduleSource || `HTTP ${resp.status}`)}</div>`;
+        mount.innerHTML = `<div class="skills-load-error">${escapeHtml(fmt('module load failed: {error}', { error: moduleSource || `HTTP ${resp.status}` }))}</div>`;
         return;
     }
     const expectedPrefix = extensionRoutePrefix(tab.skill);
@@ -556,10 +558,10 @@ function attachFrameBridge(iframe, mount, tab, {
             return;
         }
         if (msg.type === 'ouro-widget-error') {
-            const label = msg.kind === 'csp' ? 'Widget blocked by frame policy' : 'Widget script error';
-            const detail = faultText(msg.kind === 'csp' ? (msg.source || msg.message) : msg.message, 500);
-            if (inline) inline.fault(`${label}: ${detail || 'unknown'}`);
-            else setWidgetCardFault(mount.closest('[data-widget-key]'), `${label}: ${detail || 'unknown'}`);
+            const error = faultText(msg.kind === 'csp' ? (msg.source || msg.message) : msg.message, 500) || 'unknown';
+            const fault = fmt(msg.kind === 'csp' ? 'Widget blocked by frame policy: {error}' : 'Widget script error: {error}', { error });
+            if (inline) inline.fault(fault);
+            else setWidgetCardFault(mount.closest('[data-widget-key]'), fault);
             reportFault(msg);
             return;
         }

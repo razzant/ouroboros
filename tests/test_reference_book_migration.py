@@ -93,6 +93,12 @@ def _place(chapter) -> tuple[int, ...]:
     return _titled(chapter.headings[0].title) or _filed(chapter.source_path)
 
 
+def _keeps(title: str, base: str, book_id: str) -> bool:
+    """Whether a chapter still bears its base title. A handbook chapter's may go on after a comma or a colon: the Body
+    Map shows its title alone, so the title says what the chapter holds. Architecture's shows an opening for that."""
+    return title == base or book_id == "development" and title.startswith((f"{base}, ", f"{base}: "))
+
+
 def _git(*args: str) -> bytes | None:
     try:
         return subprocess.run(
@@ -150,14 +156,25 @@ def test_the_migration_commit_reconstructs_the_base_monolith_byte_for_byte(book_
     assert moved == old[recorded["preamble_bytes"]:]
 
 
+@pytest.mark.parametrize("title,base,book_id,kept", [
+    ("Rules by change class: tools, skills", "Rules by change class", "development", True),
+    ("Naming and boundaries, prompts", "Naming and boundaries", "development", True),
+    ("Naming and borders", "Naming and boundaries", "development", False),
+    ("Naming and boundaries of prompts", "Naming and boundaries", "development", False),
+    ("5. Supervisor Loop: queues", "5. Supervisor Loop", "architecture", False),
+])
+def test_a_handbook_title_may_say_more_but_never_another_name(title, base, book_id, kept):
+    assert _keeps(title, base, book_id) is kept
+
+
 @pytest.mark.parametrize("book_id", sorted(BOOK_ENTRYPOINTS))
 def test_every_base_section_is_still_exactly_one_chapter(book_id):
     """The structural half, unbounded in time: the base's `##` titles are the chapters' H1 titles, in order, one each.
     A base chapter N may keep its file and be followed by parts moved out of it, N.1, N.2 (Architecture's module
     directory), or be a run of parts that keep its name, `N.1 Title — …`, `N.2 Title — …` (Architecture's chapter 6).
     Parts are split off on separate branches, so one may land before a smaller number; only those of ``SETTLED_PARTS``
-    stand without a gap. A later edit to a chapter body cannot make this red, and a lost, merged or re-titled chapter
-    still can."""
+    stand without a gap. A later edit to a chapter body cannot make this red, nor words added to a handbook's title
+    (``_keeps``), and a lost, merged or re-titled chapter still can."""
     old = _git("show", f"{MIGRATION_BASE}:{BOOK_ENTRYPOINTS[book_id]}")
     if old is None:
         pytest.skip(f"base commit {MIGRATION_BASE} is unreachable in this checkout")
@@ -175,7 +192,7 @@ def test_every_base_section_is_still_exactly_one_chapter(book_id):
     places = [_place(chapter) for chapter in book.chapters]
     regrouped, i = [], 0
     for title in base_titles:
-        whole = i < len(chapter_titles) and chapter_titles[i] == title
+        whole = i < len(chapter_titles) and _keeps(chapter_titles[i], title, book_id)
         number, name = places[i] if whole else _titled(title), title.partition(" ")[2]
         i += whole
         parts = []

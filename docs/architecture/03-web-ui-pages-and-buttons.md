@@ -39,7 +39,7 @@ Works, questions and cards (§3.1)
   project_activity.js, work_status.js, status_mark.js — the marks and words for rooms, from the server's `rooms` and `works`
   room_work.js, project_read_state.js, chat_header.js, consciousness_status.js — the list of works under the header, what was read, Panic and Restart, the mark showing whether Consciousness (my unasked runs, §6) is on, and its panel ("shade")
   model_wait.js — what my human can do when a work waits for its model (§6)
-  delegated_activity.js, verification_presentation.js, task_activity_types.js — what an outside agent does (§6); failed checks, live and from history (`ToolVerificationFact`, §6.1)
+  delegated_activity.js, verification_presentation.js, task_activity_types.js — what an outside agent does (§6); failed checks, live and from history (`ToolVerificationFact`, §6.7)
   review_command.js — `/review`
   review_presentation.js, review_opinions.js, review_record_card.js, review_dom_patch.js, plan_record_presentation.js — reviews and plans on a card, to read only
   harness_presentation.js, executor_card_facts.js — the only place that gives outside coding agents ("harnesses") their names and marks; who carries out a work
@@ -68,7 +68,7 @@ First start (§2)
   onboarding_overlay.js — the sandbox of the setup frame, the one place that sets it
 Shared
   page_header.js, ui_interactions.js, scroll_fade.js, utils.js — headers and tabs, dialogs and menus, the fade at an edge, small helpers ("Navigation and shared UI contracts")
-  i18n.js, settings_language.js — translating the interface and nothing else: no messages, logs, code or names
+  i18n.js, i18n_keys.js, i18n_phrases.js, i18n_locale.js, settings_language.js — translating the interface and nothing else: no messages, logs, code or names
   layout.js, layers.js, host_telegram.js, keyboard_viewport.js, drawer_drag.js — wide or narrow; what lies over a page and how Escape, Back or a close control dismisses it; Telegram's header, Back button and safe areas; a room above the on-screen keyboard; the drawer that follows a finger
   shell_motion.js, motion.js, room_retire.js, page_places.js — the motion between places; when a motion has ended and whether my human asked for less; a room that was left, kept whole but inactive; the scroll positions of what is hidden
   page_icons.js, fluent_glyphs.js, segment_fill.js, ui_hint.js, toast.js — icons as SVG on a field of 20×20 and their paths from the Iconify `fluent` set; the fill that slides to the chosen option of a row; floating hints; short notices
@@ -81,7 +81,7 @@ The page needs no build step, and it is the same in the app, a browser and Docke
 
 All rooms share one WebSocket; durable facts are read over HTTP (§4). Where a message belongs, how a work ended, whether it still lives and what a press achieved, the page learns from the server; its own text, timers and lists prove nothing. A page can outlive the server it came from, so `utils.loadVersion` reads the version from `/api/health` at the start and at each opening of the socket.
 
-**The language.** The interface is written in English, and `i18n.js` translates it on display from this installation's `state/i18n/<tag>.json`; a phrase without a translation stays English. For English, `en.json` there holds only my human's own wordings. `ouroboros/i18n_memory.py` keeps these files and `ouroboros/ui_translation.py` makes the translations (§10 invariant 29).
+**The language.** The interface is written in English, and `i18n.js` translates it on display from this installation's `state/i18n/<tag>.json`; a phrase without a translation stays English. For English, `en.json` there holds only my human's own wordings. `ouroboros/i18n_memory.py` keeps these files and `ouroboros/ui_translation.py` makes the translations (§10 invariant 29). A phrase is looked up without the names, amounts and times in it: a number is a slot, and a phrase that the page filled with `fmt` is known by its template (DEVELOPMENT "Words and values"). Dictionaries made before that also held such names and amounts; `ouroboros/i18n_cleanup.py` takes them out once.
 
 **Links that leave the page.** `i18n.js` looks up the label of an external link in two forms, the current one and the older one that ended in a typed `↗`, also inside a sentence with numbered placeholders. My human's own wording wins over an imported one, and an imported one over a generated one; at a tie the current label wins. The arrow that the page draws replaces a typed arrow at the edge of a label, never one inside the words. No other text is looked up under a second form.
 
@@ -229,6 +229,8 @@ Some things only my human can choose, because the choice accepts a loss: the sav
 **Evolution** has Pause, Run review, which starts my deep self-review, and Start campaign with a dialog for the objective. Start is disabled while Access is Light and while the page has no current answer about the state. During a campaign the same dialog only gives the running campaign a new objective. A cycle that paused at a spending limit carries the mark Budget until my human resumes it in Activity. The same mark is also shown when the total budget is used up and no new cycle begins; in that case the campaign goes on by itself once the limit allows it. `evolution_history.py` provides the saved history of my versions.
 
 **Schedules that watch.** A row under Activity → Scheduled shows the condition, the interval, how many tasks the watch may start, how many it has triggered (several matches found by one check make one task) and when it checked (`activity_watch.js`, times by `activity_clock.js`). The details add the tool and the field it watches and, for a watch over time windows, how many windows it may use. Of what a watch reads, the server gives out only `trigger` and `watch_status`, never the arguments of the read or the values it found. After a failed check `watch_status` can hold a `detail` that says which field was wrong; the page does not show it, but I can read it. Next and due times are shown only for an active watch that has been checked since the server started; after a failed check the page shows when it will be tried again and calls the time of the next task the last known one. After an edit of a watch, its next and due times also need a fresh check. A watch that has ended, or has reached its limit of tasks or of windows, moves to the history, and the page offers no button to switch it on again. My human can ask me to raise its limit of tasks or to set it again; when its windows are used up, only a new watch helps.
+
+**Dashboard › Costs** names the groups whose spending the limits cannot count, or only under a condition (`pricing.spend_coverage`). It checks the models of the rules and of plugin tools even if nothing uses them, and a chat's own model only if a tariff or its replies price it. A name there does not say that money was spent.
 
 #### Updates
 

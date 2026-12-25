@@ -515,7 +515,7 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
             plan && tx(plan.pay, membership ? 'model.pay.membership' : 'model.pay.payg')].filter(Boolean).join(' · ')
             : windowSpent ? tx('Kimi Code membership key') : !observesAccess ? tx('Configured API access')
                 : row.credential_profile_id ? fmt('Account: {id}', { id: row.credential_profile_id }) : tx('Auto rotation');
-        sayAt('[data-wait-model]', fmt('{model} · {access}', { model: route.model || row.model || tx('Model'), access }));
+        sayAt('[data-wait-model]', fmt('{model} · {access}', { model: route.model || row.model || { own: 'Model' }, access }));
         const own = node.querySelector('[data-wait-words]'), said = String(row.refusal_words || '');  // the provider's sentence, its links live
         if (own.dataset.said !== said) { Object.assign(own, { innerHTML: linkify(said), hidden: !said }); own.dataset.said = said; changed = true; }
         const reset = row.reset_at ? new Date(row.reset_at) : null;

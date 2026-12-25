@@ -14,7 +14,7 @@ import { clock } from '../modules/work_status.js';
 import { ElementStub, PREVIEW_SCOPE, installDom, restoreDom, walkCard } from './chat_dom_fixture.js';
 import { socketListeners } from './helpers/socket_listeners.js';
 import { projection, room as serverRoom, SERVER_CASES, SERVER_NAMING_REFUSALS, work as fixtureWork } from './work_fixture.js';
-import { CODE_PREFIX, applyPayload, flushMisses, pendingMisses, setMissTransport } from '../modules/i18n.js';
+import { CODE_PREFIX, applyPayload, flushMisses, pendingMisses, setMissTransport, tx } from '../modules/i18n.js';
 import { TASK_CAUSE_PHRASES } from '../modules/task_reason_words.js';
 import { taskReasonDetail } from '../modules/log_events.js';
 
@@ -251,6 +251,25 @@ test('a naming refusal shows the server\'s one sentence and leaves the card and 
             } finally { restore(); f.close(); flushMisses(); applyPayload({ language: '', english: true, revision: 0, entries: {} }); }
         }
     }
+});
+
+test('a conversion\'s notices ask for their words, never for the project\'s name or the server\'s reason', async () => {
+    setMissTransport(() => Promise.resolve(null));
+    applyPayload({ language: 'ru', english: false, revision: 1, entries: {} });
+    const replies = [{ ok: false, status: 500, json: async () => ({ error: 'Quill 7 holds the lock' }) },
+        { ok: true, status: 200, json: async () => ({ project: { id: 'quill-7', name: 'Quill 3', chat_id: 77 }, binding: { project_id: 'quill-7' } }) }];
+    const f = fixture({ conversion: async () => replies.shift() });
+    const restore = quietToasts();
+    try {
+        f.narrate('w-1', 'Reading the harbor map.');
+        for (let press = 0; press < 2; press += 1) { clickControl(f.card('w-1').querySelector('[data-turn-into-project]')); await settle(); }
+        const said = [];
+        const walk = (node) => { for (const child of node.children || []) { if (/^toast-words/.test(child.className)) said.push(child.textContent); walk(child); } };
+        walk(document.body);
+        assert.deepEqual(said.filter((words) => /Quill/.test(words)), ['Project conversion not confirmed: Quill 7 holds the lock', 'Project created: Quill 3']);
+        said.forEach((words) => tx(words));  // the overlay's own question about a toast
+        assert.deepEqual(pendingMisses().filter((key) => /quill|^project c/i.test(key)), ['Project conversion not confirmed: {reason}', 'Project created: {name}']);
+    } finally { restore(); f.close(); flushMisses(); applyPayload({ language: '', english: true, revision: 0, entries: {} }); }
 });
 
 test('R2: a projected finalizing outcome never inherits a running row’s axes', () => {

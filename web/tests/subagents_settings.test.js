@@ -35,6 +35,7 @@ import {
 } from '../modules/subagent_status_primitives.js';
 import { revealNewRow } from '../modules/ui_helpers.js';
 import { createAgentModelCatalog } from '../modules/agent_model_catalog.js';
+import { overlaid } from './helpers/overlay_page.js';
 import { accessEditorDom, apiRow, sessionRow, setting } from './helpers/subagents_editor.js';
 
 const CONTRACT_FIXTURE = JSON.parse(fs.readFileSync(
@@ -71,6 +72,13 @@ test('canonical parser accepts object or JSON and refuses unknown saved fields',
     const unknown = parseAvailableSubagentsSetting({ ...setting(), surprise: true });
     assert.equal(unknown.setting, null);
     assert.match(unknown.error, /unknown field: surprise/);
+    // A damaged value shows a piece of itself, a field or a stable ID of the owner's: the sentence is asked for, never those.
+    const damaged = ['{"note": Alice}', { ...setting(), alice: 1 }, setting([{ ...apiRow(), alice: 1 }]), setting([apiRow({ route: { ...apiRow().route, alice: 1 } })]),
+        setting([apiRow({ subagent_id: 'alice' }), apiRow({ subagent_id: 'alice' })])];
+    const { page, asked } = overlaid(() => damaged.map((saved) => `<p>${parseAvailableSubagentsSetting(saved).error}</p>`).join(''));
+    assert.match(page.textContent, /saved value is not valid JSON: .+saved value is invalid: Subagent 2 repeats stable ID “alice”\.$/);
+    assert.deepEqual(asked.filter((key) => /alice/i.test(key)), []);
+    for (const key of ['saved value is not valid JSON: {error}', 'row {n} has unknown field: {field}', 'Subagent {n1} repeats stable ID “{quoted2}”.']) assert.ok(asked.includes(key), key);
 
     const rowUnknown = parseAvailableSubagentsSetting(setting([{ ...apiRow(), role: 'scout' }]));
     assert.equal(rowUnknown.setting, null);
@@ -589,19 +597,19 @@ test('last actual execution uses the one typed receipt and only its exact actor 
         },
     };
     const matching = availableSubagentRowMarkup(sessionRow(), state);
-    assert.match(matching, /<dt>Last task run<\/dt><dd>Settings not reported · codex session/);
+    assert.match(matching, /<dt>Last task run<\/dt><dd data-i18n-authored>Settings not reported · codex session/);
     assert.match(matching, /GPT-5\.6 Sol High/);
     assert.match(matching, /account lagoon/);
 
     const other = availableSubagentRowMarkup(sessionRow({ subagent_id: 'other' }), state);
-    assert.match(other, /<div hidden data-subagent-last-task><dt>Last task run<\/dt><dd><\/dd>/);
+    assert.match(other, /<div hidden data-subagent-last-task><dt>Last task run<\/dt><dd data-i18n-authored><\/dd>/);
 
     state.snapshot.subagent_last_delegation.applied_model = '';
     state.snapshot.subagent_last_delegation.applied_profile = '';
     const oldReceipt = availableSubagentRowMarkup(sessionRow(), state);
-    assert.match(oldReceipt, /<dd>Settings not reported · codex session · model not disclosed/);
-    assert.doesNotMatch(oldReceipt, /Last task run<\/dt><dd>[^<]*gpt-5\.6-sol-high/);
-    assert.doesNotMatch(oldReceipt, /Last task run<\/dt><dd>[^<]*account lagoon/);
+    assert.match(oldReceipt, /<dd data-i18n-authored>Settings not reported · codex session · model not disclosed/);
+    assert.doesNotMatch(oldReceipt, /Last task run<\/dt><dd[^>]*>[^<]*gpt-5\.6-sol-high/);
+    assert.doesNotMatch(oldReceipt, /Last task run<\/dt><dd[^>]*>[^<]*account lagoon/);
 });
 
 test('preview replaces only a clean generated baseline', () => {
@@ -980,7 +988,7 @@ test('session access uses a named native select with a readable capability expla
     assert.match(rowTaskRun({ ...row, access: 'workspace_write' }, history), /^Earlier settings · codex session/);
     const both = availableSubagentRowMarkup(row, history);
     assert.match(both, /data-subagent-field="access"/);
-    assert.match(both, /data-subagent-last-task><dt>Last task run<\/dt><dd>codex session · observed/);
+    assert.match(both, /data-subagent-last-task><dt>Last task run<\/dt><dd data-i18n-authored>codex session · observed/);
 });
 
 test('access edit saves and clones the lower choice, resets for API and restores full', () => {
@@ -1115,7 +1123,7 @@ test('the roster picker offers only credentialed providers and keeps a saved key
     assert.match(html, /data-subagent-field="model"[^>]*value="gpt-x"/);
     // The chip names the provider, and the exact stored id is a Details fact, never a standing caption.
     assert.match(html, />API · OpenAI<\/span>/);
-    assert.match(html, /<div data-subagent-stored><dt>Stored as<\/dt><dd>openai::gpt-x<\/dd>/);
+    assert.match(html, /<div data-subagent-stored><dt>Stored as<\/dt><dd data-i18n-authored>openai::gpt-x<\/dd>/);
     assert.match(html, /title="OpenAI API model · availability is checked when a child starts"/);
 
     // A saved provider whose key is gone stays selectable and says why.
@@ -1137,7 +1145,7 @@ test('the roster row status and meta name the source, never a bare channel', () 
     const subscription = apiRow({ route: { kind: ROUTE_KIND_API_MODEL, target_id: 'claudexor::codex-models=gpt' } });
     assert.match(rowStatus(subscription, base).text, /Subscription model/);
     assert.match(availableSubagentRowMarkup(subscription, base, 0),
-        /<dt>Stored as<\/dt><dd>claudexor::codex-models=gpt<\/dd>/);
+        /<dt>Stored as<\/dt><dd data-i18n-authored>claudexor::codex-models=gpt<\/dd>/);
     // A session already spells harness and model in its own controls.
     assert.deepEqual(rowMeta(sessionRow(), base, []), { text: '', tone: '' });
     // An error and the fresh-row invitation still outrank the disclosure.

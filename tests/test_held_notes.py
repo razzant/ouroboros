@@ -1246,11 +1246,11 @@ def test_a_cold_return_replays_the_body_map_parts_it_sent_beside_whole_heads_and
         assert reader not in block and updated["reader"] in block
         assert "`docs/development/<name>.md`:\nchange: Rework" in block  # the current parts, still short
         current_map = read_actor_source_bytes(core.section_root, core.section_task_id, updated["source_ref"]).decode()
-        assert current_map.startswith("## Body map\n") and "- Rework: `docs/development/change.md`" in current_map
+        assert current_map.startswith("## Body map\n") and "`docs/development/<name>.md`:\nchange: Rework" in current_map
         assert ("Mechanism 611: its facts" in current_map) is (mismatch == "changed_chapter")
         tool_registry = ToolRegistry(repo_dir=world[0].repo_dir, drive_root=world[0].drive_root)
         tool_registry._ctx.task_id = TASK["id"]
-        assert "- Rework: `docs/development/change.md`" in tool_registry.execute(
+        assert "\tchange: Rework" in tool_registry.execute(  # behind the reader's line number
             "read_file", {"root": "artifact_store", "path": updated["source_ref"]["path"]})
         assert read_actor_source_bytes(core.section_root, core.section_task_id, original["source_ref"]).decode() == source
     else:
