@@ -1280,11 +1280,17 @@ def test_a_session_start_failure_keeps_the_rows_configured_effort_as_identity(tm
     facts = session_request_facts(start, selected_subagent_id="worker", task_id="task", route="codex",
                                   processing={"requested": ""}, row_effort="")
     assert custody.emit(tmp_path, custody.START_FAILED, {
-        **facts, "invocation_id": "failed-attempt", "definite": True, "reason": "start_refused"})
-    assert subagent_last_delegation(tmp_path)["identity"]["effort"] == ""
-    # A recovery fact without the row's pin keeps the level it always recorded.
+        **facts, "invocation_id": "failed-attempt", "definite": False, "reason": "daemon_unreachable"})
+    unknown = subagent_last_delegation(tmp_path)
+    assert unknown["outcome"] == "unknown" and unknown["identity"]["effort"] == ""
+    # A later pass that closes the same start knows only the level its leaf was given: the pin on record stays.
     legacy = session_request_facts(start, selected_subagent_id="worker", task_id="task", route="codex",
                                    processing={"requested": ""})
+    assert custody.emit(tmp_path, custody.START_FAILED, {
+        **legacy, "invocation_id": "failed-attempt", "definite": True, "reason": "start_refused"})
+    closed = subagent_last_delegation(tmp_path)
+    assert closed["outcome"] == "not_started" and closed["identity"] == unknown["identity"]
+    # Another start's recovery fact without the row's pin keeps the level it always recorded.
     assert custody.emit(tmp_path, custody.START_FAILED, {
         **legacy, "invocation_id": "legacy-attempt", "definite": True, "reason": "start_refused"})
     assert subagent_last_delegation(tmp_path)["identity"]["effort"] == "high"

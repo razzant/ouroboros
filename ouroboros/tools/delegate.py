@@ -16,7 +16,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 
 from ouroboros.owner_pause import run_operation, OwnerPauseRefused
-from ouroboros.delegate_resume import BUSY as START_BUSY, UNREADABLE as START_UNREADABLE, checked_start, close_sent_refusal, close_unsent_start, StartHeld
+from ouroboros.delegate_resume import BUSY as START_BUSY, UNREADABLE as START_UNREADABLE, checked_start, close_sent_refusal, close_unsent_start, StartHeld, unsent_proof
 
 import datetime as _dt
 import functools
@@ -836,8 +836,8 @@ def _retire_orphaned_registration(ctx: ToolContext, gateway: Any, project_id: st
     continuation rejected pre-admission settles separately via
     ``settle_pre_admission_continuation_rejection``, retaining snapshots and owing any owned
     registration rather than treating sent as unsent). Any other answer to an entered POST (a 4xx
-    too), a transport error or a 2xx handle with no run id means the POST's fate is unknown, and
-    a run may well be live against this very registration. An unverified outcome is never
+    too), a failure once it connected or a 2xx handle with no run id means the POST's fate is unknown,
+    and a run may well be live against this very registration. An unverified outcome is never
     grounds for destroying state — the durable row names the id either way, which is what
     the old code lacked. The caller supplies the verdict, so every failing start reaches
     this one path instead of one branch retiring and its twin abandoning.
@@ -899,11 +899,12 @@ def _settle_failed_start(ctx: ToolContext, gateway: Any, exc: BaseException, *, 
                          engine: Optional[dict] = None, idempotency_key: str = "",
                          drive: Any = None, authority: Any = None, inputs: Any = None, beside: Any = None,
                          preworker_credit_refusal: bool = False) -> ToolResult:
-    """The settlement every start that fails between its route check and its POST reaches once: an entered POST its
-    engine may have accepted (not ``remote_deadline.start_proven_unrun``) checks for an accepted run first
-    (``accepted_refused_start``); a fresh ordinary continuation rejected pre-admission by a verified producer after
+    """The settlement every start that fails between its route check and its POST reaches once: an entered POST no
+    staging gateway or start claim settles itself checks for an accepted run first (``accepted_refused_start``); a
+    fresh ordinary continuation rejected pre-admission by a verified producer after
     same-store ``not_found`` settles durably as a sent pre-admission refusal (never ``START_UNSENT``, retaining
-    snapshots and owing owned registrations); otherwise only a fresh start that never entered its POST closes as unsent
+    snapshots and owing owned registrations); otherwise only a fresh start that never left closes as unsent (it never
+    entered its POST, or the POST's connection was never made: ``remote_deadline.start_proven_unrun``)
     and a remote one its engine refused before accepting anything as sent (``close_sent_refusal``), before retirement (a
     Resume decision keeps it lookup-only and unknown), while any other entered POST stays pending/unknown (#1241): a
     request row is not a POST, and a binding custody holds of it that nothing ties to this POST is named apart
@@ -913,11 +914,10 @@ def _settle_failed_start(ctx: ToolContext, gateway: Any, exc: BaseException, *, 
     from ouroboros.remote_deadline import start_proven_unrun
 
     read_info: Dict[str, Any] = {}  # what the accepted-start read saw (``read_out``): a lookup, a binding elsewhere
-    claim_fate = getattr(exc, "engine_claim", "")
-    remote_definite = start_attempted and start_proven_unrun(exc, recovering=recovering,
-                                                             staged=getattr(gateway, "stages_workspace", False))
+    claim_fate, staged = getattr(exc, "engine_claim", ""), getattr(gateway, "stages_workspace", False)
+    unrun = start_attempted and start_proven_unrun(exc, recovering=recovering, staged=staged)
     lookup_error = getattr(exc, "claim_create_error", exc)
-    if (start_attempted and isinstance(lookup_error, ClaudexorUnavailable) and not remote_definite
+    if (start_attempted and isinstance(lookup_error, ClaudexorUnavailable) and not (unrun and (staged or claim_fate))
             and drive is not None and inputs is not None and (accepted := accepted_refused_start(
                 drive, gateway, invocation_id, lookup_error, request_body, inputs.selected,
                 _start_lineage(request_body, invocation_id, authority, inputs, recovering), beside,
@@ -938,18 +938,19 @@ def _settle_failed_start(ctx: ToolContext, gateway: Any, exc: BaseException, *, 
             return _fail("delegate_start", code, str(exc), executor="blocked",
                          reset_at=getattr(exc, "reset_at", ""), **settled)
     claim_closed = claim_fate in ("refused", "unsent")
-    definite = claim_closed or not start_attempted or remote_definite  # sent != unsent; a replay retains the earlier fate
-    sent = bool(remote_definite) and not claim_fate and getattr(exc, "unsent", None) is not True
+    definite = claim_closed or not start_attempted or unrun  # sent != unsent; a replay retains the earlier fate
+    sent = bool(unrun) and not claim_fate and getattr(exc, "unsent", None) is not True
+    proof = unsent_proof(exc) if unrun else {}
     if definite and requested and not claim_closed:  # its claim's receipt already closed it
         drive_root, member = custody.custody_root(ctx), str(ctx.task_id)
         definite = (close_sent_refusal(drive_root, member, invocation_id, code, history_facts) if sent
-                    else close_unsent_start(drive_root, member, invocation_id, code))
+                    else close_unsent_start(drive_root, member, invocation_id, code, proof))
     if preworker_credit_refusal and not definite:
         return _held_start(code, invocation_id, beside)  # no cleanup until the unsent closure lands
     try:
         cleanup = ({} if claim_closed else _retire_orphaned_registration(
             ctx, gateway, owned_project_id, project_persistent=project_persistent,
-            history_facts={**(history_facts or {}), **({"start_sent": True} if sent else {})},
+            history_facts={**(history_facts or {}), **({"start_sent": True} if sent else {}), **(proof if definite else {})},
             definite_refusal=definite, reason=code, resolution=registration_resolution,
             invocation_id="" if sent and definite and not owned_project_id else invocation_id,
             snapshot_id=("" if recovering else snapshot_id)))

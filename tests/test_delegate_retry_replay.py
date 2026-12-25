@@ -60,7 +60,7 @@ class _Engine:
             self.keys.append(request.headers.get("Idempotency-Key"))
             self.bodies.append(json.loads(request.read()))
             if len(self.keys) <= self.lose:
-                raise httpx.ConnectError("the reply was lost after the POST")
+                raise httpx.ReadTimeout("the reply was lost after the POST")
             return httpx.Response(200, json={"runId": f"run-{len(self.keys)}"})
 
         def connect(*_a, **_k):

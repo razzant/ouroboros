@@ -1105,7 +1105,7 @@ def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False,
                                                settled_holders, still_pending)
         from ouroboros.delegate_custody import (CANCEL_HANDOFF, CLOSED_ABSENT, OUTPUT_SPILLED, PROJECT_RETIRED, SETTLED, STARTED,
                                                 START_FAILED, START_REQUESTED, START_RISK_ACCEPTED, START_STATE_OBSERVED,
-                                                TERMINAL_STATES)
+                                                START_UNSENT, TERMINAL_STATES)
         from ouroboros.delegate_engine_claims import admits as claim_admits
         from ouroboros.delegate_pending import pending_invocations, remote_phase_admits
         from ouroboros.execution_domain import registration_engine
@@ -1133,6 +1133,11 @@ def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False,
                             from ouroboros.delegate_continuation import can_settle_pre_admission_rejection
 
                             if not can_settle_pre_admission_rejection(txn, event, verified=pre_admission_binding):
+                                return False
+                        if event["type"] in (START_FAILED, START_UNSENT):
+                            from ouroboros.delegate_unsent_start import unsent_admits
+
+                            if not unsent_admits(txn, event):
                                 return False
                         event = {**event, "custody_ordinal": int(txn.meta(inv.ORDINAL) or 0) + 1}
                         loaded = _loaded(txn, event)

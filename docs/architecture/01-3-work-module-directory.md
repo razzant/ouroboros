@@ -233,6 +233,7 @@ ouroboros/delegate_start_claims.py — saves a delegated start (`START_REQUESTED
 ouroboros/delegate_engine_claims.py — reserves a delegated start at the engine; after a lost reply asks what became of the claim and does not send again
 ouroboros/delegate_invocation.py — reads one saved start of a delegated run: who made it, its body, runs and decisions; names gaps (`legacy_gap`)
 ouroboros/delegate_pending.py — keeps a delegated start that got no answer and repeats it byte for byte to the same engine store (`retry_of`)
+ouroboros/delegate_unsent_start.py — closes a local start that never connected, including from its ended sender's saved receipt (§6.9)
 ouroboros/delegate_accepted.py — asks the engine whether a start with a lost reply was accepted and binds the run it finds
 ouroboros/delegate_resume.py — lets a Resume pass a delegated start with a lost reply when it accepted the risk for exactly this start
 ouroboros/delegate_bootstrap_identity.py — records the first delegated start of a work order, for a restart to find (`state/delegate_bootstrap/`)

@@ -292,9 +292,9 @@ def reconcile_orphaned_runs(
     it is re-asked immediately before each replay, so a stop that lands mid-pass defers
     the rest. ``None`` (the release and Restart surfaces) never replays: the rows stay
     durable and are reported ``invocation_retained`` unless recovered without replay.
-    ``observe_pending`` admits recovery before any replay, rechecked per row: an orphan's legacy
-    start is looked up, its claim-mode start may be decided, and a live, reserved, paused or protected
-    owner's start is only observed (``_observe_pending_invocation``). ``None`` admits neither lookup
+    ``observe_pending`` admits recovery before any replay, rechecked per row: an orphan's legacy start
+    is looked up or closed as never sent, its claim-mode start may be decided, and a live, reserved, paused
+    or protected owner's start is only observed (``_observe_pending_invocation``). ``None`` admits neither lookup
     nor claim settlement; attach-only recovery can admit them without replay. The periodic sweep derives
     both predicates from one not-stopping check.
     """
@@ -765,7 +765,8 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
     a found command, or a retained turn's run, is bound once and reconciled like any open run,
     with nothing re-sent; accepted work custody cannot bind now, an answer from a store this start
     is not for, or a typed refusal to read it keeps it pending with no replay (``NO_REPLAY``).
-    Otherwise, only with ``may_replay``, the stored canonical body is
+    Nothing found, a start its ended sender was told never connected is closed by that answer
+    (``delegate_unsent_start``). Otherwise, only with ``may_replay``, the stored canonical body is
     re-POSTed under the invocation's own wire key: the engine returns the ORIGINAL handle when
     the first POST was accepted, and starts fresh only when the daemon truly never saw it. Keys
     live per engine store, so the re-POST goes only to the store the start was submitted to
@@ -826,6 +827,10 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
         return _custody()._reconcile_one(drive_root, gateway, held, deliberate_terminal=deliberate_terminal)
     if looked["reason"] in NO_REPLAY:
         return looked
+    from ouroboros.delegate_unsent_start import settle_answered_start
+
+    if (closed := settle_answered_start(drive_root, gateway, record, looked)) is not None:
+        return closed
     if record.get("resume_decisions") or "creditApproval" in body:
         return {**looked, "task_id": task_id, "invocation_id": invocation_id,
                 "action": "invocation_retained", "reason": LOOKUP_ONLY}
