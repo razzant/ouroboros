@@ -444,8 +444,15 @@ def test_local_only_install_keeps_light_and_fallback_on_the_local_main_route():
     saved_shipped = dict(local_only, OUROBOROS_MODEL_LIGHT=SETTINGS_DEFAULTS["OUROBOROS_MODEL_LIGHT"])
     assert _loaded(saved_shipped)["OUROBOROS_MODEL_LIGHT"] == SETTINGS_DEFAULTS["OUROBOROS_MODEL_LIGHT"]
 
-    remote = dict(local_only, OPENROUTER_API_KEY="sk-or-test")
-    assert provider_slot_proposals(remote)["OUROBOROS_MODEL_LIGHT"] == SETTINGS_DEFAULTS["OUROBOROS_MODEL_LIGHT"]
+    # A person on a subscription, without a key, ticks Local on Main: its text still names the subscription, which is no
+    # access for Light. Names of works and memory drafts went to OpenRouter without a key and were silently not done.
+    subscribed = dict(local_only, OUROBOROS_MODEL="claudexor::codex=gpt-5.6-sol")
+    out = _loaded(subscribed)
+    assert (out["OUROBOROS_MODEL_LIGHT"], out["OUROBOROS_MODEL_FALLBACKS"]) == ("", "")
+
+    for row in (local_only, subscribed):
+        remote = dict(row, OPENROUTER_API_KEY="sk-or-test")
+        assert provider_slot_proposals(remote)["OUROBOROS_MODEL_LIGHT"] == SETTINGS_DEFAULTS["OUROBOROS_MODEL_LIGHT"]
 
     local_heavy = dict(
         local_only,

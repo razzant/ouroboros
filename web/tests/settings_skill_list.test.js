@@ -9,6 +9,8 @@ import { getContributions } from '../modules/contributions.js';
 import '../modules/settings_extension_forms.js';
 import { searchEntries, searchSettings } from '../modules/settings_home.js';
 import { settingsPageFor } from '../modules/settings_pages.js';
+import { currentPayload, pendingMisses } from '../modules/i18n.js';
+import { ENGLISH, RUSSIAN, markupOf, overlaid, speak } from './helpers/overlay_page.js';
 import { Stub, settle, world } from './helpers/settings_dom.js';
 
 const section = (skill, title, id = 'config') => ({ skill, section_id: id, key: `${skill}:${id}`, title, render: { components: [] } });
@@ -236,4 +238,35 @@ test('search has a door to the list, by the names it had: Extension Settings, un
     // "Advanced" also names what moved to Host computer: both are offered, neither guessed.
     assert.ok(searchSettings('advanced', entries).some((entry) => entry.id === 'home:computer'));
     assert.ok(!searchSettings('extension settings', searchEntries({ forms: [], doors: [] })).length, 'the door is what answers');
+});
+
+test('a skill\'s name in the list and over its form stands as written; a form\'s own title translates', async (t) => {
+    const quill = { skills: [{ name: 'quill_box', title: 'Quill box' }, { name: 'live_conversation', title: 'Settings' }],
+        live: { settings_sections: [section('quill_box', '', 'bot'), section('quill_box', 'Proxy', 'proxy'), section('live_conversation', 'Call engine')] } };
+    const { container, env, handle } = await mountList(t, () => ok(quill));
+    speak({ ...RUSSIAN, entries: { ...RUSSIAN.entries, 'Call engine': { text: 'Движок звонков' } } });
+    t.after(() => speak(ENGLISH));
+    const { page, asked } = overlaid(() => markupOf(container), currentPayload());
+    assert.deepEqual([...page.querySelectorAll('[data-setting-row]')].map((row) => [row.querySelector('.ui-row-title').textContent, row.querySelector('.ui-row-meta').textContent]),
+        [['Quill box', ''], ['Движок звонков', 'Settings']]);
+    assert.deepEqual(asked.filter((said) => /quill/i.test(said)), []);
+    handle.unmount();
+
+    // The page of a form: titled by its skill's name (two sections, or a section with no title), it is named literally.
+    const titles = [], form = new Stub('div');
+    form.replaceChildren = (...nodes) => { form.textContent = ''; form.append(...nodes); };
+    env.routes.set('/api/ui/contributions', async () => ok({}));
+    const open = async (path) => {
+        const opened = await settingsPageFor(path).mount(form, { path, ctx: { openSettings() {}, onScreen: () => true, setLiteralTitle: (title) => titles.push(title) } });
+        await settle();
+        const markup = markupOf(form);
+        opened.unmount();
+        return [titles.at(-1), markup];
+    };
+    const [title, markup] = await open('skill/quill_box'), templates = pendingMisses(), drawn = overlaid(() => markup, currentPayload());
+    assert.equal(title, 'Quill box');
+    assert.match(drawn.page.textContent, /bot\s*from quill_box/);
+    assert.deepEqual(drawn.asked.filter((said) => /quill|^bot$/i.test(said)), []);
+    assert.ok(drawn.asked.includes('Proxy') && templates.includes('from {skill}'));
+    assert.equal((await open('skill/live_conversation'))[0], undefined, 'a form with a title of its own is a page of the interface');
 });

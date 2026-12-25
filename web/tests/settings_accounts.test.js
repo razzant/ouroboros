@@ -18,8 +18,10 @@ import { PROVIDER_CARDS, createFlatKeyChoices, providerSettingsCard } from '../m
 import { HAND_WRITTEN, ROWS, rowById } from '../modules/settings_rows.js';
 import { secretRowHtml, storedKeyRow } from '../modules/settings_secrets.js';
 import { SAVE_ACK_MS } from '../modules/ui_primitives.js';
+import { pendingMisses } from '../modules/i18n.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 import { Stub } from './helpers/settings_dom.js';
+import { ENGLISH, RUSSIAN, markupOf, overlaid, speak } from './helpers/overlay_page.js';
 
 // A field's value starts as its `value` attribute, as a browser's does.
 Object.defineProperty(NodeStub.prototype, 'value', { configurable: true,
@@ -287,6 +289,23 @@ test('an unanswered creation names the previewed repository and checks the local
     page.unmount();
 });
 
+test('what GitHub or the browser said about a code copy stands as it came; the page\'s own refusal translates', async (t) => {
+    const world = server(t);
+    let answer = null;
+    world.state.githubOrigin = (method) => { if (method === 'GET') return { token_saved: true, saved_repo: '', current: '', local_only: false }; if (answer instanceof Error) throw answer; return answer; };
+    const page = await world.mount('accounts/github-code');
+    const form = world.find('[data-github-copy-form]'), result = world.find('[data-github-copy-result]');
+    const marked = [];
+    for (answer of [Object.assign(new Error('no'), { status: 409, body: { error: 'quill has no such repository' } }), Object.assign(new Error('HTTP 502 from quill'), { status: 502 }), {}]) {
+        form.querySelector('[name="target"]').value = 'personal';
+        await form.fire('submit', { target: form, preventDefault() {}, submitter: form.querySelector('[value="connect"]') });
+        await settle();
+        marked.push([result.textContent, result.children[0]?.dataset.i18nAuthored === '']);
+    }
+    assert.deepEqual(marked, [['quill has no such repository', true], ['HTTP 502 from quill', true], ['GitHub did not confirm the destination.', false]]);
+    page.unmount();
+});
+
 test('returning to GitHub code copy keeps the draft and uses the latest read', async (t) => {
     const world = server(t);
     world.state.githubOrigin = () => { throw new Error('unavailable'); };
@@ -452,7 +471,7 @@ test('a provider\'s head says how many take turns and who needs the owner, from 
         { meta: 'Program 2.4.0', chip: null, action: null }, 'installed, a program alone stays found by its version');
     // Where the engine cannot install it, its own reason is said and nothing is pressed; a failed install keeps its press.
     assert.deepEqual(providerRowFacts(cursor, { program: absent({ available: false, reason: 'cursor has no installer for linux.', commands: [] }) }),
-        { meta: 'Not installed · cursor has no installer for linux.', chip: null, action: null });
+        { meta: 'Not installed · cursor has no installer for linux.', chip: null, action: null, quoted: 'cursor has no installer for linux.' });
     assert.deepEqual(providerRowFacts(cursor, { program: absent(undefined, { id: 'op-1', state: 'failed', termination: 'confirmed' }) }),
         { meta: 'Not installed where Claudexor runs · the last install failed', chip: null, action: connect });
 });
@@ -2189,11 +2208,18 @@ test('a new key needs its name; saved, it takes a stored name from it and the li
     await settle();
     assert.equal(world.posts().length, 0, 'a name another key of the provider has is refused here');
     assert.match(world.find('[data-editor-result]').textContent, /two keys are named Research credits/);
+    speak(RUSSIAN);
+    t.after(() => speak(ENGLISH));
+    await world.container.fire('click', { target: world.find('[data-editor-save]') });
+    await settle();
+    const twin = [...pendingMisses(), ...overlaid(() => `<p>${world.find('[data-editor-result]').textContent}</p>`).asked];
+    assert.ok(twin.includes('Not saved. OpenRouter: two keys are named {name}. Give each its own name.') && !twin.some((key) => /Research/.test(key)), 'a key\'s name is a value of the sentence');
     world.find('[data-connection-label]').value = 'Night batch';
     await world.container.fire('click', { target: world.find('[data-editor-save]') });
     await settle();
     assert.deepEqual(world.posts().at(-1).OUROBOROS_CONNECTIONS.at(-1), { kind: 'openrouter', name: 'night-batch', label: 'Night batch', api_key: 'sk-or-third' });
     assert.deepEqual(world.opened, ['accounts']);
+    assert.ok(pendingMisses().includes('Added {provider} · {name}.') && !pendingMisses().some((key) => /Night/.test(key)));
     page.unmount();
 });
 
@@ -2355,6 +2381,36 @@ test('a saved QwenCloud key moves to another address only with its key typed aga
     await press('[data-editor-save]');
     assert.deepEqual(world.state.values.OUROBOROS_CONNECTIONS.find((row) => row.name === 'lab'), { ...rows[1], base_url: 'http://127.0.0.1:9090/v1' });
     lab.unmount();
+});
+
+test('a key\'s label, a skill\'s name and the engine\'s reason are never asked of the translator; the words around them are', async (t) => {
+    const world = server(t, { skills: [{ name: 'quill-notes', grants: { requested_keys: ['SLACK_BOT_TOKEN'] } }], values: { OUROBOROS_CONNECTIONS: [
+        { kind: 'openrouter', name: 'quill', label: 'Quill', api_key: 'sk-or-second' }, { kind: 'openrouter', name: 'other', label: 'Settings', api_key: 'sk-or-third' }] } });
+    const program = (harness, reason) => ({ harness, selection: { path: null }, actions: { install: { available: !reason, reason, commands: [] } },
+        updateAvailable: 'cannot_tell', newest: {}, observedAt: '2026-11-26T12:00:00Z', operation: null });
+    world.state.inventory = [program('first', 'Settings'), program('second', 'Quill has none.'), program('third', null)];
+    speak(RUSSIAN);
+    t.after(() => speak(ENGLISH));
+    const titles = [];
+    const list = await world.mount('accounts');
+    await world.container.fire('click', { target: world.find('[data-accounts-check]') });  // a fresh read of the programs
+    await settle();
+    const templates = pendingMisses();
+    const { page, asked } = overlaid(() => markupOf(world.container));
+    list.unmount();
+    // A named key's page takes its title from its owner's label, as written; the built-in key's is the interface's own.
+    for (const path of [keyPath('openrouter', 'quill'), keyPath('openrouter')]) {
+        const mounted = await settingsPageFor(path).mount(world.container, { path, row: '', ctx: { ...world.ctx, setLiteralTitle: (title) => titles.push(title) } });
+        mounted.unmount();
+    }
+    assert.deepEqual([...new Set(titles)], ['OpenRouter · Quill']);
+    assert.deepEqual([...templates, ...asked].filter((key) => /quill/i.test(key)), []);
+    assert.deepEqual(page.querySelectorAll('[data-entry-switch]').map((node) => node.getAttribute('aria-label')),
+        ['Use OpenRouter · Default', 'Use OpenRouter · Quill', 'Use OpenRouter · Settings']);
+    const meta = (id) => page.querySelectorAll('[data-entry-id]').find((node) => node.dataset.entryId === id).querySelector('.ui-row-meta').textContent;
+    assert.deepEqual([meta('first'), meta('second')], ['Not installed · Settings', 'Not installed · Quill has none.']);
+    for (const key of ['Use {name}', 'Asked by {names}', 'Install {name}']) assert.ok(templates.includes(key), `${key} is asked for`);
+    for (const key of ['Not installed', 'Subscriptions', 'Tokens Ouroboros and its skills use to reach your services.']) assert.ok(asked.includes(key), `${key} is asked for`);
 });
 
 test('a stored key\'s row says only whether a value is saved: no echo, no "was", no Undo; Remove asks first', async (t) => {

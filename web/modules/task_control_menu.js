@@ -91,7 +91,7 @@ export async function closeExpiredAction(taskId, token, { close = closeExpiredTa
             : ack.reason_code === 'result_kept' ? tx('The saved result was kept.')
                 : tx('Closed.'), 'info');
     } catch (error) {
-        toast(error?.message || tx('Close was not confirmed.'), 'warn');
+        toast(error?.message || tx('Close was not confirmed.'), 'warn', { translate: error?.status === undefined });
     } finally {
         try { await settle?.(); } finally { release(); }
     }
@@ -223,7 +223,7 @@ export async function pauseTaskAction(taskId, { pause = pauseTask, toast = showT
     try {
         const requestId = pauseRequestId(id);
         let ack = await pause(id, requestId);
-        if (ack?.ok !== true) throw new Error('Pause acknowledgement is unknown; retry this action.');
+        if (ack?.ok !== true) throw new Error(tx('Pause acknowledgement is unknown; retry this action.'));
         // From here the fence is durable: a failed completion is never a refusal.
         for (const delay of PAUSE_LATCH_RETRY_MS) {
             if (!ack.latch_pending) break;
@@ -251,7 +251,7 @@ export async function pauseTaskAction(taskId, { pause = pauseTask, toast = showT
                 + 'Reviews already started finish separately.', 'ok');
         return true;
     } catch (exc) {
-        toast(`Pause refused: ${exc?.message || exc}`, 'error');
+        toast(fmt('Pause refused: {reason}', { reason: exc?.message || exc }), 'error');
         return false;
     } finally {
         release();
@@ -589,7 +589,7 @@ export async function hurryTaskAction(taskId, { toast = showToast } = {}) {
     } catch (exc) {
         const status = Number(exc?.status);
         if ((status >= 400 && status < 500) || exc?.body?.reason_code === 'hurry_admission_failed') {
-            toast(`Hurry up: refused — ${exc?.message || exc}`, 'error');
+            toast(fmt('Hurry up: refused — {reason}', { reason: exc?.message || exc }), 'error');
         } else {
             toast('Hurry up was not confirmed. Choose Hurry up again to retry the same request.', 'warning');
         }
@@ -621,7 +621,7 @@ export async function requestStop(taskId, action) {
     try {
         const result = await cancelTask(id, { cascade: true, stopPolicy: stopPolicyFor(action),
             stopActionId: pendingStopActions.get(key) });
-        if (result?.ok !== true) throw new Error('Stop acknowledgement is unknown; retry this action.');
+        if (result?.ok !== true) throw new Error(tx('Stop acknowledgement is unknown; retry this action.'));
         pendingStopActions.delete(key);
         return result;
     } finally {
@@ -644,8 +644,8 @@ export async function requestStopAll(targets, action, { stopOne = requestStop, t
         }
     }
     if (failed.length) {
-        toast(failed.length === ids.length ? `Stop failed: ${failed[0]}`
-            : `Stop failed for ${failed.length} of ${ids.length} parts of this work: ${failed[0]}`, 'error');
+        toast(fmt(failed.length === ids.length ? 'Stop failed: {reason}' : 'Stop failed for {failed} of {total} parts of this work: {reason}',
+            { failed: failed.length, total: ids.length, reason: failed[0] }), 'error');
     }
     return !failed.length;
 }

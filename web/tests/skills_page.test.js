@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import { createMySkillsDestination } from '../modules/skill_dialogs.js';
-import { opensDetail, publicationDisclosure } from '../modules/skill_presentation.js';
+import { grantItemLabel, opensDetail, publicationDisclosure, versionText } from '../modules/skill_presentation.js';
 import { browseCardState } from '../modules/skill_browse.js';
 import { installedSkillModel, installedSkillRowKey, patchInstalledSkillEnrichment, renderInstalledSkillCard } from '../modules/skill_card_renderer.js';
 import { pageModuleCases } from '../modules/host_modules.js';
@@ -13,6 +13,8 @@ import { ResizeObserverStub } from './helpers/resize_observer.js';
 import { settle, Stub, world } from './helpers/settings_dom.js';
 import { countedFilterFaults } from './helpers/shared_parts.js';
 import { sharedClose, wayOut } from './helpers/way_out.js';
+import { overlayPage } from './helpers/overlay_page.js';
+import { fmt, pendingMisses, tx } from '../modules/i18n.js';
 
 import {
     buildHealPrompt, carryAnsweredFailures, destinationFromChoice, inFlightCount, initSkills, installedFilterCounts, lifecycleEventsFromQueue,
@@ -1484,4 +1486,87 @@ test('saved My skills and git origins keep unknown visibility after a private co
     const choice = publishDestinations(pointer, SOURCES)[0];
     assert.equal(choice.repository, 'author/private-skill');
     assert.match(publicationDisclosure(choice.private, choice.repository), /goes to author\/private-skill; whoever can read/);
+});
+
+test('what a press of a skill’s action answers names the skill, its source and a refusal as written; its phrases alone are asked for', async (t) => {
+    const page = overlayPage(t);
+    const source = readFileSync(new URL('../modules/skills.js', import.meta.url), 'utf8');
+    const said = [];
+    const skill = { name: 'quill', content_hash: 'h', payload_root: 'skills/external/quill', install: { source: { name: 'Settings' }, update_available: { digest: 'd', version: '2.0.0' } } };
+    let answer = { ok: true };
+    const context = vm.createContext({ fmt, tx, versionText, grantItemLabel, window: {}, document: { body: null }, showToast: (text) => said.push(tx(text)),
+        openConfirmDialog: async (question) => { said.push(question.title, question.composed ? '' : question.body, ...(question.details?.rows || []).filter((row) => !row.authored).map((row) => row.value)); return true; },
+        currentSkill: async () => skill, installedByName: () => new Map([['quill', skill]]), postWithFeedback: async () => answer, emitSkillLifecycle() {}, readInstalled() {},
+        skillSourcesApi: { uninstallSkill: async () => answer, updateSkill: async () => answer }, apiClient: { deleteSkill: async () => answer, skillGrants: async () => answer },
+        requestMissingKeyGrants: null, offeredUpdate: () => null });
+    for (const name of ['stillWorking', 'toggleSkillEnabled', 'updateSkill', 'uninstall', 'deleteLocal', 'requestMissingKeyGrants']) {
+        vm.runInContext(source.match(new RegExp(`    (?:async )?function ${name}\\([\\s\\S]+?\\n    \\}`))[0], context);
+    }
+    await context.toggleSkillEnabled('quill', true);
+    await context.updateSkill('quill');
+    await context.uninstall('quill');
+    await context.requestMissingKeyGrants('quill', ['QUILL_TOKEN', 'inject_chat'], 'h');
+    answer = { ok: false, error: 'quill is busy' };
+    await context.deleteLocal('quill', '');
+    answer = { pending: true, message: 'Turning quill off' };
+    await context.toggleSkillEnabled('quill', false);
+    assert.ok(said.includes('quill uninstalled; it is still in Settings'), 'a source may be called Settings');
+    assert.ok(said.includes('quill: delete failed — quill is busy') && said.includes('quill: updating to v2.0.0') && said.includes('Grant access to quill'));
+    page.draw(said.map((line) => `<p>${line}</p>`).join(''));
+    const asked = pendingMisses();
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    for (const key of ['{name} is on', '{name}: updating to {version}', 'Uninstall {name}?', '{name} uninstalled; it is still in {source}', 'Let {name} use these keys and permissions?',
+        'write into your chat', '{name}: delete failed — {error}', '{name}: {state} It finishes in the background; you can leave this page.']) assert.ok(asked.includes(key), `${key} is asked for`);
+});
+
+test('the detail sheet keeps a source, an author, a hash, a folder and key names as written and asks for its own words', async (t) => {
+    const { state, layers, showPage, env, document, reply, press } = browsePage(t);
+    env.routes.set('/api/skill-sources', reply({ sources: [] }));
+    env.routes.set('/api/skill-catalog', reply({ items: [], sources: [] }));
+    env.routes.set('/api/extensions', reply({ skills: [{ name: 'quill', title: 'Settings', description: 'Quill’s own words', version: '1.0.0', content_hash: 'quillhash', source: 'external',
+        payload_root: 'skills/external/quill', grants: { requested_keys: ['QUILL_TOKEN'] }, install: { source: { id: 'q', name: 'Quill source', kind: 'git' }, check: { notes: 'quill notes' } } }] }));
+    env.routes.set('/api/skill-catalog/item/q/quill', () => new Promise(() => {}));
+    const controls = initSkills({ state, layers, showPage });
+    try {
+        document.getElementById('skills-installed-search').value = '';
+        await controls.open('installed');
+        await settle();
+        const page = overlayPage(t, { doc: document });
+        await press(document.getElementById('skills-list').querySelector('.skills-card-name'));
+        const sheet = page.read(document.body.querySelectorAll('.skills-detail-sheet').at(-1));
+        assert.equal(sheet.querySelector('.document-reader-title').querySelector('[data-i18n-authored]').textContent, 'Settings', 'a skill may be called Settings');
+        assert.match(sheet.querySelector('.skills-sheet-status').textContent, /^Reading Settings from Quill source…/);
+        const asked = page.asked();
+        assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+        for (const key of ['Reading {name} from {source}…', 'Your keys:', 'Exact version', 'Installed folder', 'What it can use']) assert.ok(asked.includes(key), `${key} is asked for`);
+    } finally {
+        controls.destroy();
+    }
+});
+
+test('Browse names a registry, a source and what was typed as written in its status line and its Source filter; the phrases around them are asked for', async (t) => {
+    const { env, state, layers, showPage, document, reply, entry } = browsePage(t);
+    const hub = { id: 'hub', name: 'Settings', kind: 'hub', url: 'https://quill.example/hub', trust: 'trusted', confirmed: true };
+    const registry = { id: 'reg', name: 'Quill registry', kind: 'registry', trust: 'review' };
+    env.routes.set('/api/extensions', reply({ skills: [] }));
+    env.routes.set('/api/skill-sources', reply({ sources: [hub, registry, { id: 'builtin', name: 'Built in', kind: 'builtin' }] }));
+    env.routes.set('/api/skill-catalog', reply({ categories: [], items: [entry(hub, 'quill')], sources: [{ ...hub, state: 'error', error: 'quill is offline' }] }));
+    const controls = initSkills({ state, layers, showPage });
+    try {
+        document.getElementById('skills-installed-search').value = '';
+        const page = overlayPage(t, { doc: document });
+        await controls.open('browse');
+        await settle();
+        const chrome = page.read(document.getElementById('skills-browse-chrome')), pane = page.read(document.getElementById('skills-pane-browse'));
+        assert.equal(pane.querySelector('[data-browse-status]').textContent,
+            '1 skill from 1 source · Quill registry joins the list when you search · Settings couldn’t be read just now (quill is offline)');
+        assert.deepEqual(chrome.querySelector('[data-browse-source]').querySelectorAll('option').map((option) => option.textContent),
+            ['All sources', 'Settings (1)', 'Quill registry', 'Built in (0)'], 'a source may be called Settings');
+        const asked = page.asked();
+        assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+        for (const key of ['{n1} skill from {n2} source', '{source} joins the list when you search', '{source} couldn’t be read just now ({error})', 'All sources', 'Built in ({n})',
+            'Installs without review while you trust {source}']) assert.ok(asked.includes(key), `${key} is asked for`);
+    } finally {
+        controls.destroy();
+    }
 });

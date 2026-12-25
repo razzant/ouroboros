@@ -1,5 +1,5 @@
 import { apiFetch } from './api_client.js';
-import { fmt } from './i18n.js';
+import { fmt, tx } from './i18n.js';
 import { safeExternalUrl } from './utils.js';
 export { renderSafeField, collectSafeFieldValues, normalizeTone, setInlineStatus } from './ui_primitives.js';
 // Cycle note: toast.js imports from this module too. Both edges only call the
@@ -73,7 +73,7 @@ async function bridgeRefusalFallback(url, error, browserUrl = '', toast = showTo
 export const canShowOpenedFiles = () => Boolean(globalThis.window && shellBridgeApi(window)?.show_file);
 export async function showOpenedFiles(path = '', toast = showToast) {
     const shown = await shellBridgeApi(window).show_file(path);
-    if (!shown?.ok) toast(shown?.error || 'The folder could not be opened.', 'error');
+    if (!shown?.ok) toast(shown?.error || 'The folder could not be opened.', 'error', { translate: !shown?.error });  // the app's own words, paths included
 }
 
 /** Open a file of the Files page itself in the system's own program: the desktop app stands on the machine that lists it.
@@ -115,7 +115,7 @@ export async function openViaHostBridge(url, filename = 'file', { browserUrl = '
         const keeps = Boolean(api.show_file && api.open_file_with_default_app);
         // With neither method (a launcher older than both) window.open would only answer through the page.
         const result = keeps ? await api.open_file_with_default_app(browserUrl || url, filename)
-            : await api.download_file_to_downloads?.(url, filename, true) ?? { error: 'Desktop file opening is unavailable' };
+            : await api.download_file_to_downloads?.(url, filename, true) ?? { error: tx('Desktop file opening is unavailable') };
         if (!result.ok) return bridgeRefusalFallback(url, new Error(result.error || 'open failed'), browserUrl, toast);
         // The document in its program is the answer to Open. What it does not show is said: that these are the person's
         // own changes, not what the chat delivered; that what they saved under another name stands beside it; and that an
@@ -147,7 +147,7 @@ export async function downloadViaHostBridge(url, filename = 'download', { openEx
         return { ...result, native: true };
     }
     if (api) {
-        return bridgeRefusalFallback(url, new Error('Desktop file download is unavailable'), browserUrl, toast);
+        return bridgeRefusalFallback(url, new Error(tx('Desktop file download is unavailable')), browserUrl, toast);
     }
     // Browser fallback fetches the canonical address when the caller carries
     // both: the compat form depends on the CURRENT file-browser root and may
@@ -155,7 +155,7 @@ export async function downloadViaHostBridge(url, filename = 'download', { openEx
     if (streaming) {
         const source = browserUrl || url;
         const response = await apiFetch(source, { ...fetchOptions, method: 'HEAD' });
-        if (!response.ok) throw new Error(`download failed: HTTP ${response.status}`);
+        if (!response.ok) throw new Error(tx(`download failed: HTTP ${response.status}`));
         const link = document.createElement('a');
         Object.assign(link, { href: source, download: filename, rel: 'noopener' });
         document.body.appendChild(link);
@@ -164,7 +164,7 @@ export async function downloadViaHostBridge(url, filename = 'download', { openEx
         return { ok: true, native: false };
     }
     const resp = await apiFetch(browserUrl || url, fetchOptions);
-    if (!resp.ok) throw new Error(`download failed: HTTP ${resp.status}`);
+    if (!resp.ok) throw new Error(tx(`download failed: HTTP ${resp.status}`));
     const blobUrl = URL.createObjectURL(await resp.blob());
     const link = document.createElement('a');
     Object.assign(link, { href: blobUrl, download: filename, rel: 'noopener' });
@@ -395,7 +395,7 @@ export async function copyTextToClipboard(text, { win = globalThis, doc = global
             return;
         } catch { /* refused or unfocused: the selection path may still be allowed */ }
     }
-    if (!copyBySelection(value, win, doc, anchor)) throw new Error('Clipboard access is unavailable');
+    if (!copyBySelection(value, win, doc, anchor)) throw new Error(tx('Clipboard access is unavailable'));
 }
 
 /**
@@ -414,7 +414,7 @@ export async function copyTextWithToast(text, {
     try {
         await copyTextToClipboard(value, { win, doc });
     } catch (error) {
-        toast(`Could not copy: ${error?.message || error}`, 'error');
+        toast(fmt('Could not copy: {reason}', { reason: error?.message || error }), 'error');
         return false;
     }
     toast(okMessage, 'ok');
@@ -441,7 +441,7 @@ export async function openExternalViaHostBridge(url, {
     win = window, doc = document, from = null, toast = modalNotice(from), api = shellBridgeApi(win),
 } = {}) {
     const target = safeExternalUrl(url);
-    if (target === '#') throw new Error('Unsupported external link');
+    if (target === '#') throw new Error(tx('Unsupported external link'));
     if (api) {
         const result = api.open_external_url ? await api.open_external_url(target) : null;
         if (result?.ok) return { ...result, native: true };
@@ -459,7 +459,7 @@ export async function openExternalViaHostBridge(url, {
         }
     } catch { /* cross-origin parent is not our host */ }
     if (telegramHost && /^https?:/i.test(target)) {
-        if (typeof telegram?.openLink !== 'function') throw new Error('Telegram link opener is not ready; try the link again');
+        if (typeof telegram?.openLink !== 'function') throw new Error(tx('Telegram link opener is not ready; try the link again'));
         telegram.openLink(target);
         return { ok: true, native: false, host: 'telegram' };
     }
@@ -488,13 +488,13 @@ async function routeShellUrl(kind, url, deps) {
             const result = await downloadBlobViaHostBridge(url, filename, { win, doc });
             if (result.unavailable) { toast(result.error, 'warn'); return; }
             if (!result.ok) throw new Error(result.error || 'save failed');
-            toast(`Saved to Downloads: ${result.filename}`, 'ok');
+            toast(fmt('Saved to Downloads: {name}', { name: result.filename }), 'ok');
         }
     } catch (error) {
-        const verb = kind === 'bytes' ? 'save file'
-            : kind === 'file' ? (wantsDownload ? 'download file' : 'open file')
-                : 'open link';
-        toast(`Could not ${verb}: ${error?.message || error}`, 'error');
+        const said = kind === 'bytes' ? 'Could not save file: {reason}'
+            : kind === 'file' ? (wantsDownload ? 'Could not download file: {reason}' : 'Could not open file: {reason}')
+                : 'Could not open link: {reason}';
+        toast(fmt(said, { reason: error?.message || error }), 'error');
     }
 }
 

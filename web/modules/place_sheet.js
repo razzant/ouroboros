@@ -11,7 +11,7 @@ import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { renderSegmentedField } from './page_header.js';
 import { doorSignHtml, SHELL_ICONS } from './page_icons.js';
 import { chipHtml, skillIconHtml } from './skill_presentation.js';
-import { tr, fmt } from './i18n.js';
+import { tr, tx, fmt } from './i18n.js';
 import { fetchJson } from './api_client.js';
 import { catalogPrograms } from './model_program.js';
 import { bindModelChoosers, modelChooserHtml, updateModelChooser } from './model_chooser.js';
@@ -46,6 +46,8 @@ const shortDate = (value) => {
 };
 export const statusLine = (status) => (status?.text
     ? `<p class="place-sheet-status ui-status" data-tone="${escapeHtml(status.tone || 'muted')}" role="status"${status.authored ? ' data-i18n-authored' : ''}>${escapeHtml(status.text)}</p>` : '');
+/** A failure as a status line: what the server answered stays as it said it, the page's own words for it translate. */
+export const failureStatus = (error, { text = failureText(error), tone = 'error' } = {}) => ({ text, tone, authored: error?.status !== undefined });
 const section = (key, title, inner, ui) => `<section class="place-sheet-section" data-place-section="${key}">
     ${title ? `<h3>${escapeHtml(title)}</h3>` : ''}${inner}${statusLine(ui.status?.[key])}</section>`;
 
@@ -128,7 +130,7 @@ function stateHtml(place, ui) {
     const quiet = place.quiet;
     const door = quiet?.door === 'costs' ? ['open-costs', tr('places.costs.door', 'Costs')]
         : quiet ? ['open-consciousness', tr('places.consciousness.door', 'Consciousness')] : null;
-    const note = quiet ? tr(quiet.note, quiet.note)
+    const note = quiet ? tx(quiet.note, quiet.note)
         : place.state === 'active' && noKindChecked(place) ? tr('places.state.active.unchecked', ACTIVE_UNCHECKED_NOTE)
             : state?.note || 'Its state could not be read.';
     const doorHtml = door ? ` <button type="button" class="consciousness-inline-link ui-hit-area" data-place-act="${door[0]}">${escapeHtml(door[1])}${doorSignHtml(true)}</button>` : '';
@@ -167,8 +169,8 @@ function wakesHtml(place, ui) {
         if (!fact) return '';
         const chosen = place.wakes.find((wake) => wake.fact === fact);
         const held = !chosen && waiting.has(fact);
-        const authored = Boolean(labels[fact]);
-        const label = authored ? labels[fact] : capitalized(wakeFactWord(fact));
+        const authored = Boolean(labels[fact]) || !Object.hasOwn(WAKE_FACT_WORDS, fact);  // else a raw id a connector left
+        const label = labels[fact] || capitalized(wakeFactWord(fact));
         const name = `<span${authored ? ' data-i18n-authored' : ''}>${escapeHtml(label)}</span>`;
         const credit = chosen ? tr(`places.author.${chosen.author}`, authorWord(chosen.author))
             : place.wakeReview && missing.includes(fact) ? tr('places.wake.suggested', 'Suggested') : '';
@@ -226,7 +228,7 @@ function accountsHtml(place, ui) {
         : ` · ${accountId ? fmt('for account {account}', { account: accountId }) : tr('places.account.every', 'for every account')}`);
     const rows = place.ownerAccounts.map((account) => `<div class="harness-account-row place-account">
             <div class="harness-account-main"><strong data-i18n-authored>${escapeHtml(named(account))}</strong></div>
-            <div class="harness-account-meta">${escapeHtml([tr('places.account.you', 'you'), account.confirmedAt ? fmt('confirmed on {date}', { date: shortDate(account.confirmedAt) }) : tr('places.account.confirmed', 'confirmed')].join(' · '))}${named(account) !== account.actorId ? ` · <span data-i18n-authored>${escapeHtml(account.actorId)}</span>` : ''}<span data-i18n-authored>${escapeHtml(scope(account))}</span></div>
+            <div class="harness-account-meta">${escapeHtml([tr('places.account.you', 'you'), account.confirmedAt ? fmt('confirmed on {date}', { date: { own: shortDate(account.confirmedAt) } }) : tr('places.account.confirmed', 'confirmed')].join(' · '))}${named(account) !== account.actorId ? ` · <span data-i18n-authored>${escapeHtml(account.actorId)}</span>` : ''}<span data-i18n-authored>${escapeHtml(scope(account))}</span></div>
             <div class="harness-account-actions"><button type="button" class="btn btn-danger btn-sm" data-place-act="revoke" data-actor="${escapeHtml(account.actorId)}" data-account="${escapeHtml(account.accountId)}" aria-label="${escapeHtml(fmt('Not my account: remove {name}', { name: named(account) + scope(account) }))}">Remove</button></div>
         </div>`).join('');
     // Confirmed in another place of this bot or app: it counts here too, and is removed where it was confirmed.
@@ -343,7 +345,7 @@ export function placeSheetBodyHtml(place, ui = {}) {
         view.conflict || view.removed || view.readiness || place.readiness ? section('readiness', '',
             (view.conflict ? statusLine({ text: tr('places.conflict', 'Changed elsewhere; your text is kept.'), tone: 'warn' }) : '')
             + (view.removed ? statusLine({ text: tr('places.disconnected', 'This place is disconnected.'), tone: 'muted' })
-                : statusLine(view.readiness || (place.readiness && { ...place.readiness, text: tr(`places.readiness.${place.readiness.text}`, place.readiness.text) }))), view) : '',
+                : statusLine(view.readiness || (place.readiness && { ...place.readiness, text: tx(place.readiness.text, `places.readiness.${place.readiness.text}`) }))), view) : '',
         view.removed ? '' : section('state', '', stateHtml(place, view), view),
         section('notes', 'Notes', notesHtml(place, view), view),
         view.removed ? '' : section('wakes', tr('places.calls', 'What calls it here'), wakesHtml(place, view), view),
@@ -615,7 +617,7 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
         const quiet = sameWords(title, service) ? '' : service;
         const meta = dialog.querySelector('[data-place-meta]');
         if (meta) meta.innerHTML = `${quiet ? `<span data-i18n-authored>${escapeHtml(quiet)}</span> · ` : ''}${escapeHtml(ui.removed
-            ? tr('places.disconnected.word', 'disconnected') : subject.quiet ? tr(subject.quiet.word, subject.quiet.word)
+            ? tr('places.disconnected.word', 'disconnected') : subject.quiet ? tx(subject.quiet.word, subject.quiet.word)
                 : tr(`places.state.${subject.state}`, placeStateWord(subject.state)))}`;
         // A conversation open in the reader: its name is the title, the place (as its row names it) the meta line.
         if (selected && meta) meta.innerHTML = `<span data-i18n-authored>${escapeHtml([title, quiet].filter(Boolean).join(' · '))}</span>`;
@@ -648,7 +650,7 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
             ui.removed = !current; ui.conflict = true; ui.status = {}; ui.readiness = null;
             return true;
         }
-        ui.status = { [key]: { text: failureText(error), tone: 'error' } };
+        ui.status = { [key]: failureStatus(error) };
         return false;
     }
 

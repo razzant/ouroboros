@@ -116,7 +116,7 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
    Ouroboros retries by itself once the retry is scheduled); its codes, raw errors, paths, worker slots
    and commits are its details, behind Details for the owner and beside the phrase for the mind
    (together with any literal `instruction` command). Standalone System rows stay visible to all
-   integrating foci per owner decision 1A (mechanics: `docs/architecture/06-5-planning-memory-and-skills.md`). A thing with an accepted name in the field keeps
+   integrating foci per owner decision 1A (mechanics: `docs/architecture/06-11-memory.md`). A thing with an accepted name in the field keeps
    it (subagents, MCP servers, context window, max output tokens, worktrees, fallback models), the
    product's own things keep the product's names (rooms, places, wake-ups), and a plainer paraphrase
    replaces neither. Clarity comes from placement, never from

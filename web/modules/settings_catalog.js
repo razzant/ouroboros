@@ -1,5 +1,6 @@
 import { accountRows, claudexorStatus, enginePhase, nextUpAccount, READ_OK } from './claudexor_status_store.js';
 import { apiFetch, fetchJson, withinRequestLifetime } from './api_client.js';
+import { fmt } from './i18n.js';
 import { setResult } from './ui_primitives.js';
 import { catalogEntryIdentity } from './route_editor_primitives.js';
 export const MODEL_CATALOG_TIMEOUT_MS = 25000;
@@ -363,12 +364,12 @@ export function catalogReadNote(data = {}, { compact = false, retryHere = false 
     const loaded = (Array.isArray(data.items) ? data.items : []).filter(
         (item) => !String(item?.value || item?.id || '').startsWith('claudexor::')).length;
     const reason = state === 'partial' && errors.length
-        ? `Some model sources could not be read: ${clauses}.${loaded
-            ? ` ${loaded} API model${loaded === 1 ? '' : 's'} loaded.` : ''}`
-        : errors.length ? `Model catalog could not be read: ${clauses}.`
+        ? `Some model sources could not be read: {errors}.${loaded ? ` {n} API model${loaded === 1 ? '' : 's'} loaded.` : ''}`
+        : errors.length ? 'Model catalog could not be read: {errors}.'
             : state === 'stale' ? 'Model catalog is last known.' : state === 'partial' ? 'Some account model lists could not be read.'
                 : ['failed', 'transport'].includes(state) ? 'Model catalog could not be read.' : 'Model catalog has not been read yet.';
-    return `${reason} Existing suggestions and your selection are kept.${retryHere ? '' : ' To retry, press Read again in Models.'}`;
+    const said = `${reason} Existing suggestions and your selection are kept.${retryHere ? '' : ' To retry, press Read again in Models.'}`;
+    return errors.length ? fmt(said, { errors: clauses, n: loaded }) : said;  // the errors name accounts and quote their engines
 }
 
 // The catalog's result beside its Refresh button (ui.css .ui-action-row): a count ends by itself, a gap stays.
@@ -478,12 +479,12 @@ export async function refreshModelCatalog({ button } = {}) {
             return { items: [], errors: [{ provider_id: 'catalog', error: 'stale refresh' }], stale: true };
         }
         const message = err?.name === 'AbortError'
-            ? `Timed out after ${Math.round(MODEL_CATALOG_TIMEOUT_MS / 1000)}s`
+            ? fmt('Timed out after {n}s', { n: Math.round(MODEL_CATALOG_TIMEOUT_MS / 1000) })
             : (err.message || err);
         fillCatalogDatalist({ read_state: 'transport', errors: [{ provider_id: 'catalog', error: String(message) }] });
         setCatalogStatus(
             statusEl,
-            `Model catalog failed: ${message}. This is optional.`,
+            fmt('Model catalog failed: {message}. This is optional.', { message }),
             'warn',
         );
         return { items: [], errors: [{ provider_id: 'catalog', error: String(message) }] };

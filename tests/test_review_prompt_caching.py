@@ -162,7 +162,7 @@ def test_finalizer_promotes_prefix_ttl_on_direct_anthropic(monkeypatch):
     monkeypatch.setattr(
         requests,
         "post",
-        lambda _url, headers=None, json=None, timeout=None: (
+        lambda _url, headers=None, json=None, timeout=None, stream=False: (
             captured.update({"payload": json})
             or SimpleNamespace(status_code=200, reason="OK", json=lambda: {
                 "content": [{"type": "text", "text": "ok"}], "usage": {},
@@ -211,7 +211,7 @@ def _send_direct_anthropic(monkeypatch, messages, tools):
     monkeypatch.setattr(
         requests,
         "post",
-        lambda _url, headers=None, json=None, timeout=None: (
+        lambda _url, headers=None, json=None, timeout=None, stream=False: (
             captured.update({"payload": json})
             or SimpleNamespace(status_code=200, reason="OK", json=lambda: {
                 "content": [{"type": "text", "text": "ok"}], "usage": {},
@@ -559,7 +559,7 @@ def test_cache_write_split_harvested_and_priced_per_tier(monkeypatch):
     monkeypatch.setattr(
         requests,
         "post",
-        lambda _url, headers=None, json=None, timeout=None: SimpleNamespace(
+        lambda _url, headers=None, json=None, timeout=None, stream=False: SimpleNamespace(
             status_code=200, reason="OK", json=lambda: {
                 "content": [{"type": "text", "text": "ok"}],
                 "usage": {
@@ -714,7 +714,7 @@ def test_finalizer_reduces_over_cap_breakpoints_and_discloses_the_reduction(monk
     monkeypatch.setattr(
         requests,
         "post",
-        lambda _url, headers=None, json=None, timeout=None: (
+        lambda _url, headers=None, json=None, timeout=None, stream=False: (
             captured.update({"payload": json})
             or SimpleNamespace(status_code=200, reason="OK", json=lambda: {
                 "content": [{"type": "text", "text": "ok"}], "usage": {},

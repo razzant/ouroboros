@@ -381,7 +381,7 @@ def test_named_notes_of_a_cooperative_child_are_checked_before_its_shared_tree_e
     """A flat parent's external_workspace child with knowledge_notes, through schedule_subagent. A fictitious
     missing note is refused before anything is prepared: no shared tree, no child drive, no event. A child
     refused in the fresh tree leaves none behind. An accepted child's reader is checked in that very tree, with
-    the acting profile, before the tree is registered for the next wave."""
+    the acting profile, before its address is kept for the next wave."""
     from ouroboros import delegate_readonly_inputs, genesis_project, subagent_work_order
     from ouroboros.knowledge import resolve_knowledge_address, write_knowledge_note
     from ouroboros.tool_access import active_tool_profile

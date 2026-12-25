@@ -511,7 +511,11 @@ export function createProjectsNav({ header, list, feed, feedOrder, nextOrder, re
             const title = tr('project.kebab_title', 'Project actions');
             if (kebab.title !== title) kebab.title = title;
             kebab.setAttribute('aria-label', fmt('Actions for {name}', { name: project.name || project.id }));
-        } else item.querySelector('.nav-project-deleting-status').title = project.delete_error || 'Cancellation and cleanup are in progress';
+        } else {
+            const deletion = item.querySelector('.nav-project-deleting-status');
+            deletion.title = project.delete_error || 'Cancellation and cleanup are in progress';
+            deletion.toggleAttribute('data-i18n-skip-attrs', Boolean(project.delete_error));  // the server's own words
+        }
         return item;
     }
 

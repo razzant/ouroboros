@@ -1,0 +1,219 @@
+{
+ "dictionary": {
+  "schema": 1,
+  "language": "ru",
+  "revision": 1,
+  "created_at": "2026-12-24T14:46:44.579681+00:00",
+  "updated_at": "2026-12-24T14:46:44.589234+00:00",
+  "profile": {
+   "label": "ru",
+   "instruction": "",
+   "direction": "ltr",
+   "lexicon": ""
+  },
+  "plural_select": null,
+  "plural_categories": null,
+  "glossary_hash": "",
+  "entries": {
+   "Settings": {
+    "text": "ru: Settings",
+    "provenance": "generated",
+    "source_hash": "sha256:74a883a037bc227f91891ab6",
+    "model": "openai/gpt-6-luna",
+    "at": "2026-12-20T09:00:00+00:00",
+    "attempt_id": "a1"
+   },
+   "Out of rotation": {
+    "text": "ru: Out of rotation",
+    "provenance": "generated",
+    "source_hash": "sha256:826fe6d9d64586094dafbf11",
+    "model": "openai/gpt-6-luna",
+    "at": "2026-12-20T09:00:00+00:00",
+    "attempt_id": "a1"
+   },
+   "{n} pending": {
+    "forms": {
+     "one": "{n} pending",
+     "few": "{n} pending",
+     "many": "{n} pending",
+     "other": "{n} pending"
+    },
+    "provenance": "generated",
+    "source_hash": "sha256:85c7340410017c98408c2bdc",
+    "model": "openai/gpt-6-luna",
+    "at": "2026-12-20T09:00:00+00:00",
+    "attempt_id": "a1"
+   },
+   "Built in · Official": {
+    "text": "ru: Built in · Official",
+    "provenance": "generated",
+    "source_hash": "sha256:737bb7f08a0bd05046b9374e",
+    "model": "openai/gpt-6-luna",
+    "at": "2026-12-20T09:00:00+00:00",
+    "attempt_id": "a1"
+   },
+   "New task in {name}": {
+    "text": "ru: New task in {name}",
+    "provenance": "generated",
+    "source_hash": "sha256:b52f7b01d3994e80864fa580",
+    "model": "openai/gpt-6-luna",
+    "at": "2026-12-20T09:00:00+00:00",
+    "attempt_id": "a1"
+   },
+   "alice@private.test": {
+    "text": "ru: alice@private.test",
+    "provenance": "generated",
+    "source_hash": "sha256:964e583f2346375e54e4eced",
+    "model": "openai/gpt-6-luna",
+    "at": "2026-12-20T09:00:00+00:00",
+    "attempt_id": "a1"
+   },
+   "Use alice@private.test in rotation": {
+    "text": "ru: Use alice@private.test in rotation",
+    "provenance": "generated",
+    "source_hash": "sha256:bbe0ab564ae3cceed48bca18",
+    "model": "openai/gpt-6-luna",
+    "at": "2026-12-20T09:00:00+00:00",
+    "attempt_id": "a1"
+   },
+   "alice{n}@private.test": {
+    "forms": {
+     "one": "alice{n}@private.test",
+     "few": "alice{n}@private.test",
+     "many": "alice{n}@private.test",
+     "other": "alice{n}@private.test"
+    },
+    "provenance": "generated",
+    "source_hash": "sha256:ac7c7a2aa728939f809794c5",
+    "model": "openai/gpt-6-luna",
+    "at": "2026-12-20T09:00:00+00:00",
+    "attempt_id": "a1"
+   },
+   "Alice Quill": {
+    "text": "Алиса",
+    "provenance": "owner",
+    "at": "2026-12-24T14:46:44.589046+00:00"
+   },
+   "$38 of $200": {
+    "text": "ru: $38 of $200",
+    "provenance": "generated",
+    "source_hash": "sha256:4f21bf4d4d062b43e4a14a93",
+    "model": "openai/gpt-6-luna",
+    "at": "2026-12-20T09:00:00+00:00",
+    "attempt_id": "a1"
+   },
+   "openai/gpt-quill": {
+    "text": "ru: openai/gpt-quill",
+    "provenance": "generated",
+    "source_hash": "sha256:1878ab718b72677706aecdc7",
+    "model": "openai/gpt-6-luna",
+    "at": "2026-12-20T09:00:00+00:00",
+    "attempt_id": "a1"
+   },
+   "Fix the calendar of Alice Quill": {
+    "text": "ru: Fix the calendar of Alice Quill",
+    "provenance": "generated",
+    "source_hash": "sha256:a715a3dae559eab3cd6bf17f",
+    "model": "openai/gpt-6-luna",
+    "at": "2026-12-20T09:00:00+00:00",
+    "attempt_id": "a1"
+   },
+   "code:task.headline.done": {
+    "text": "ru: Done",
+    "provenance": "generated",
+    "source_hash": "sha256:11a6767d5674c7e45f7e00dc",
+    "model": "openai/gpt-6-luna",
+    "at": "2026-12-20T09:00:00+00:00",
+    "attempt_id": "a1",
+    "source": "Done"
+   },
+   "code:places.account.you": {
+    "text": "ru: you",
+    "provenance": "generated",
+    "source_hash": "sha256:bb0347a468d97e98a9c00e37",
+    "model": "openai/gpt-6-luna",
+    "at": "2026-12-20T09:00:00+00:00",
+    "attempt_id": "a1",
+    "source": "you"
+   },
+   "code:Sleeping until 14:05 (UTC+03:00).": {
+    "text": "ru: Sleeping until 14:05 (UTC+03:00).",
+    "provenance": "generated",
+    "source_hash": "sha256:ff32071503b7df916d49dbbe",
+    "model": "openai/gpt-6-luna",
+    "at": "2026-12-20T09:00:00+00:00",
+    "attempt_id": "a1",
+    "source": "Sleeping until 14:05 (UTC+03:00)."
+   },
+   "code:Wake-up 7f3a9c1e22b4 is running.": {
+    "text": "ru: Wake-up 7f3a9c1e22b4 is running.",
+    "provenance": "generated",
+    "source_hash": "sha256:8cb66c3699396727898ca0ef",
+    "model": "openai/gpt-6-luna",
+    "at": "2026-12-20T09:00:00+00:00",
+    "attempt_id": "a1",
+    "source": "Wake-up 7f3a9c1e22b4 is running."
+   },
+   "Slack of Bob Reed": {
+    "text": "Слак Боба",
+    "provenance": "imported"
+   },
+   "Save": {
+    "text": "Записать",
+    "provenance": "owner",
+    "at": "2026-12-24T14:46:44.589070+00:00"
+   }
+  },
+  "shadow": {
+   "Save": {
+    "text": "Сохранить всё",
+    "provenance": "imported"
+   }
+  },
+  "refused": {
+   "Bob Reed · last seen {n} min ago": {
+    "reason": "no answer after 3 attempts",
+    "at": "2026-12-24T14:46:44.589075+00:00"
+   },
+   "Accounts": {
+    "reason": "no answer after 3 attempts",
+    "at": "2026-12-24T14:46:44.589075+00:00"
+   }
+  }
+ },
+ "queue": {
+  "schema": 1,
+  "language": "ru",
+  "items": {
+   "carol@private.test": {
+    "context": {
+     "role": "strong"
+    },
+    "first_seen": "2026-12-24T14:46:44.635776+00:00",
+    "count": 1
+   },
+   "Close": {
+    "context": {
+     "role": "button"
+    },
+    "first_seen": "2026-12-24T14:46:44.635793+00:00",
+    "count": 1
+   },
+   "code:Sleeping until 15:20 (UTC+03:00).": {
+    "context": {
+     "source": "Sleeping until 15:20 (UTC+03:00)."
+    },
+    "first_seen": "2026-12-24T14:46:44.635798+00:00",
+    "count": 1
+   },
+   "code:task.headline.warn": {
+    "context": {
+     "source": "Done with warnings"
+    },
+    "first_seen": "2026-12-24T14:46:44.635801+00:00",
+    "count": 1
+   }
+  },
+  "updated_at": "2026-12-24T14:46:44.635807+00:00"
+ }
+}
