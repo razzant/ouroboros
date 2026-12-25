@@ -602,7 +602,7 @@ def _review_status_message(projection: Dict[str, Any]) -> str:
         current = (
             f"Last {attempt_kind(ca)} {label} ({ca.block_reason or 'unclassified'}): "
             f"{reason_map.get(ca.block_reason, ca.block_reason or 'unknown')}"
-            f"{' Its seat rows were dropped with age; its counts and its recorded cause stay.' if ca.raw_stripped else ''}"
+            f"{' Its seat rows were dropped with age; its counts and its recorded cause stay.' if getattr(ca, 'raw_stripped', False) else ''}"
             f"  |  {current}"
         )
         if ca.block_reason == "review_quorum":
