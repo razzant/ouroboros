@@ -102,8 +102,8 @@ ouroboros/tools/scope_required_sources.py — lists the files a reviewer must re
 ouroboros/tools/scope_review_contract.py — checks the answers to part 2 of a brief (`normalize_scope_items`, shared with `scripts/validate_scope_receipt.py`)
 ouroboros/tools/scope_window.py — gives the window that sizes a two-part brief; if unknown, 1,000,000 tokens for the default reviewer, 200,000 for others
 ouroboros/tools/review_context_atlas.py — builds the map of the repository in a brief: every tracked path, but no file bodies (`repository_index`)
-ouroboros/tools/review_file_pack.py — packs changed files whole for reviewers without tools; names what it leaves out, such as files over 1 MB
-ouroboros/tools/review_binary_context.py — captures the staged diff exactly and describes a binary file by hash, mode and size
+ouroboros/tools/review_file_pack.py — packs changed files whole for reviewers without tools; names what it leaves out, such as files over 1 MB (§6.10 "The coupling question")
+ouroboros/tools/review_binary_context.py — captures the staged diff exactly (§6.4 "Subject operation") and describes a binary file by hash, mode and size (§6.10 "The coupling question")
 ouroboros/review_words.py — lists the texts a change adds, alters or removes in Python, JavaScript and HTML
 ouroboros/tools/review_synthesis.py — computes each reviewer's input limit and the largest prompt a quorum can take; writes part 2 of a brief
 ouroboros/tools/review_response.py — turns one reviewer's raw reply into the row the round counts: verdict, error or pending, cost, run ids
@@ -138,7 +138,7 @@ ouroboros/review_live_join.py — lets a repeated review call wait for reviewers
 ouroboros/review_waiting.py — keeps what may wake me from waiting for a review (`wake_on`) and which answers I have been shown (§10 invariant 22)
 ouroboros/review_pause.py — lets me leave a running paid review; its answer waits for me and is not bought again
 ouroboros/review_slot_cancel.py — says whether a stopped delegated reviewer ended, may still run or is unreadable (`ReviewSessionSucceededResultUnavailable`)
-ouroboros/review_continuation.py — continues a stopped delegated reviewer that I name in `continue_seats`
+ouroboros/review_continuation.py — continues a stopped delegated reviewer that I name in `continue_seats` (§6.10 "Reading, leaving and resuming a review")
 ouroboros/review_source_closure.py — copies every source a review request names into the task's store before a reviewer is paid
 ouroboros/triad_review.py — sets the form of each review's answer (`review_output_shape`: array, two parts, report, plan reply); reads an array (`REVIEW_JSON_ARRAY_CONTRACT`), `[]` if clean, or two parts
 ouroboros/review_verdict_extraction.py — brings the answer of a reviewer that reads files itself into form; the Light model may copy it out, never judge
