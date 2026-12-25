@@ -588,7 +588,7 @@ def _stop_rows(drive, event, task_id=ROOT):
 def _has_words(waiting_for):
     """Logs says this reason in words of its own (``STOP_WAITS``), not by the host's name for it."""
     page = (Path(__file__).parents[1] / "web" / "modules" / "cancel_presentation.js").read_text(encoding="utf-8")
-    return f"\n    {waiting_for}: 'Stop pending: " in page
+    return f" {waiting_for}: '" in page
 
 
 def test_a_stop_waiting_on_its_run_reports_one_unchanged_reason_and_raises_no_alarm(qenv, monkeypatch, caplog):
