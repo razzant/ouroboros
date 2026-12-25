@@ -296,10 +296,10 @@ def test_reader_counts_only_whole_frames_under_a_byte_bound_and_refuses_typed(tm
 @pytest.fixture(params=["woken", "answered"])
 def cut(request, monkeypatch):
     """What ends a receive whose stream is cut: the shutdown itself, or, where it wakes no receive (Windows), the engine
-    that closes its side once the client's end reached it. The second case runs everywhere: only that end is sent."""
-    if request.param == "answered":
+    that closes its side once the client's end reached it. Elsewhere the second case sends only that end."""
+    if request.param == "answered" and sys.platform != "win32":
         monkeypatch.setattr(socket, "SHUT_RDWR", socket.SHUT_WR)
-    elif sys.platform == "win32":
+    elif request.param == "woken" and sys.platform == "win32":
         pytest.skip("a shutdown wakes no receive there")
     return request.param == "answered"
 
