@@ -14,6 +14,7 @@ import { applyPayload, SCOPE_SEPARATOR, translateString } from '../modules/i18n.
 import { installDom, restoreDom } from './chat_dom_fixture.js';
 
 import {
+    duplicateLogEventKey,
     summarizeChatLiveEvent,
     summarizeLogEvent,
     taskCheckpointLabel,
@@ -101,6 +102,20 @@ test('a request refused with its images is one row on the card: its note, or thi
     const refusal = (outcome) => summarizeChatLiveEvent({ type: 'task_checkpoint', task_id: 't1', round: 4,
         checkpoint_kind: 'image_refusal_retry', outcome });
     assert.deepEqual(['answered', 'failed', 'not_sent', undefined].map((outcome) => refusal(outcome).visible), [false, false, true, true]);
+});
+
+test('a start whose checks could not look is no clean start', () => {
+    const start = (issues_count, checks) => ({ type: 'startup_verification', git_sha: 'a', issues_count, checks });
+    const clean = start(0, { uncommitted_changes: { status: 'ok' }, budget: { status: 'skipped' }, model: { configured: 'm' } });
+    const blind = start(0, { ...clean.checks, uncommitted_changes: { status: 'unchecked', error: 'git did not answer' } });
+    const found = start(1, { ...blind.checks, version_sync: { status: 'warning' } });
+    const said = (event) => { const { phase, body, meta } = summarizeLogEvent(event); return [phase, body, ...meta]; };
+    assert.deepEqual(said(clean), ['ok', 'uncommitted_changes:ok | budget:skipped', '0 issues']);
+    assert.deepEqual(said(blind), ['warn', 'uncommitted_changes:not checked | budget:skipped', '0 issues', '1 not checked']);
+    assert.deepEqual(said(found), ['warn', 'uncommitted_changes:not checked | budget:skipped | version_sync:warning', '1 issues', '1 not checked']);
+    assert.deepEqual(said(start(0, undefined)), ['ok', '', '0 issues']);  // a row saved without its checks
+    // Two starts of one commit within minutes fold into one row: a blind one never hides behind a clean one.
+    assert.equal(new Set([clean, blind, found].map(duplicateLogEventKey)).size, 3);
 });
 
 test('live, reopened and Logs service stops keep launch-specific links and a failed neighbour', () => {

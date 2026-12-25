@@ -360,6 +360,20 @@ def _is_release_tag(tag: str) -> bool:
     return bool(normalize_release_tag(tag))
 
 
+# A check that could not look (Git did not answer, a version file is unreadable): it counts no issue, and its readers
+# (the Logs row, ``context_first_hour``) say that it was not checked instead of taking the zero for a clean start.
+UNCHECKED = "unchecked"
+
+
+def _git_unanswered(env: Any, error: Exception) -> Dict[str, Any]:
+    """What a check records when Git gave no answer: Git's own reason (say, a folder of another user), else the error's.
+    A body copied without its history (a source archive) has nothing to ask at any start: that is a skip."""
+    if not (pathlib.Path(env.repo_dir) / ".git").exists():
+        return {"status": "skipped", "reason": "no Git checkout"}
+    refused = (error.stderr or b"") if isinstance(error, subprocess.CalledProcessError) else b""
+    return {"status": UNCHECKED, "error": refused.decode("utf-8", "backslashreplace").strip() or str(error)}
+
+
 def check_uncommitted_changes(env: Any) -> Tuple[dict, int]:
     """Warn on dirty worker boot; rescue/reset is supervisor-owned, never worker-owned.
 
@@ -376,7 +390,7 @@ def check_uncommitted_changes(env: Any) -> Tuple[dict, int]:
         )
         stdout, _, warning = git_scan_output(result.stdout, result.stderr)
         if warning:
-            return {"status": "error", "error": warning}, 0
+            return {"status": UNCHECKED, "error": warning}, 0
         dirty_files = [l.strip() for l in stdout.strip().split('\n') if l.strip()]
         if dirty_files:
             log.warning(
@@ -391,11 +405,12 @@ def check_uncommitted_changes(env: Any) -> Tuple[dict, int]:
             }, 1
         return {"status": "ok"}, 0
     except Exception as e:
-        return {"status": "error", "error": str(e)}, 0
+        return _git_unanswered(env, e), 0
 
 
 def check_version_sync(env: Any) -> Tuple[dict, int]:
-    """Check VERSION file sync with git tags and pyproject.toml."""
+    """Check VERSION file sync with git tags and pyproject.toml. A mismatch found before the check stopped stays one."""
+    issue_count, result_data = 0, {}
     try:
         from ouroboros.tools.release_sync import (
             _normalize_pep440,
@@ -407,8 +422,7 @@ def check_version_sync(env: Any) -> Tuple[dict, int]:
             next_cycle_problem,
         )
         version_file = read_text(env.repo_path("VERSION")).strip()
-        issue_count = 0
-        result_data: Dict[str, Any] = {"version_file": version_file}
+        result_data["version_file"] = version_file
 
         pyproject_path = env.repo_path("pyproject.toml")
         pyproject_content = read_text(pyproject_path)
@@ -451,11 +465,14 @@ def check_version_sync(env: Any) -> Tuple[dict, int]:
         except Exception:
             log.debug("Failed to check ARCHITECTURE.md version", exc_info=True)
 
-        result = subprocess.run(
-            ["git", "describe", "--tags", "--abbrev=0"],
-            cwd=str(env.repo_dir),
-            capture_output=True, text=True, timeout=10
-        )
+        try:
+            result = subprocess.run(
+                ["git", "describe", "--tags", "--abbrev=0"],
+                cwd=str(env.repo_dir),
+                capture_output=True, text=True, timeout=10
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            return {**_git_unanswered(env, e), **result_data}, issue_count
         if result.returncode != 0:
             result_data["status"] = "warning"
             result_data["message"] = "no_tags"
@@ -480,7 +497,7 @@ def check_version_sync(env: Any) -> Tuple[dict, int]:
 
         return result_data, issue_count
     except Exception as e:
-        return {"status": "error", "error": str(e)}, 0
+        return {"status": UNCHECKED, "error": str(e), **result_data}, issue_count
 
 
 def check_budget(env: Any) -> Tuple[dict, int]:
@@ -765,8 +782,10 @@ def check_stray_server_processes(env: Any) -> Tuple[Dict[str, Any], int]:
             log.warning("Stray ouroboros server process(es) outside this install: %s", stray)
             return {"status": "stray_processes", "processes": stray}, 1
         return {"status": "ok"}, 0
-    except Exception:
-        return {"status": "skipped"}, 0
+    except FileNotFoundError:
+        return {"status": "skipped", "reason": "no pgrep"}, 0
+    except Exception as e:
+        return {"status": UNCHECKED, "error": str(e)}, 0
 
 
 def check_extension_health(env: Any) -> Tuple[Dict[str, Any], int]:
@@ -777,8 +796,8 @@ def check_extension_health(env: Any) -> Tuple[Dict[str, Any], int]:
 
         drive_root = pathlib.Path(getattr(env, "drive_root", None) or env.drive_path("state").parent)
         regressed = regressed_extensions(drive_root)
-    except Exception:
-        return {"status": "skipped"}, 0
+    except Exception as e:
+        return {"status": UNCHECKED, "error": str(e)}, 0
     if regressed:
         names = [str(r.get("skill") or "?") for r in regressed]
         log.warning("Extension regression(s) detected since last healthy version: %s", names)

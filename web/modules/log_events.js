@@ -278,15 +278,12 @@ const toolObservation = (evt, groupId, status) => ({
 });
 
 function describeStartupChecks(checks) {
-    if (!checks || typeof checks !== 'object') return '';
-    const parts = [];
-    for (const [key, value] of Object.entries(checks)) {
-        if (value && typeof value === 'object' && value.status) {
-            parts.push(`${key}:${value.status}`);
-        }
-    }
-    return shortText(parts.join(' | '), 240);
+    return shortText(Object.entries(checks || {}).filter(([, check]) => check?.status)
+        .map(([key, { status }]) => `${key}:${status === 'unchecked' ? 'not checked' : status}`).join(' | '), 240);
 }
+
+/** Start checks that could not look at all (a Git that did not answer): not a problem found, and not a clean start. */
+const uncheckedCount = (evt) => Object.values(evt.checks || {}).filter((check) => check?.status === 'unchecked').length;
 
 // Typed pending-cancel projection (phase A cancel redesign): a durable cancel
 // intent is open and the supervisor teardown has not settled yet. This is NOT a
@@ -987,9 +984,10 @@ function summarizeHostLogEvent(evt, t, view, about, tool) {
             meta: stop.pending ? [stop.pending, ...stop.meta] : stop.meta }), subject: stop.subject, pending: stop.pending };
     }
     if (t === 'startup_verification') {
-        return view(Number(evt.issues_count || 0) > 0 ? 'warn' : 'ok', 'Startup verification', {
+        const unchecked = uncheckedCount(evt);
+        return view(Number(evt.issues_count || 0) > 0 || unchecked ? 'warn' : 'ok', 'Startup verification', {
             body: describeStartupChecks(evt.checks),
-            meta: [`${evt.issues_count || 0} issues`],
+            meta: [`${evt.issues_count || 0} issues`, unchecked ? `${unchecked} not checked` : ''],
         });
     }
 
@@ -1533,7 +1531,7 @@ function summarizeChatLiveEventView(evt, known) {
 
 export function duplicateLogEventKey(evt) {
     const t = evt.type || evt.event || '';
-    if (t === 'startup_verification') return `${t}:${evt.git_sha || ''}:${evt.issues_count || 0}`;
+    if (t === 'startup_verification') return `${t}:${evt.git_sha || ''}:${evt.issues_count || 0}:${uncheckedCount(evt)}`;
     if (t === 'worker_sha_verify') return `${t}:${evt.expected_sha || ''}:${evt.observed_sha || ''}:${workerShaRelation(evt)}`;
     if (t === 'deps_sync_ok') return `${t}:${evt.reason || ''}:${evt.source || ''}`;
     return '';
