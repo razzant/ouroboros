@@ -50,6 +50,7 @@ from ouroboros.observability import mark_last_answer, new_call_id, new_execution
 from ouroboros.pricing import emit_llm_usage_event, normalize_usage_cost as _normalize_usage_cost
 from ouroboros.llm_routing import _resolver_route
 from ouroboros.qwencloud import qwencloud_refusal
+from ouroboros.redaction import mask_for_log
 from ouroboros.send_clock import main_send_scope
 from ouroboros.task_pacing import main_loop_wire_options, task_chat_conversation_id
 from ouroboros.task_custody import canonical_owner_root
@@ -790,10 +791,10 @@ def _record_llm_call_error(
     if getattr(error, "code", "") == "connection_unavailable":
         observe_connection_unavailable(ctx.drive_logs.parent, ctx.model, error, use_local=bool(ctx.use_local))
     error_event = {
-        "ts": utc_now_iso(), "type": "llm_api_error", **identity, "error": display_error,
+        "ts": utc_now_iso(), "type": "llm_api_error", **identity, "error": mask_for_log(display_error),
         "error_kind": classification.kind, "retry_same_request": will_retry,
         "status_code": classification.status_code, "provider_code": display_code,
-        "provider_message": provider_message, "use_local": ctx.use_local, "provider": err_provider,  # where it went
+        "provider_message": mask_for_log(provider_message), "use_local": ctx.use_local, "provider": err_provider,  # where it went
         **({"connection": err_connection} if err_connection else {}),
         **({"response_provider": err_resp_provider} if err_resp_provider else {}),
         "requested_profile": ((getattr(error, "usage", {}) or {}).get("claudexor") or {}).get(

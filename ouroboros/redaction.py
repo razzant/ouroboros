@@ -15,15 +15,16 @@ import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import quote, unquote
+from urllib.parse import quote, quote_plus, unquote
 
 from ouroboros.secret_masking import (
-    SCHEMA_KINDS, SCHEMA_MAPS, SCHEMA_NOTES, SECRET_TOKEN_PATTERNS, call_mask_walk, configured_secret_values,
+    SCHEMA_KINDS, SCHEMA_MAPS, SCHEMA_NOTES, SECRET_TOKEN_PATTERNS, MaskingFailed, call_mask_walk, configured_secret_values,
     UNVERIFIED_SETTING_REFERENCE as UNVERIFIED_SETTING_REFERENCE, known_value_echoes, masked_form_value,
     masked_setting_references, opaque_argument, opaque_field_names, redact_known_values, redact_pem_private_keys,
     unique_shown_key,
 )
 from ouroboros.tool_capabilities import GATEWAY_TOOL_NAMES
+from ouroboros.utils import sanitize_tool_result_for_log
 
 # A trailing quantity/identity qualifier names METADATA about a credential —
 # a count, budget, or label — never the secret value itself (``token_estimate``,
@@ -394,19 +395,32 @@ _LOG_KEYS: Tuple[Tuple[str, ...], frozenset] = ((), frozenset())  # what ``saved
 
 
 def saved_key_values() -> Tuple[str, ...]:
-    """``configured_secret_values``; an answer is kept for the logs of this process (``mask_saved_keys``)."""
+    """``configured_secret_values``; an answer is kept for the logs of this process (``mask_for_log``)."""
     global _LOG_KEYS
     values = configured_secret_values()
     if values and values != _LOG_KEYS[0]:  # nothing read or none saved: what a log hid before stays hidden
-        _LOG_KEYS = values, frozenset(known_value_echoes({*values, *(quote(value, safe="") for value in values)}))
+        in_address = {spell(value, errors="replace") for value in values for spell in (quote, quote_plus)}
+        _LOG_KEYS = values, frozenset(known_value_echoes({*values, *in_address}))
     return values
 
 
-def mask_saved_keys(text: str) -> str:
-    """A log's copy of ``text`` without the keys saved in Settings, as this process last read them: the rules here know few
-    keys by their form. It reads nothing itself, for a line can be logged inside a save, under its lock."""
-    spelled = _LOG_KEYS[1]
-    return redact_known_values(text, spelled) if any(key in text for key in spelled) else text
+def projected_text(text: str, *, walk=None) -> str:
+    """``redact_projection`` of one text."""
+    return redact_projection(text, walk=walk).value
+
+
+def mask_for_log(text: str, rules: Callable[..., str] = sanitize_tool_result_for_log) -> str:
+    """``rules`` over a log's copy of ``text``, with the keys saved in Settings masked too: the rules know few keys by
+    their form. Both read the original text, as for a call's arguments, so neither hides from the other what it looks for.
+    The keys are those this process last read; nothing is read here, for a line can be logged inside a save, under its lock."""
+    kept = [key for key in _LOG_KEYS[1] if key in text]
+    if not kept:
+        return rules(text)
+    walk = call_mask_walk(text, kept)
+    try:
+        return walk.finish(rules(text, walk=walk))
+    except MaskingFailed:  # the rules did not complete: what they do alone, and still a row
+        return redact_known_values(rules(text), kept)
 
 
 _NOT_OPAQUE = object()  # ``_redact_any``'s ``opaque``: this field has no mask of its tool's own

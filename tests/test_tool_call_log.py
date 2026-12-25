@@ -58,6 +58,33 @@ def test_a_short_result_is_masked_in_its_row_like_a_long_one(tmp_path):
     assert _rows(logs / "tools.jsonl")[-1]["result_preview"] == "https://***REDACTED***:***REDACTED***@x.io"
 
 
+@pytest.mark.parametrize("ends", ["answers", "fails", "raises"])
+def test_a_failed_calls_rows_hide_a_key_saved_in_settings(tmp_path, monkeypatch, ends):
+    """A skill's error quotes the address it asked, key and all, and no rule knows this key by its form. An ordinary
+    answer keeps its words: one of them can be a setting too."""
+    from ouroboros import redaction
+
+    monkeypatch.setattr(redaction, "configured_secret_values", lambda: ("0a1b2c3d4e5f6071",))
+    said = "403 for https://weather.example/now?appid=0a1b2c3d4e5f6071"
+
+    def handler(_name, _args):
+        if ends == "raises":
+            raise ConnectionError(said)
+        status, code = ("ok", "OK") if ends == "answers" else ("error", "EXTENSION_ERROR")
+        return ToolResult(status=status, code=code, text=said)
+
+    registry = _Registry(tmp_path, handler)
+    result, logs = _call(registry, tmp_path)
+    assert said in result["result"]  # the mind receives what the tool said
+    rows = [_rows(logs / "tools.jsonl")[-1]["result_preview"]]
+    rows += [frame["result_preview"] for frame in registry.frames if frame.get("type") == "tool_call_finished"]
+    if ends == "raises":
+        rows += [row["error"] for row in _rows(logs / "events.jsonl") if row["type"] == "tool_error"]
+        assert len(rows) >= 2
+    shown = said if ends == "answers" else said.replace("0a1b2c3d4e5f6071", "***")
+    assert all(shown in row for row in rows), rows
+
+
 def test_a_works_calls_of_one_skill_are_known_by_their_dispatch_records(tmp_path):
     """On the canonical drive, for a forked work too, whatever the logs hold. A broken record or a stray file is no call."""
     from ouroboros.extension_surface_names import extension_name_prefix, extension_surface_name

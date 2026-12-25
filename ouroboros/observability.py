@@ -28,7 +28,7 @@ from ouroboros.finalization_timing import (  # noqa: F401 — compatibility expo
     emit_finalization_timing, mark_last_answer, stamp_finalization_enqueue,
     task_timing, task_timing_scope, timed_phase, without_finalization_timing,
 )
-from ouroboros.redaction import RedactionResult, mask_saved_keys, redact_call_record, redact_projection
+from ouroboros.redaction import RedactionResult, mask_for_log, projected_text, redact_call_record, redact_projection
 from ouroboros.utils import (
     atomic_write_json,
     extract_trailing_json_object,
@@ -1583,7 +1583,7 @@ class SecretRedactingLogFilter(logging.Filter):
             if record.exc_info and not record.exc_text:
                 record.exc_text = logging.Formatter().formatException(record.exc_info)
             for name, text in (("msg", record.getMessage()), ("exc_text", record.exc_text), ("stack_info", record.stack_info)):
-                if text and (redacted := str(redact_projection(mask_saved_keys(text)).value)) != text:
+                if text and (redacted := mask_for_log(text, projected_text)) != text:
                     setattr(record, name, redacted)
                     if name == "msg":
                         record.args = ()
