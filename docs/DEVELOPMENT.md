@@ -1,8 +1,8 @@
-# DEVELOPMENT.md — Development Principles & Module Guide
+# DEVELOPMENT.md — Engineering Handbook
 
 This handbook tells how Ouroboros's own code is changed: what a change of each kind has to keep, why, and which test or review holds it. No rule here stands above judgment. When a rule and the code disagree, find out which one is wrong and correct that side in the same change, whether it is the rule or the code (chapter 01).
 
-Open the chapter whose title names what you are about to change; its first lines say which cases it covers. When a rule changes, rewrite the sentence that states it and keep no record of the past here. How these texts are written and what they may cost is in chapter 02, "Documentation contract".
+One chapter is seldom enough. Before a change read section 10 of ARCHITECTURE, the rules that bind several parts and the choices already turned down, and then the chapters of both books that own what you change; the first lines of a chapter say which cases it covers. A new tool, for example, needs chapter 06 here for its registration and its guards, chapter 14 for its tests and ARCHITECTURE §6.1 for what happens between its call and its result. Its description may also stand in the first request of every task, which must not grow (chapter 02, "Size rule"). When a rule changes, rewrite the sentence that states it and keep no record of the past here. How these texts are written and what they may cost is in chapter 02, "Documentation contract".
 
 ## Chapters
 

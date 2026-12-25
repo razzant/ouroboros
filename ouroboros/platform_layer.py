@@ -288,9 +288,9 @@ _BIRTH_IN_STAMP = not sys.platform.startswith("linux")  # there each container n
 
 
 def _birth(pid: int) -> str:
-    from ouroboros.process_identity import process_kernel_birth
+    from ouroboros.process_identity import own_kernel_birth, process_kernel_birth
 
-    return process_kernel_birth(pid) or ""
+    return own_kernel_birth() if pid == os.getpid() else process_kernel_birth(pid) or ""
 
 
 def _born_apart(pid: int, fields: List[bytes]) -> bool:

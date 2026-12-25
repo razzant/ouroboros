@@ -754,7 +754,7 @@ def _scripted_host(monkeypatch, plugin, answers: list[str]) -> tuple[list[dict],
     posts: list[dict] = []
     accepted: list[str] = []
 
-    async def host_post(_api, path, payload):
+    async def host_post(_api, path, payload, *, method="POST"):
         if path != "/chat/inject":
             return 200, {}
         posts.append(payload)
@@ -767,20 +767,26 @@ def _scripted_host(monkeypatch, plugin, answers: list[str]) -> tuple[list[dict],
             return 500, {"ok": False, "error": "busy while writing"}
         if answer == "unavailable":  # a 503 that does not say this attempt was not recorded
             return 503, {"ok": False, "error": "busy"}
+        if answer == "silent":
+            raise httpx.ReadTimeout("the host gave no answer")
+        if payload["client_message_id"] in accepted:  # as the host knows a repeat (test_host_service_operation_identity)
+            return 202, {"ok": True, "status": "accepted", "rejoined": True}
+        accepted.append(payload["client_message_id"])
         if answer == "lost":
             raise httpx.ReadError("the host's answer was lost")
-        accepted.append(payload["client_message_id"])
         return 202, {"ok": True, "status": "queued"}
 
     monkeypatch.setattr(plugin, "_host_post", host_post)
     return posts, accepted
 
 
-def test_an_update_the_host_did_not_accept_is_delivered_again_and_accepted_once(tmp_path, monkeypatch):
+@pytest.mark.parametrize("answers", [["not_accepted", "not_accepted"], ["silent", "lost"]], ids=["refused", "unanswered"])
+def test_an_update_the_host_did_not_accept_is_delivered_again_and_accepted_once(tmp_path, monkeypatch, answers):
+    """Refused before it was kept, or left without an answer by a stalled host, which may have taken it all the same."""
     plugin, _api_mod, _notifier = _load()
     monkeypatch.setattr(plugin, "_HONOR_ENV_PROXIES", False)
     monkeypatch.setattr(plugin, "_NOT_ACCEPTED_RETRY_SEC", 0.01)
-    posts, accepted = _scripted_host(monkeypatch, plugin, ["not_accepted", "not_accepted"])
+    posts, accepted = _scripted_host(monkeypatch, plugin, list(answers))
 
     async def scenario():
         async with _CloudServer(first_update_id=10) as server:
@@ -799,8 +805,8 @@ def test_an_update_the_host_did_not_accept_is_delivered_again_and_accepted_once(
     assert not server.methods("sendMessage"), "a delivery the host will take later is no failure to report"
 
 
-@pytest.mark.parametrize("answer", ["server_error", "unavailable", "lost"])
-def test_an_update_whose_outcome_is_unknown_is_never_delivered_again(tmp_path, monkeypatch, answer):
+@pytest.mark.parametrize("answer", ["server_error", "unavailable"])
+def test_a_failure_the_host_answers_with_is_said_once_and_never_delivered_again(tmp_path, monkeypatch, answer):
     plugin, _api_mod, _notifier = _load()
     monkeypatch.setattr(plugin, "_HONOR_ENV_PROXIES", False)
     monkeypatch.setattr(plugin, "_NOT_ACCEPTED_RETRY_SEC", 0.01)
@@ -815,7 +821,7 @@ def test_an_update_whose_outcome_is_unknown_is_never_delivered_again(tmp_path, m
             return server, state
 
     server, state = asyncio.run(scenario())
-    assert [post["text"] for post in posts] == ["first", "second"], "an unknown outcome is not sent again"
+    assert [post["text"] for post in posts] == ["first", "second"], "a failure is an answer: nothing is held behind it"
     assert accepted == [posts[1]["client_message_id"]]
     assert _cursor(state)["offset"] == 12
     assert len(server.methods("sendMessage")) == 1, "the owner is told once that the update failed"
@@ -1016,7 +1022,7 @@ def test_a_panic_sent_now_does_not_wait_for_the_line_an_earlier_one_gets(tmp_pat
     assert told == [plugin._LOCALIZED_TEXTS["en"]["panic_earlier"]] and [post["text"] for post in posts] == ["/panic"]
 
 
-@pytest.mark.parametrize("door", ["closed", "silent", "refuses"])
+@pytest.mark.parametrize("door", ["closed", "silent", "broken", "refuses"])
 @pytest.mark.parametrize("owner", ["known", "unsaved", "unknown", "another"])
 def test_a_panic_its_host_service_does_not_answer_reaches_the_process_it_runs_in(tmp_path, monkeypatch, owner, door):
     """An ordinary restart closes that service before this reader stops, and a busy server loop answers late. The
@@ -1047,6 +1053,8 @@ def test_a_panic_its_host_service_does_not_answer_reaches_the_process_it_runs_in
         async def host_post(*_args, **_kwargs):
             if door == "refuses":
                 return 403, {"error": "permission denied"}
+            if door == "broken":  # its own code failed before it could ask anybody
+                return 500, {}
             raise httpx.ReadTimeout("no answer")
 
         monkeypatch.setattr(plugin, "_host_post", host_post)
@@ -1069,6 +1077,26 @@ def test_a_panic_its_host_service_does_not_answer_reaches_the_process_it_runs_in
     assert said == ([words["before_panic"]] if stops and owner == "known" else
                     [words["panic_waits"]] if door == "closed" and not stops else
                     [words["panic_unconfirmed"], words["before_panic"]])
+
+
+def test_a_closed_door_is_known_before_a_panic_stops_waiting_for_it(tmp_path, monkeypatch):
+    """Windows refuses a closed port after two seconds, the whole time a Panic waits for its answer. Taken for a silent
+    door, that Panic was dropped with "will not be retried"; a closed one asked nobody, so it is asked again."""
+    plugin, _, _ = _load()
+    _saved, api = _state(tmp_path)
+
+    class ClosedOnWindows(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            limit = request.extensions["timeout"]["connect"]
+            await asyncio.sleep(min(limit, 2.03))
+            raise (httpx.ConnectTimeout if limit < 2.03 else httpx.ConnectError)("fixture: a closed port", request=request)
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: real(**kwargs, transport=ClosedOnWindows()))
+    monkeypatch.setattr("supervisor.message_bus.try_get_bridge", lambda: None)
+    with pytest.raises(plugin.InjectNotAccepted):
+        asyncio.run(plugin._handle_owner_message(
+            api, types.SimpleNamespace(bot_id="1"), {"update_id": 1, **_owner_message("/panic")}, 1, "all", "en"))
 
 
 def test_words_the_host_was_not_there_to_take_are_delivered_when_it_is(tmp_path, monkeypatch):
@@ -1096,6 +1124,36 @@ def test_words_the_host_was_not_there_to_take_are_delivered_when_it_is(tmp_path,
 
     assert asyncio.run(scenario()) == [plugin._LOCALIZED_TEXTS["en"]["message_waits"]], "a long wait is said, once"
     assert posts == ["are you back?"]
+
+
+def test_the_minutes_a_host_is_silent_count_as_waiting(tmp_path, monkeypatch):
+    """The phone hears of the wait after the first attempt that got no answer, not after eight of them, and once."""
+    plugin, _, _ = _load()
+    monkeypatch.setattr(plugin, "_HONOR_ENV_PROXIES", False)
+    monkeypatch.setattr(plugin, "_NOT_ACCEPTED_RETRY_SEC", 0.01)
+    monkeypatch.setattr(plugin, "_NOT_ACCEPTED_TOLD_SEC", 0.2)
+    posts, heard, telegram = [], [], []
+
+    async def host_post(_api, _path, payload):
+        posts.append(payload["client_message_id"])
+        heard.append(len(telegram[0].methods("sendMessage")))
+        if len(posts) < 3:
+            await asyncio.sleep(0.25)
+            raise httpx.ReadTimeout("no answer")
+        return 202, {"ok": True, "status": "queued"}
+
+    monkeypatch.setattr(plugin, "_host_post", host_post)
+
+    async def scenario():
+        async with _CloudServer(first_update_id=10) as server:
+            telegram.append(server)
+            state, api = _state(tmp_path, TELEGRAM_API_BASE=server.origin)
+            server.push(_owner_message("are you there?"))
+            await _poll(plugin, api, lambda: _cursor(state)["offset"] == 11)
+            return [form["text"] for form in server.methods("sendMessage")]
+
+    assert asyncio.run(scenario()) == [plugin._LOCALIZED_TEXTS["en"]["message_waits"]]
+    assert heard == [0, 1, 1] and len(set(posts)) == 1, "the same message each time"
 
 
 def test_a_progress_index_that_cannot_be_saved_fails_no_accepted_message(tmp_path, monkeypatch):

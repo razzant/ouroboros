@@ -230,7 +230,7 @@ def test_a_run_delivery_that_fails_is_named_and_hides_no_other(tmp_path, monkeyp
     monkeypatch.setattr(client, "request", lambda method, *_a, **_kw: {"task_id": "done"} if method == "POST" else result)
     monkeypatch.setattr(cli, "open_url", lambda *_a, **_kw: Body(b"diff --git a/a b/a\n"))
     monkeypatch.setattr(cli, "_client", lambda *args, **kwargs: client)
-    absent = tmp_path / "absent"
+    absent = tmp_path / "ab\\sent"  # a backslash on every system: the path is told as it is, ready to copy
     patch = (absent if failing == "patch_folder" else tmp_path) / "result.patch"
     saved = (absent if failing == "result_folder" else tmp_path) / "result.json"
     flags = ["--jsonl"] if jsonl else []

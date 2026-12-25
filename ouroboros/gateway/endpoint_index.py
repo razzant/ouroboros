@@ -521,7 +521,7 @@ HTTP_SHAPES: dict[str, Shape] = {
         f"200:TaskCreateResponse {_TASK_ERRORS} 422:TaskCreateResponse", "TaskCreateRequest",
         note="task_id is the operation identity; 503 status unconfirmed is an unknown outcome: never resend under a new id"),
     "GET /api/tasks": Shape("200:TaskListResponse 503:ErrorResponse", query="status limit queue_only"),
-    "GET /api/tasks/{task_id}": Shape("200:TaskDetailResponse 400,404,503:ErrorResponse", query="review_wait"),
+    "GET /api/tasks/{task_id}": Shape("200:TaskDetailResponse 400,404,503:ErrorResponse", query="review_wait quiz_id"),
     "GET /api/tasks/{task_id}/artifacts/{name}": Shape(
         "200,206:file 400,404,409,410,500,503:ErrorResponse", query="relpath archive source letter", headers="Range",
         note="Range supported; x-ouroboros-artifact-sha256 when the bytes are verified; ?letter=<letter id> with "

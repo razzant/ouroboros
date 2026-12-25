@@ -409,6 +409,14 @@ def _stop_or_exit(stop, root: pathlib.Path | None) -> None:
             os._exit(_PANIC_EXIT_CODE)
 
 
+def loaded_bridge():
+    """The chat's bridge as this process already holds it, for a door of Panic: a message bus nobody loaded, or one still
+    loading, has none yet, and a door that loaded it would put a slow disk or a broken copy between a press and its stop."""
+    with contextlib.suppress(Exception):
+        return sys.modules["supervisor.message_bus"].try_get_bridge()
+    return None
+
+
 def request_panic(bridge, text: str, *, startup_owner_command=None, evidence=None,
                   source="web", user_id=0, chat_id=0, data_dir=None) -> bool | None:
     """Accept an emergency through its owner, never ordinary command admission. None: ``PanicIngress.request``.

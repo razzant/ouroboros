@@ -42,7 +42,7 @@ from ouroboros.config import (
     get_llm_transport_read_timeout_sec,
     get_task_abs_ceiling_sec,
 )
-from ouroboros.review_continuation import CONTINUE_SEATS_SCHEMA
+from ouroboros.review_continuation import CONTINUE_SEATS_SCHEMA, CONTINUED_SEAT
 from ouroboros.review_execution_projection import plan_reply_name
 from ouroboros.tools import plan_ask, plan_packet
 from ouroboros.tools.plan_review_runtime import REVIEWER_EFFORT_SCHEMA as _REVIEWER_EFFORT_SCHEMA
@@ -78,9 +78,9 @@ _DONE_WHEN_SCHEMA = {
     "items": {
         "type": "object", "additionalProperties": False,
         "properties": {
-            "id": {"type": "string", "description": "Your stable name for this outcome (minted claim_N when absent); link verify_and_record receipts via criterion_id."},
+            "id": {"type": "string", "description": "My stable name for this outcome (minted claim_N when absent); link verify_and_record receipts via criterion_id."},
             "claim": {"type": "string", "description": "The observable outcome acceptance will judge — what is true when the work is done — or a method my human fixed for this work, never a method of my own choosing."},
-            "support": {"type": "string", "description": "How it will be shown, in your words: a command and its expected output, a screenshot and what it must show, a judgment and by whom, the owner confirming."},
+            "support": {"type": "string", "description": "How it will be shown, in my words: a command and its expected output, a screenshot and what it must show, a judgment and by whom, the owner confirming."},
             "surface": {"type": "string", "description": "Optional: the interface or place where the claim is observed."},
         },
         "required": ["claim"],
@@ -92,64 +92,57 @@ _DONE_WHEN_SCHEMA = {
 _SCHEMA = {
     "name": "plan_task",
     "description": (
-        (
-            'Record a plan or consult a council for code, research, deliverables, computer use or action in the '
-            'world. WRITE (free): goal, done_when, affected_paths and/or plan create a revision. Omitted fields '
-            'carry forward. Identical content changes nothing. First revision requires affected_paths ([] for no '
-            'changed files). A body path makes it a body plan and gives participants the constitutional pack. '
-            "ASK (the only paid act): ask='council' sends the current revision to the review pool (Main alone "
-            'when no reviewer is marked), ask=[ids] to exactly those participants — pool seats or any enabled '
-            "catalog row (unticked advisers are heard, not counted); a body plan's first ask outside Cyber Pro "
-            'requires a ticked reviewer and a reason when narrowed; Cyber Pro is free. Later asks use the named '
-            "rows. Asked before any revision, an ask is a reading: participants receive my human's words, the "
-            'objective with its author, the room and my message — no plan — and say how they read the request; '
-            'nothing they raise then holds, and the first reading of declared body work is seated like a body '
-            "plan's first ask. Participants answer in parallel the first time and see each other's answers on "
-            'later asks; each receives the plan or its delta, the council so far, its own open objections, your '
-            'message and your attachments. While the sending process lives, each answer reaches you at your next '
-            'step, and one mailbox frame when every counted participant settles, answered or not; after a restart '
-            'READ or the next ask collects ready replies free; a pending ask holds no ending; a reply after the task '
-            'ends is kept in its plan record and shows as late feedback in this room when the room is known. READ '
-            '(no arguments, free) shows the '
-            'current revision, every open objection with who raised it, who saw which revision, the latest '
-            'contributions and the pending asks. An objection stands until the participant who raised it '
-            'withdraws it (ask that participant again after you revise or argue); nobody votes and there is no '
-            'verdict. An open objection is disclosed in your final answer; nothing holds it.'
-        )
+        'Record a plan or consult a council for code, research, deliverables, computer use or action in the world. '
+        'WRITE (free): goal, done_when, affected_paths and/or plan create a revision; the first one needs affected_paths '
+        '([] when no files change). Omitted fields carry forward. '
+        "Identical content changes nothing. A path in Ouroboros's own body makes it a body plan and gives participants "
+        "the constitutional pack. ASK (the only paid act): ask='council' sends the current revision to the review pool "
+        '(Main alone when no reviewer is marked), ask=[ids] to exactly those participants. Asked before any revision, '
+        "it is a reading: participants receive my human's words, the objective with its author, the room and my "
+        'message, no plan, and say how they read the request; what they raise then is advice. Participants answer in '
+        "parallel the first time and see each other's answers on later asks; each receives the plan or its delta, the "
+        'council so far, its own open objections, my message and what I attach. I go on working while they '
+        'answer; neither a pending ask nor an open objection holds my ending. READ (no arguments, free) collects ready replies and shows the current revision, every open '
+        'objection with who raised it, who saw which revision, the latest contributions and the pending asks. An '
+        'objection stands until the participant who raised it withdraws it (ask that participant again after I revise '
+        'or argue); nobody votes and there is no verdict.'
     ),
     "parameters": {
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "goal": {"type": "string", "description": "Your reading of the original aim. What would change for whom?"},
+            "goal": {"type": "string", "description": "My reading of the original aim. What would change for whom?"},
             "done_when": _DONE_WHEN_SCHEMA,
             "affected_paths": {
                 "type": "array", "items": {"type": "string"},
                 "description": ("The FILES the work will CHANGE — paths relative to the subject workspace root, absolute, or "
                                 "file://; [] when it changes no files. Required on the first revision. The only field read as paths."),
             },
-            "plan": {"type": "string", "description": ("Prose: your reading of the ask and the bar, the approach, constraints, "
+            "plan": {"type": "string", "description": ("Prose: my reading of the ask and the bar, the approach, constraints, "
                                                         "expensive-to-reverse decisions with their alternatives, risks.")},
             "ask": {
                 "anyOf": [{"type": "string", "enum": ["council"]}, {"type": "array", "items": {"type": "string"}, "minItems": 1}],
-                "description": ("Whom to ask now: 'council' = the review pool; or participant ids (pool seat ids, catalog row ids/handles). "
-                                "Named recipients only — nothing is sent unless you ask. Before any revision, they read the request."),
+                "description": ("Whom to ask now: 'council' = the review pool; or participant ids (pool seat ids, catalog row ids/handles; "
+                                "unticked rows are heard, not counted). Nothing is sent unless I ask. Outside Cyber Pro the first ask "
+                                "about a body plan, or the first reading of declared body work, names at least one ticked reviewer."),
             },
-            "reason": {"type": "string", "description": "Why these reviewers: required outside Cyber Pro when a first ask about your own code names fewer than all ticked reviewers; later asks name any enabled rows. Advisers are heard, not counted."},
-            "message": {"type": "string", "description": "What you want from the asked participants now (what changed, what you decided and why, what to look at)."},
+            "reason": {"type": "string", "description": (
+                "Why these reviewers: required outside Cyber Pro when a first ask about my own code names fewer than all "
+                "ticked reviewers. Later asks go to any enabled rows I name.")},
+            "message": {"type": "string", "description": "What I want from the asked participants now (what changed, what I decided and why, what to look at)."},
             "attach": {"type": "array", "items": {"type": "string"},
                        "description": ("Evidence locators for the asked participants: a file path (relative to the subject "
                                        "root, absolute or file://), task:<id> for a task's saved result (a helper's included), "
                                        "or chat:<id>; any of them may end in ::lines=A-B (1-based), ::bytes=A-B (0-based), "
                                        "::tail=N (last N bytes), or for a .py file ::symbol=Name (dotted when nested), ranges "
                                        "inclusive. URLs are listed, never fetched. Files attach as read_file may read them, "
-                                       "your own task_drive/artifact_store included, other runtime data never. Each item and "
+                                       "my own task_drive/artifact_store included, other runtime data never. Each item and "
                                        "the ask are bounded; the ask's result and every read list what attached and each "
                                        "locator cut or not attached, with its reason.")},
             "reviewer_effort": {**_REVIEWER_EFFORT_SCHEMA, "description": "Optional panel strength for THIS ask (Auto rows, clamped into the owner's effort range)."},
             "continue_seats": {**CONTINUE_SEATS_SCHEMA, "description": (
                 "Alone: continue stopped session participants of an EARLIER ask, each named as the read's continuable "
-                "offer gives it; the same ask, revision and thread, never a new ask. " + CONTINUE_SEATS_SCHEMA["description"])},
+                "offer gives it; the same ask, revision and thread, never a new ask. " + CONTINUED_SEAT)},
         },
         "required": [],
     },
@@ -538,9 +531,10 @@ def _ask_summary(prepared: Any, record: Mapping[str, Any], record_id: str) -> st
     if running:
         lines.append(f"Started, reply not collected yet: {', '.join(running)}.")
     if awaiting or running:
-        lines.append("While this process lives, answers reach you at your next step; after a restart plan_task() or the next "
-                     "ask collects them free; a pending ask holds no ending; a reply after the task ends is kept in its plan "
-                     "record and shows as late feedback in this room when the room is known.")
+        lines.append("While this process lives, answers reach you at your next step, and one mailbox message comes when every "
+                      "counted participant has settled, answered or not; after a restart plan_task() or the next ask "
+                      "collects them free; a pending ask holds no ending; a reply after the task ends is kept in its plan "
+                      "record and shows as late feedback in this room when the room is known.")
     return "\n".join(lines)
 
 

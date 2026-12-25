@@ -322,7 +322,7 @@ def write_workspace_patch_artifacts(
             tracked_pathspec = ["--", ".", *(f":(exclude,literal){rel}" for rel in exclusions)] if exclusions else ["--"]
             tracked_excluded.extend({"path": rel, "reason": _INCIDENTAL_LOCKFILE_REASON} for rel in sorted(tracked_lock_excludes))
             scope = ["--no-ext-diff", "--no-textconv", "--no-color", diff_base, *tracked_pathspec]
-            diffstat = _git_stdout(["git", "diff", "--stat", *scope], root, errors=errors, env=env)
+            diffstat = _git_stdout(["git", "-c", "core.quotePath=false", "diff", "--stat", *scope], root, errors=errors, env=env)
             total_size += _append_git_output(["git", "diff", "--binary", *scope], root, fh, allow_rc={0},
                                              errors=errors, diagnostics=diagnostics, env=env)
             total_size, unprinted = _append_untracked_patches(root, included_untracked, fh, total_size, errors=errors,

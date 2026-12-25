@@ -200,10 +200,15 @@ def test_a_payload_with_no_place_in_a_note_names_its_keys_and_the_note_that_pass
 
     monkeypatch.setattr(ledger, "DATA_DIR", str(tmp_path))
     root = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root", task_metadata={"root_task_id": "root"})
-    refused = _tree_note(root, "partial_finding", "Half done", payload={"created_by": "scout"})
-    assert "payload (created_by) does not go with kind=partial_finding: that note is text alone, which can hold" in refused, refused
+    refused = _tree_note(root, "partial_finding", "Half done", payload={"created_by": "scout", "share": "half"})
+    assert "payload (created_by, share) does not go with kind=partial_finding: that note is text alone, which can hold" in refused, refused
     assert refused.endswith("Nothing was recorded.") and ledger.tree_ledger_rows("root") == []
-    assert _tree_note(root, "partial_finding", "Half done").startswith("OK:")
+    assert _tree_note(root, "partial_finding", "Half done").endswith("entry (9 chars).")
+    for kind in ("partial_finding", "decision"):  # the author's label alone, 15 of the 36: the row names its author anyway
+        kept = _tree_note(root, kind, "Half done", payload={"created_by": "scout"})
+        assert kept.startswith("OK:") and kept.endswith("Its created_by label was not kept: the entry names the task that wrote it.")
+        row = ledger.tree_ledger_rows("root")[-1]
+        assert (row["kind"], row["text"], row["task_id"], "payload" in row) == (kind, "Half done", "root", False)
     untyped = _tree_note(root, "decision", "Used it", payload={"child_task_id": "c", "disposition": "integrated"})
     assert "payload (child_task_id, disposition) has no type='child_result_disposition'" in untyped, untyped
     assert "with child_task_id, disposition and child_result_sha256, or with children, and no other key" in untyped, untyped

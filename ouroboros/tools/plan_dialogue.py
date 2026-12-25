@@ -330,7 +330,8 @@ def _quiz_text(row: Mapping[str, Any], *, provenance: bool = False, addressed: b
         # The council's snapshot also spells out the author and detail; ordinary room views keep their bytes.
         from ouroboros.answer_facts import host_written_card
 
-        author = "the host's" if host_written_card(quiz) else "the asking task's"
+        host = host_written_card(quiz)
+        author = "the host's" if host else "the asking task's"
         label = f" (the choice is my human's; the option's words are {author})" if provenance else ""
         options = [button["label"] for button in _offered(quiz)] if provenance else options
         # The council's view also keeps the answer's attachment facts: a file this work received by
@@ -338,7 +339,7 @@ def _quiz_text(row: Mapping[str, Any], *, provenance: bool = False, addressed: b
         # chat_uploads shapes: name and reason only, never a stored id, a path, a URL or contents).
         # A reception the recorded facts do not state is never claimed. Every view names files that are
         # the whole answer, else the frame, card included, would stand as my human's own words; an
-        # addressed read prints that frame too, as the host's record.
+        # addressed read prints that frame too, as the host's record written to the task that asked.
         received: list[str] = []
         missed: list[str] = []
         pressed = type(index) is int and 0 <= index < len(options)  # a bool is no press
@@ -366,10 +367,21 @@ def _quiz_text(row: Mapping[str, Any], *, provenance: bool = False, addressed: b
         comment = str(quiz.get("comment") or "")
         # Beside a press or written words the answer's files are named by the host, never in owner words.
         note = f"[answer attachments: {', '.join(received)}]" if received and not files_only else ""
+        asker, about = row.get("task_id"), []
+        if provenance and row.get("mailbox_deliveries"):
+            # The work also got this decision as a letter, joined to the row as one more delivery (``dialogue_evidence``).
+            # Whose question it was and what that task went on under come from the row's own card, never from the
+            # letter's envelope. A snapshot older than the join names no such delivery and keeps its view.
+            from ouroboros.owner_quiz import asker_went_on
+
+            about = [f"[question {qid} of task {asker}] {quiz.get('question') or 'not recorded'}"
+                     + (" (the question's words are the host's)" if host else "")]
+            about += [f"[host record] {went_on}"] if (went_on := asker_went_on(quiz, asker)) else []
+        to = f"task {asker}, which asked" if asker else "the task that asked"
         return "\n".join(part for part in (
             # Their words once: beside a press, or as the own answer itself.
-            f"[answer {qid}] {chosen}" + (f' — "{comment}"' if comment and pressed else ""),
-            note, *missed, f"[recorded by the host as] {row.get('text')}" if addressed and files_only else "") if part)
+            f"[answer {qid}] {chosen}" + (f' — "{comment}"' if comment and pressed else ""), note, *missed, *about,
+            f"[recorded by the host, to {to}] {row.get('text')}" if addressed and files_only else "") if part)
     from ouroboros.answer_facts import host_written_card, question_text
 
     text = question_text(row, {**quiz, "options": _offered(quiz)} if provenance else quiz)

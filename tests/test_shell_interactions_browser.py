@@ -1,4 +1,5 @@
-"""Phone shell interactions: layer inert, Back, Escape, focus, the drawer drag, inline links, a short phone.
+"""Phone shell interactions: layer inert, Back, Telegram's Back over each window, Escape, focus, the drawer drag, inline
+links, a short phone.
 
 Each case turns a CR1 reviewer probe around: it asserts the fixed behaviour and, where a guard is involved, that
 the guard still fires. Uses the static-server/API fixture (test_subscription_setup_browser); never starts the
@@ -12,7 +13,9 @@ import re
 import pytest
 
 from ouroboros.launcher_window_chrome import DOCUMENT_SCRIPT
+from tests import _telegram_windows_shared as telegram_windows
 from tests import test_subscription_setup_browser as setup_browser
+from tests._phone_room_shared import shot, tap_center, telegram_page
 from tests.settings_browser_helpers import open_settings
 from tests.test_design_system_gate_browser import (PROJECTS, open_nav, rest, save_evidence, seed_page, settle,
                                                    sidebar_metrics)
@@ -217,12 +220,222 @@ def test_back_closes_the_topmost_dialog_before_its_layer(shell_ui, tmp_path, cas
         evidence(tmp_path, f'shell-back-{case}-{via}-{shell_ui["engine"]}', facts)
         page.close()
     under = ['drawer'] if layer == 'drawer' else PROJECT_LAYERS
-    assert facts['open']['layers'] == under and facts['open']['dialog'], facts
+    *beneath, window = facts['open']['layers']  # the dialog is one layer more over them (layers.js bindDialogLayer)
+    assert beneath == under and window.startswith('dialog:') and facts['open']['dialog'], facts
     assert facts['first_back']['layers'] == under and not facts['first_back']['dialog'], facts
     assert facts['first_back']['drawer'] is (layer == 'drawer'), facts
     if layer == 'project':
         assert facts['first_back']['result'] == 'false', facts
     assert facts['second_back']['layers'] == [] and not facts['second_back']['drawer'], facts
+
+
+def telegram_room(ui, size=telegram_windows.PHONE, read=telegram_windows.answer):
+    page = telegram_page(seed_page, ui, *size, telegram_windows.SDK)
+    page.route('**/api/chat/history**', read)
+    return page
+
+
+def fullscreen_at_rest(page):
+    """Fullscreen acknowledged and the page at rest: the edges move no door after this."""
+    wait_quietly(page, telegram_windows.FULLSCREEN)
+    rest(page)
+
+
+def windows_open(page, count):
+    wait_quietly(page, f'() => {telegram_windows.WINDOWS} === {count}')
+    return page.evaluate(telegram_windows.STATE)
+
+
+def leave_every_way(page, door, close, name, press=None):
+    """One window from its own door, three times: left by Telegram's Back, by the browser's and by its own Close."""
+    press = press or (lambda: tap_center(page, door))
+    telegram_windows.stand_at(page, door)
+    seen = {'before': page.evaluate(telegram_windows.STATE)}
+    press()
+    seen['open'] = windows_open(page, 1)
+    rest(page)
+    shot(page, f'{name}-open')
+    press_back(page, 'telegram')
+    seen['telegram back'] = windows_open(page, 0)
+    rest(page)
+    shot(page, f'{name}-after-back')
+    press()
+    seen['open again'] = windows_open(page, 1)
+    wait_quietly(page, telegram_windows.ARMED)
+    press_back(page, 'history')
+    seen['browser back'] = windows_open(page, 0)
+    press()
+    seen['open a third time'] = windows_open(page, 1)
+    page.locator(close).click()
+    seen['own close'] = windows_open(page, 0)
+    return seen
+
+
+def test_each_window_opened_straight_from_the_chat_shows_telegrams_back_and_returns_to_its_place(shell_ui, tmp_path):
+    """A phone in Main with nothing else open: a document, a file, Share and a question. Telegram shows its Back over each,
+    one Back closes it and Telegram's Close returns with the reader where the window was opened from."""
+    engine = shell_ui['engine']
+    page = telegram_room(shell_ui)
+    seen = {}
+    try:
+        boot(page, shell_ui)
+        fullscreen_at_rest(page)
+        share = telegram_windows.share_control(page)
+
+        def ask():
+            share.focus()
+            open_confirm(page)
+
+        for name, door, close, press in (
+            ('document', telegram_windows.file_card(page, 'notes.md'), 'dialog[open] [data-reader-action="close"]', None),
+            ('file', telegram_windows.file_card(page, 'archive.zip'), 'dialog[open] [data-file-action="close"]', None),
+            ('share', share, 'dialog[open] [data-share-action="close"]', None),
+            ('question', share, '.confirm-dialog .ui-modal-actions [data-confirm-cancel]', ask),
+        ):
+            seen[name] = leave_every_way(page, door, close, f'telegram-window-{name}-{engine}', press)
+        answered = page.evaluate('window.__confirmResult')
+    finally:
+        evidence(tmp_path, f'telegram-windows-{engine}', seen)
+        page.close()
+    for name in seen:
+        telegram_windows.check(seen[name])
+    assert answered == 'false', 'a question left by any way out is not agreed to'
+
+
+def test_a_window_opened_again_at_once_or_after_a_reload_closes_on_one_back(shell_ui, tmp_path):
+    """The history entry of a closed window is consumed after the window is gone: one opened before that waits for it and
+    gets its own. A reload over an open window starts with no layer and Telegram's Close; the next window is a layer and
+    the browser's Back closes it without leaving the app. The following Back reaches the preceding page."""
+    engine = shell_ui['engine']
+    page = telegram_room(shell_ui)
+    seen = {'at once': {}, 'after a reload': {}}
+    try:
+        previous = shell_ui['url'] + '/earlier'
+        page.route(previous, lambda route: route.fulfill(content_type='text/html', body='<p>Earlier page</p>'))
+        page.goto(previous)
+        boot(page, shell_ui)
+        fullscreen_at_rest(page)
+        share = telegram_windows.share_control(page)
+        telegram_windows.stand_at(page, share)
+        steps = seen['at once']
+        steps['before'] = page.evaluate(telegram_windows.STATE)
+        tap_center(page, share)
+        steps['open'] = windows_open(page, 1)
+        wait_quietly(page, telegram_windows.ARMED)
+        page.evaluate("""async () => {
+            Telegram.WebApp.BackButton.callback();
+            await null; await null;
+            window.__door.click();
+        }""")
+        wait_quietly(page, telegram_windows.ARMED)
+        steps['open at once'] = page.evaluate(telegram_windows.STATE)
+        press_back(page, 'history')
+        steps['browser back'] = windows_open(page, 0)
+        tap_center(page, share)
+        steps['open for the reload'] = windows_open(page, 1)
+        wait_quietly(page, telegram_windows.ARMED)
+        shell_ui['errors'].watch(page)  # the reload may cut off the page's own reads (tests/ui_console_errors.py)
+        page.reload()
+        page.wait_for_selector('#chat-input', state='attached')
+        fullscreen_at_rest(page)
+        card = telegram_windows.file_card(page, 'notes.md')
+        telegram_windows.stand_at(page, card)
+        steps = seen['after a reload']
+        steps['before'] = page.evaluate(telegram_windows.STATE)
+        page.evaluate('window.__sameRoom = true')
+        tap_center(page, card)
+        steps['open'] = windows_open(page, 1)
+        wait_quietly(page, telegram_windows.ARMED)
+        press_back(page, 'history')
+        steps['browser back'] = windows_open(page, 0)
+        assert page.evaluate('window.__sameRoom')
+        page.go_back(wait_until='domcontentloaded')
+        assert page.url == previous
+    finally:
+        evidence(tmp_path, f'telegram-window-again-{engine}', seen)
+        page.close()
+    for steps in seen.values():
+        telegram_windows.check(steps)
+
+
+def test_the_saved_archive_shows_telegrams_back_over_main(shell_ui, tmp_path):
+    """Main's history refuses for the Project registry, and its door opens the read-only archive straight from the chat."""
+    engine = shell_ui['engine']
+    refused = {'reason_code': 'history_source_unavailable', 'project_registry': 'unavailable',
+               'detail': 'Project registry unavailable'}
+    page = telegram_room(shell_ui, read=lambda route: route.fulfill(status=503, json=refused))
+    page.route('**/api/chat/archive**', lambda route: route.fulfill(json={
+        'messages': [{'id': f'saved-{n}', 'role': 'assistant', 'text': f'Saved reply {n}.', 'ts': f'2026-11-03T17:00:{n:02d}Z'}
+                     for n in range(8)],
+        'rooms': [{'room': 'main', 'name': 'Main'}], 'has_more': False, 'next_cursor': None}))
+    seen = {}
+    try:
+        boot(page, shell_ui)
+        fullscreen_at_rest(page)
+        door = page.locator('#chat-messages .chat-archive-door')
+        door.wait_for(state='visible')
+        seen = leave_every_way(page, door, 'dialog.room-archive [data-archive-close]', f'telegram-window-archive-{engine}')
+    finally:
+        evidence(tmp_path, f'telegram-archive-{engine}', seen)
+        page.close()
+    telegram_windows.check(seen)
+
+
+def test_a_skills_sheet_shows_telegrams_back_and_one_back_closes_the_sheet_alone(shell_ui, tmp_path):
+    """Extensions opened by its address. Two panes hold no layer, so the sheet is the only one and Telegram's Close returns
+    after it. On a phone the skills are a level over the section's list: Back takes the sheet, the next one the level."""
+    engine = shell_ui['engine']
+    title = '#page-skills .skills-card[data-skill="gate_skill"] .skills-card-name'
+    seen, under, left = {}, {}, None
+    try:
+        for layout, size in (('tablet', telegram_windows.TABLET), ('phone', telegram_windows.PHONE)):
+            page = telegram_room(shell_ui, size)
+            page.goto(shell_ui['url'] + '/#skills')
+            page.locator('#page-skills [data-extensions-rail]').wait_for(state='visible')
+            fullscreen_at_rest(page)
+            if layout == 'phone':
+                page.locator('#page-skills [data-extensions-open="installed"]').click()
+            door = page.locator(title)
+            door.wait_for(state='visible')
+            rest(page)
+            under[layout] = ids(page)
+            seen[layout] = leave_every_way(page, door, 'dialog.skills-detail-sheet [data-sheet-close]',
+                                           f'telegram-window-skill-{layout}-{engine}',
+                                           door.click if layout == 'tablet' else None)
+            if layout == 'phone':
+                press_back(page, 'telegram')
+                wait_quietly(page, '() => window.__ouroLayers.size() === 0')
+                left = page.evaluate(telegram_windows.STATE)
+            page.close()
+    finally:
+        evidence(tmp_path, f'telegram-skill-{engine}', {'under': under, 'seen': seen, 'left': left})
+    assert under['tablet'] == [] and len(under['phone']) == 1, under
+    for layout in seen:
+        telegram_windows.check(seen[layout], under[layout])
+    assert left['telegram'] == 'close' and left['layers'] == [], left
+
+
+def test_a_file_in_a_phone_project_closes_before_the_project_does(shell_ui, tmp_path):
+    """Nesting: the file is one layer over the Project's own; Telegram keeps its Back until the room is left as well."""
+    engine = shell_ui['engine']
+    page = telegram_room(shell_ui)
+    seen, left = {}, None
+    try:
+        boot(page, shell_ui)
+        fullscreen_at_rest(page)
+        open_project(page)
+        card = telegram_windows.file_card(page, 'archive.zip', '#project-panel')
+        card.wait_for(state='visible')
+        seen = leave_every_way(page, card, 'dialog[open] [data-file-action="close"]',
+                               f'telegram-window-project-file-{engine}')
+        press_back(page, 'telegram')
+        wait_quietly(page, '() => window.__ouroLayers.size() === 0')
+        left = page.evaluate(telegram_windows.STATE)
+    finally:
+        evidence(tmp_path, f'telegram-project-file-{engine}', {'seen': seen, 'left': left})
+        page.close()
+    telegram_windows.check(seen, PROJECT_LAYERS)
+    assert left['telegram'] == 'close' and left['layers'] == [] and left['windows'] == 0, left
 
 
 FILES_BACK_FACTS = """() => {

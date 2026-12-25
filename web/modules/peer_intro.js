@@ -15,6 +15,7 @@
 import { escapeHtmlAttr as escapeHtml, setResult } from './ui_primitives.js';
 import { fmt, tr } from './i18n.js';
 import { bindDialogFocus } from './ui_interactions.js';
+import { bindDialogLayer } from './layers.js';
 import { copyTextToClipboard } from './ui_helpers.js';
 import { failureText, readPlaces } from './consciousness_api.js';
 import { openConfirmDialog } from './confirm_dialog.js';
@@ -373,7 +374,7 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
     const backdrop = dialogShell();
     const dialog = backdrop.querySelector('[role="dialog"]');
     const body = backdrop.querySelector('[data-intro-body]');
-    let closed = false, watch = 0, previewTimer = 0, previewAsk = 0, thereAsk = 0, disposeFocus = null;
+    let closed = false, watch = 0, previewTimer = 0, previewAsk = 0, thereAsk = 0, disposeFocus = null, disposeLayer = null;
     const disposeFade = bindScrollFade(body);
     const watching = new AbortController();
 
@@ -391,6 +392,7 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
         if (closed) return;
         closed = true;
         watching.abort(); clearTimeout(watch); clearTimeout(previewTimer);
+        disposeLayer?.();
         disposeFocus?.();
         disposeFade();
         backdrop.remove();
@@ -903,7 +905,9 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
     document.body.appendChild(backdrop);
     if (state.step === 'code' && link?.autoSsh) state.remoteRead = 'reading';
     paint();
-    disposeFocus = bindDialogFocus(dialog, { initialFocus: dialog.querySelector('[data-primary]:not([disabled])') || dialog.querySelector('[data-intro-name]') || body, returnFocus, onEscape: () => { if (!state.busy) close(); } });
+    const leave = () => { if (!state.busy) close(); };
+    disposeFocus = bindDialogFocus(dialog, { initialFocus: dialog.querySelector('[data-primary]:not([disabled])') || dialog.querySelector('[data-intro-name]') || body, returnFocus, onEscape: leave });
+    disposeLayer = bindDialogLayer(dialog, leave);
     // An automatic check opens with that same observation; a link unreadable here says so and offers Check again.
     if (state.step === 'code' && link?.autoSsh) void observe(link);
     return { close, get closed() { return closed; } };

@@ -2052,7 +2052,7 @@ def test_history_of_a_relay_preserves_the_act_or_exact_words(tmp_path, comment):
     from ouroboros.dialogue_provenance import relation_text
     from ouroboros.owner_relay import owner_quote, relay_envelope
 
-    card = {"quiz_id": "tide-card", "state": "answered", "question": "Which chart?",
+    card = {"quiz_id": "tide-card", "state": "answered", "question": "Which chart?", "assumption": "Last year's chart",
             "options": ["Use the tide chart"], "answered_index": 0, "comment": comment}
     row = {"type": "quiz_answer", "task_id": "chart-maker", "quiz": card, "chat_id": 1, "ts": "2040-02-11T12:00:00Z"}
     quote = owner_quote(tmp_path, row)
@@ -2065,6 +2065,67 @@ def test_history_of_a_relay_preserves_the_act_or_exact_words(tmp_path, comment):
     else:
         assert "pressed" in frame and "Use the tide chart" in frame and "chart-maker" in frame
         assert "Owner words quoted" not in frame
+    # The kept frame says "you" to the task that asked: every reader is told whose "you" that is beside its address, by
+    # the asker's name where the answer's own id holds it. My human's words and a living card's frame carry no such note.
+    whose, [kept] = "; the host's \"you\" is ", relay["quotes"]
+    assert relation_text({"relay": relay}, model=True) == frame
+    assert ("You continued under the assumption" in frame) is (whose in frame) is not bool(comment)
+    assert comment or frame.endswith("]\n" + kept["question_frame"])  # the stored bytes, whole
+    named = {**kept, "source": {**kept["source"], "client_message_id": "quiz_answer:chart-maker:tide-card"}}
+    assert (whose + "task chart-maker" in relation_text({"relay": {"quotes": [named]}})) is not bool(comment)
+    untyped = {key: value for key, value in kept.items() if key != "input_source"}  # as kept before acts were typed
+    assert whose in relation_text({"relay": {"quotes": [untyped]}})
+    button = {**kept, "input_source": "owner_press", "card_id": "tide-buttons", "form": False}
+    assert whose not in relation_text({"relay": {"quotes": [button]}})
+    assert relation_text({"relay": {"quotes": [{**button, "text": ""}]}}) == ""
+
+
+@pytest.mark.parametrize("answer", [{"attachments": [{"name": "chart.pdf", "upload": "stored-id", "mime": "application/pdf", "size": 12}]},
+                                    {"answered_index": 0}], ids=["files-alone", "press"])
+def test_room_readers_show_a_relayed_answer_without_words_whole_and_say_whom_its_frame_calls_you(tmp_path, answer):
+    """A note that passes on an answer in which my human wrote nothing. Whoever opens that row (``memory_read``) or
+    searches the conversation (``chat_history``) reads the question and the act or the files, as the host's record and
+    not as my human's words, and learns that its "you" is the task that asked. Every stored byte stays."""
+    from supervisor.message_bus import log_chat
+
+    from ouroboros.dialogue_provenance import quote_words
+    from ouroboros.memory import Memory
+    from ouroboros.owner_quiz import recorded_answer_frame
+    from ouroboros.owner_relay import owner_quote
+    from ouroboros.tools.chronicle import _memory_read
+    from ouroboros.tools.registry import ToolContext
+
+    card = {"quiz_id": "tide-card", "state": "answered", "question": "Which chart?", "assumption": "Last year's chart",
+            "options": ["Use the tide chart"], "asked_at": "2040-02-11T09:00:00Z", "answered_at": "2040-02-11T12:00:00Z",
+            **answer}
+    frame = recorded_answer_frame(card, asker="chart-maker")
+    assert "\nYou continued under the assumption: Last year's chart" in frame
+    answered = {"type": "quiz_answer", "source": "owner_quiz_answer", "direction": "system", "task_id": "chart-maker",
+                "quiz": card, "chat_id": 1, "ts": card["answered_at"], "text": frame,
+                "client_message_id": "quiz_answer:chart-maker:tide-card"}
+    dialogue_store.append(tmp_path, "chat", answered)
+    entry, _ = write_relay(tmp_path, "receiver", relay_id="tide", note="Please redraw it", chat_id=1,
+                           quotes=[owner_quote(tmp_path, answered)], teller_task_id="teller")
+    log_chat("out", 1, 0, entry["text"], ts=entry["ts"], task_id="receiver", record_type="relay_entry",
+             client_message_id=entry["msg_id"], message_meta={"relay": entry["relay"]}, drive_root=tmp_path,
+             require_write=True)
+    [stored] = [found.row for found in dialogue_store.rows_by_client_id(tmp_path, entry["msg_id"])]
+    address, told = format_address(row_address(stored)), "the host's \"you\" is task chart-maker, which asked"
+    whole = (f"Please redraw it\n[Owner card answer from Main {format_address(row_address(answered))}; {told}]\n{frame}")
+
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="reader01", current_chat_id=1)
+    opened = _memory_read(ctx, room_id="1", rows=True, **{"from": address, "to": address})
+    found = Memory(tmp_path).chat_history(count=10, search="Please redraw it")
+    # chat_history indents the row under its heading. memory_read prints its text as kept.
+    for read, text in ((opened, whole), (found, "\n  " + whole.replace("\n", "\n  "))):
+        assert text in read and read.count("Which chart?") == 1, read
+        assert "Owner words quoted" not in read and ("chart.pdf" in read) is ("attachments" in answer)
+    # The answer's own row in that conversation carries the same frame, and under it whom the frame addresses.
+    own = f" · Owner [source=owner_quiz_answer]\n{frame}\n[{told}]".replace("\n", "\n  ")
+    assert own in Memory(tmp_path).chat_history(count=10, search="Which chart?")
+    # The label is the reader's: the row, its quote and what may be cited from the note are what they were.
+    assert stored["relay"]["quotes"][0]["question_frame"] == frame and stored["text"] == "Please redraw it"
+    assert quote_words(stored, tmp_path) == "Please redraw it"
 
 
 @pytest.mark.parametrize("shape", ["captured", "reconstructed", "unnamed"])

@@ -16,6 +16,7 @@ import { stampNodeTimestamp } from '../modules/chat_activity.js';
 import { syncQuestionMaterials } from '../modules/result_files.js';
 import { SHELL_ICONS } from '../modules/page_icons.js';
 import { uploadView } from './helpers/attachment_views.js';
+import { shellStack } from './helpers/shell_stack.js';
 import { sharedClose, wayOut } from './helpers/way_out.js';
 import { FLUENT } from '../modules/fluent_glyphs.js';
 
@@ -457,6 +458,27 @@ test('the reader closes with the message that opened it and with its chat', asyn
     }
 });
 
+test('the reader is one layer over the chat: Back closes it to its card, and no way out leaves a layer', (t) => {
+    const layers = shellStack(t);
+    const fx = readerFixture();
+    t.after(fx.restore);
+    const [a, b] = ['a.txt', 'b.txt'].map((name) => fx.item(name));
+    const open = ({ node, card, file }) => {
+        fx.reader.open(file, { owner: node, returnFocus: card });
+        assert.deepEqual([layers.size(), layers.get(layers.top())?.el === fx.dialog()], [1, true]);
+    };
+    open(a);
+    open(b);  // another file takes its place, and its layer's
+    layers.back('host-back');
+    assert.deepEqual([fx.dialog(), layers.size(), fx.doc.activeElement === b.card], [null, 0, true]);
+    for (const leave of [() => fx.dialog().querySelector('[data-reader-action="close"]').click(),
+        () => fx.dialog().dispatch('keydown', { key: 'Escape' }), () => fx.reader.release(fx.chat), () => fx.reader.destroy()]) {
+        open(a);
+        leave();
+        assert.deepEqual([fx.dialog(), layers.size()], [null, 0]);
+    }
+});
+
 test('a read that outlasts its bound says so, waits for Retry, and close clears its timer', async () => {
     const timers = boundTimers();
     const fx = readerFixture();
@@ -805,6 +827,14 @@ test('an image opens fitted, zooms through scene controls, and returns focus wit
         assert.equal(press({ key: '+' }), true);
         const zoomed = scale();
         assert.notEqual(zoomed, fitted, 'a plain + zooms the picture');
+        // A question over the picture has its own keys: its select's arrows and what is typed in it never move the picture.
+        const question = fx.doc.createElement('div'), choice = fx.doc.createElement('select');
+        question.setAttribute('aria-modal', 'true');
+        question.append(choice);
+        fx.dialog().append(question);
+        assert.deepEqual(['ArrowDown', '+', '0'].map((key) => choice.dispatch('keydown', { key }).defaultPrevented), [false, false, false]);
+        assert.equal(scale(), zoomed);
+        question.remove();
         // Zoomed in, ⌘− and Ctrl− (the window's smaller size) would zoom it out if they were the picture's.
         assert.deepEqual([{ key: '-', metaKey: true }, { key: '-', ctrlKey: true }].map(press), [false, false]);
         assert.equal(scale(), zoomed, 'the window\'s − leaves the picture as it is');

@@ -93,7 +93,7 @@ def test_a_project_roots_sealed_owner_rows_fold_only_under_physical_pressure_old
                 "line": f"{stamp}\n  " + "w" * 5_000, "short": f"{stamp} (words, 5000 chars — read by address {address})"}
 
     sealed = [sealed_row(i) for i in range(2)]
-    gap = {"line": "[Host fact: my human's rows of room 1 could not be read here (OSError); chat_history reads that room.]"}
+    gap = {"line": "[Host fact: my human's rows of room 1 could not be read here (OSError); the host's memory_read(room_id='1', rows=true) reads that room.]"}
     rows = [{**syn.spoken(i, "human", 5_000), "owner_side": True} for i in range(2)]
     snapshot = syn.snapshot(room_facts={**syn.room("1", lane1=rows), "project_words": [*sealed, gap]})
     assert mf.sealed_owner_rows(snapshot.room) == sealed

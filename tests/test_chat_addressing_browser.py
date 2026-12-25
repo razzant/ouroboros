@@ -764,7 +764,7 @@ def test_a_reply_to_a_question_the_census_shows_first_asks_its_work_and_answers_
                     strip = page.locator("#page-chat .chat-quote--composer")
 
                     held, released = [], []
-                    for url in ("**/api/chat/history*", f"**/api/tasks/{tid}"):
+                    for url in ("**/api/chat/history*", f"**/api/tasks/{tid}*"):
                         page.route(url, lambda route: route.continue_() if released else held.append(route))
                     page.reload(wait_until="domcontentloaded", timeout=20_000)
                     # The census alone shows the card: no history row has reached this page.

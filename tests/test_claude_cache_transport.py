@@ -6,7 +6,6 @@ side: the bytes of an upload's PUT, the query of an operation or a catalog read.
 ``includeModelLimits`` with a result's ``modelLimits`` and a catalog row's ``limitsObservation``."""
 from __future__ import annotations
 
-import asyncio
 import copy
 import functools
 import hashlib
@@ -20,10 +19,11 @@ import pytest
 
 from ouroboros import claudexor_model_recovery as recovery
 from ouroboros import claudexor_model_source as source
-from ouroboros import context, task_pacing
+from ouroboros import context, remote_engines, task_pacing
 from ouroboros import llm_claudexor as transport
 from ouroboros.context_budget import bound_host_row
 from ouroboros.context_fit import seal_task_transcript
+from ouroboros.gateways import claudexor_metadata
 from ouroboros.llm_capability_policy import model_catalog
 from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY
 from ouroboros.loop_messages import CONTEXT_FACTS_HEADER, CONTEXT_FACTS_NAME
@@ -130,7 +130,7 @@ def connected(tmp_path, monkeypatch):
         for name in ("ensure_owned_gateway", "read_owned_gateway"):
             monkeypatch.setattr(transport, name, connect.open)
         monkeypatch.setattr("ouroboros.llm_capability_policy.read_owned_gateway", connect.open)
-        monkeypatch.setattr(transport, "current_engine", lambda: engine.build)
+        monkeypatch.setattr(claudexor_metadata, "current_engine", lambda: engine.build)
         monkeypatch.setattr(transport, "owned_engine_version", _turn_engine)
         return asked
 
@@ -365,6 +365,54 @@ def test_fit_catalog_supplies_both_options_without_another_read(setup, connected
     assert [p for p in asked if "model-sources" in p] == before
     assert engine.requests[0]["options"][PREFIX] == 3
     assert engine.requests[0]["options"][LIFETIME] == "1h"
+
+
+@pytest.mark.parametrize("replaced", [False, True, "then_back"])
+@pytest.mark.parametrize("connection", ["", "vps"])
+def test_a_catalog_is_kept_only_for_the_build_that_answered_it(connected, monkeypatch, connection, replaced):
+    """The fit's read, on This Mac's engine and a remote one. Another build of the same version that took over during the
+    read is asked for its own options and is lent none of the earlier one's. Nor is that read kept for the earlier build:
+    back before the next call, it is asked again."""
+    engine, path = _Engine(), "/v2/model-sources/claude/models"
+    first, offers = engine.build, engine.selected
+    asked, answer = connected(engine), engine[path]
+    monkeypatch.setattr(remote_engines, "gateway", lambda _name, **_kw: connected.open())
+    monkeypatch.setattr(remote_engines, "published", lambda name: {
+        "ssh_host": f"{name}.invalid", "engine_home": "~/.claudexor/v3", "store": "srv-store",
+        "engine_version": engine.build[0], "engine_build_sha": engine.build[1]})
+
+    def read(request):
+        response = answer(request)
+        if replaced:
+            engine.build = (first[0], "build-two")
+            engine.selected = {"source": "claude", "models": [{**ROW, "supportedOptions": [LIFETIME]}]}
+        return response
+
+    engine[path] = read
+    assert model_catalog("claude", requested_model=LISTED, engine=connection)["models"] == [ROW]
+    engine[path] = answer
+    if replaced == "then_back":
+        engine.build, engine.selected = first, offers
+    target = {"source": "claude", "resolved_model": LISTED, "connection": connection}
+    offered = transport.prepare_processing_target(target)[source.CACHE_OPTIONS_KEY]
+    assert offered == ([LIFETIME] if replaced is True else list(BOTH))
+    assert sum("model-sources" in p for p in asked) == 1 + bool(replaced)  # whichever build serves now is asked for its own
+
+
+def test_a_catalog_read_before_the_build_is_known_is_returned_but_not_kept(connected):
+    """No handshake had proven the build when the fit's read began. The fit still gets its catalog, and the build that is
+    known afterwards is asked for its own options."""
+    engine, path = _Engine(), "/v2/model-sources/claude/models"
+    known, engine.build = engine.build, None
+    asked, answer = connected(engine), engine[path]
+
+    def read(request):
+        engine.build = known
+        return answer(request)
+
+    engine[path] = read
+    assert model_catalog("claude", requested_model=LISTED)["models"] == [ROW]
+    assert _offered() == BOTH and sum("model-sources" in p for p in asked) == 2
 
 
 def test_a_build_is_asked_once_and_one_without_the_options_again_later(connected, monkeypatch):

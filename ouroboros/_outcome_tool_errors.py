@@ -335,7 +335,7 @@ def _user_file_basenames(args: Dict[str, Any]) -> set[str]:
 # any other name has an address this record does not know, and unknown equals nothing.
 _ADDRESS_ARGS = ("path", "file_path", "cmd", "script", "name", "outputs", "target", "number", "pr_number", "branch",
                  "sha", "shas", "task_id", "task_ids", "run_id", "place_id", "destination", "project_id", "topic", "skill",
-                 "id", "service_id", "schedule_id", "source_id", "server", "key")
+                 "id", "service_id", "schedule_id", "source_id", "server", "key", "route")
 _PLACE_ARGS = ("root", "cwd", "repo", "bucket", "skill_name", "scope")
 _CREATED_ARGS = ("title", "objective")  # a call that makes a new thing goes nowhere yet: it is known by what it makes
 # What a retry may change and stay the same act: its words, its preconditions, its time. Whatever else differs at one

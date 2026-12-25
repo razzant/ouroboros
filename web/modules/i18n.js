@@ -949,12 +949,16 @@ export function storedLanguage() {
     }
 }
 
+/** The gateway's answer, or null when it brought no dictionary and the words in force stay. The server answers this read even
+ *  when it could not read its file (`memory_error` beside an empty dictionary); another language it names is followed. */
 async function fetchPayload(fallbackTag) {
     try {
-        return await apiClient.uiI18n(fallbackTag);
+        const read = await apiClient.uiI18n(fallbackTag);
+        const unread = read.memory_error && (!read.chosen || read.language === state.language);
+        return unread && Object.keys(state.entries).length ? null : read;
     } catch {
-        // Offline or pre-gateway: paint nothing new, remember the tag so the next read wins.
-        return { language: fallbackTag || '', english: englishTag(fallbackTag), entries: {}, revision: 0 };
+        // Offline or pre-gateway. With nothing in force yet: paint nothing new, remember the tag so the next read wins.
+        return state.payload ? null : { language: fallbackTag || '', english: englishTag(fallbackTag), entries: {}, revision: 0 };
     }
 }
 
@@ -963,7 +967,10 @@ async function fetchPayload(fallbackTag) {
  * without it the gateway is read. Serialized: concurrent calls apply in order.
  */
 export function setLanguage(tag, payload = null) {
-    const run = async () => applyPayload(payload || await fetchPayload(tag));
+    const run = async () => {
+        const read = payload || await fetchPayload(tag);
+        return read ? applyPayload(read) : state;
+    };
     switching = switching.then(run, run);
     return switching;
 }

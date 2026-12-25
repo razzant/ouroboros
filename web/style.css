@@ -2567,11 +2567,11 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
     contain-intrinsic-size: auto 160px;
 }
 
-/* While a key's page or a finger still moves the feed, the reading owner keeps the place by moving the feed's content,
-   not its scroll, as a write would stop that move: an empty first box takes it (--feed-owed, set on the feed until it
-   rests, then written into its scroll in that task), its margin below giving back the column's gap. In the flow, so
-   the feed's end moves with its rows: a move run on to the end meets the end it shows, nothing to settle there (rows
-   drawn by a transform leave the end where they lie in the flow). */
+/* While a key's page, a finger or a wheel still moves the feed, the reading owner keeps the place by moving the feed's
+   content, not its scroll, as a write would stop that move or cross it: an empty first box takes it (--feed-owed, set on
+   the feed until it rests, then written into its scroll in that task), its margin below giving back the column's gap. In
+   the flow, so the feed's end moves with its rows: a move run on to the end meets the end it shows, nothing to settle
+   there (rows drawn by a transform leave the end where they lie in the flow). */
 :is(#chat-messages, .chat-messages)::before {
     content: '';
     flex: 0 0 0;

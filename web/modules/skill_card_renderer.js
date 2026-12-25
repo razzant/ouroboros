@@ -142,7 +142,6 @@ const START_REFUSALS = [
     'Port {port} is in use by the skill {skill}. Turn one of the two off.',
     'Port {port} is in use by {programs}. Ouroboros can’t tell whether it started that program, so it left it running. Close it or ask Ouroboros in chat, then start this skill again.',
     'Port {port} can’t be opened: {reason}.',
-    'Port {port} was in use. Start this skill again.',
     'The process {process} that this skill started before had not ended yet. Turn the skill on again once it has.',
 ].map((phrase) => [phrase, new RegExp(`^${phrase.replace(/’/g, '\'').replace(/\./g, '\\.').replace(/\{(\w+)\}/g, '(?<$1>.+?)')}`)]);
 const programSaid = (program, pid) => fmt('{program} (process {pid})', { program: program || { own: 'a program' }, pid });

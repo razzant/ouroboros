@@ -146,6 +146,7 @@ SETTINGS_FIELDS = {
         "OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED",  # exclude saved consent from launch input
     },
     "ouroboros/settings_integrity.py": {"OPENAI_BASE_URL"},  # omit an empty SDK endpoint in child environments
+    "ouroboros/skill_mcp.py": {CONNECTIONS_KEY},  # mask the keys of the rows a skill was granted, in its own server's texts
 }
 # Every other production module that names one, and why it may.
 JUSTIFIED = {

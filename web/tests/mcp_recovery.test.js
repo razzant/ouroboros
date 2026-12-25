@@ -367,6 +367,8 @@ test('a status row says its state in one typed line with its tone, and its facts
     assert.deepEqual([failing.label, failing.tone], ['2 tools · listed @T1 · listing failed @T2 · calls not answered since [T3]', 'danger']);
     assert.deepEqual(failing.facts, [['Listed', '[T1]'], ['Last attempt', '[T2] · failed'], ['Calls', 'not answered since [T3] · no answer in time'],
         ['Unanswered call', 'MCP_TIMEOUT', true], ['Error', 'HTTP 502', true]]);
+    const refused = statusWords(on({ latest_call: { ok: false, code: 'MCP_ERROR', since: 'T3' } }), times).facts;
+    assert.ok(refused.some(([, value]) => value === 'not answered since [T3] · the server could not be reached or refused the call'), 'both are met');
     assert.deepEqual(['label', 'tone'].map((key) => statusWords(on({ listed_at: 'T1' }), times)[key]), ['2 tools · listed @T1', 'ok']);
 });
 

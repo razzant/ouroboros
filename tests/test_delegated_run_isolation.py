@@ -205,6 +205,7 @@ class TestCaptureAndIntegrate:
         # The "harness" edits the SNAPSHOT only.
         (exec_root / "newfile.py").write_text("print('hi')\n", encoding="utf-8")
         (exec_root / "tracked.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+        (exec_root / "отчёт.md").write_text("итог\n", encoding="utf-8")
         entry = _isolated_entry(ctx, target, handle)
         capture = _capture_terminal_patch(ctx, entry)
         assert capture["status"] == "ready_with_changes", capture
@@ -220,7 +221,7 @@ class TestCaptureAndIntegrate:
         assert again["patch_artifact"] == capture["patch_artifact"]
 
         out = _integrate_delegated_patch(ctx, "run-1", "apply", "looks good")
-        assert "✅ Integrated" in out, out
+        assert "✅ Integrated" in out and " отчёт.md " in out, out  # the summary names it as it is written
         assert (target / "newfile.py").read_text(encoding="utf-8") == "print('hi')\n"
         assert (target / "tracked.txt").read_text(encoding="utf-8") == "one\ntwo\nthree\n"
         staged = _git(target, "diff", "--cached", "--name-only").stdout

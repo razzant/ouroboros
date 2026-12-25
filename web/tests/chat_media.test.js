@@ -9,6 +9,7 @@ import { applyPayload, pendingMisses, setMissTransport, tx } from '../modules/i1
 import { SHELL_ICONS, fluentIcon } from '../modules/page_icons.js';
 import { uploadView } from './helpers/attachment_views.js';
 import { NodeStub, fixture } from './helpers/media_dom.js';
+import { shellStack } from './helpers/shell_stack.js';
 
 // Message Copy's brief outcome: the set's tick or cross at Copy's size, then Copy again.
 const COPIED = fluentIcon('checkmark', 14, 'regular');
@@ -1196,6 +1197,32 @@ test('the composer owns thumbnail URLs: once per image, revoked on remove/send/d
         globalThis.fetch = prior.fetch;
         fx.controller.destroy();
         fx.restore();
+    }
+});
+
+test('the file dialog is one layer, mounted last at each opening: Back closes it to its card, and no end leaves a layer', async (t) => {
+    const layers = shellStack(t);
+    const fx = fixture();
+    t.after(fx.restore);
+    const { body } = globalThis.document;
+    const dialog = () => body.querySelector('.chat-file-dialog');
+    const open = async () => {
+        const bubble = fx.controller.buildDocumentBubble({ type: 'document', role: 'assistant', task_id: 'task', filename: 'plan.pdf',
+            mime: 'application/pdf', file_base64: 'aGVsbG8=' });
+        body.append(new NodeStub('aside', fx.tracker));  // the page mounted something since the last opening
+        await bubble.querySelector('.chat-file-card').click();
+        assert.equal(body.children.at(-1), dialog(), 'over whatever stands there: Back takes what is mounted last');
+        assert.deepEqual([dialog().hasAttribute('open'), layers.size(), layers.get(layers.top())?.el === dialog()], [true, 1, true]);
+        return bubble;
+    };
+    const opened = await open();
+    layers.back('host-back');
+    assert.deepEqual([dialog().hasAttribute('open'), layers.size()], [false, 0]);
+    assert.equal(globalThis.document.activeElement, opened.querySelector('.chat-file-card'));
+    for (const leave of [() => dialog().querySelector('[data-file-action="close"]').click(), () => fx.controller.closeTransient(),
+        (bubble) => fx.controller.release(bubble), () => fx.controller.reset(), () => fx.controller.destroy()]) {
+        await leave(await open());
+        assert.deepEqual([Boolean(dialog()?.hasAttribute('open')), layers.size()], [false, 0]);
     }
 });
 

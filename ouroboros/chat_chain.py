@@ -1065,8 +1065,10 @@ def held_from(root: Any, room_id: Any, entries: Iterable[tuple], lower: int, *, 
 def _period_bounds(period: Any) -> Tuple[Optional[_dt.datetime], Optional[_dt.datetime]]:
     if period is None:
         return None, None
-    if not isinstance(period, dict):
-        raise ValueError("period is {'from': <ISO time>, 'to': <ISO time>}")
+    strange = sorted(str(key) for key in period if key not in ("from", "to")) if isinstance(period, dict) else []
+    if strange or not isinstance(period, dict):  # a key passed over would read the room from its first row unsaid
+        raise ValueError("period is {'from': <ISO time>, 'to': <ISO time>}"
+                         + (f"; it takes no {', '.join(strange)}" if strange else ""))
     bounds = []
     for key in ("from", "to"):
         value = period.get(key)

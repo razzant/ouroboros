@@ -24,6 +24,7 @@ from ouroboros.deadline_utils import deadline_clamped_timeout_sec
 from ouroboros.extension_late_result import acknowledge_inline_result, local_finish_call
 from ouroboros.late_tool_results import late_hint, late_watch_fields, record_call_id
 from ouroboros.observability import new_call_id, persist_call
+from ouroboros.redaction import mask_for_log
 from ouroboros.tool_call_log import (
     CALL_STARTED, CALL_SETTLED, CALL_WAIT_ENDED, append_call_row, append_failed, batch_member_settlement,
     claim_settlement, elapsed_ms, host_settlement, invocation_fields, new_invocation, persist_dispatch_source,
@@ -118,6 +119,12 @@ def _publish_settlement(tools, drive_logs, row):
     _emit_live_log(tools, {**row, **({"settlement_log": outcome} if append_failed(outcome) else {})})
 
 
+def _result_preview(result: str, failed: bool, limit: int) -> str:
+    """A log row's copy of a result. A failure's is the text of an error, so it hides the keys saved in Settings too; an
+    ordinary answer keeps a common word that is also a setting."""
+    return truncate_for_log((mask_for_log if failed else sanitize_tool_result_for_log)(result), limit)
+
+
 def _settle_host_error(tools, drive_logs, live, invocation, outcome):
     """Record a submission failure or a failed future through one settlement guard: ``interrupted`` when a control
     ended the call, else the host's own failure (``tool_call_log.host_settlement``)."""
@@ -129,7 +136,7 @@ def _settle_host_error(tools, drive_logs, live, invocation, outcome):
         _publish_settlement(tools, drive_logs, {
             **live, "ts": utc_now_iso(), "type": CALL_SETTLED, "is_error": True, **host_settlement(exc),
             "elapsed_ms": elapsed_ms(invocation),
-            "result_preview": f"{type(exc).__name__}: {sanitize_tool_result_for_log(str(exc))[:500]}",
+            "result_preview": f"{type(exc).__name__}: {mask_for_log(str(exc))[:500]}",
             **({"invocation_not_started": True} if getattr(exc, "invocation_not_started", None) is True
                and getattr(getattr(tools, "_ctx", None), "_live_tool_step", None) else {}),
             **start_log_field(invocation),
@@ -631,7 +638,7 @@ def _execute_single_tool(
         tool_result = ToolResult(status="error", code="EXECUTOR_ERROR", text=result)
         append_jsonl(drive_logs / "events.jsonl", _with_correlation({
             "ts": utc_now_iso(), "type": "tool_error", "task_id": task_id,
-            "tool": fn_name, "args": args_for_log, "error": safe_error,
+            "tool": fn_name, "args": args_for_log, "error": mask_for_log(f"{type(e).__name__}: {e}"),
         }, correlation, tool_call_id=tool_call_id))
     # `status`/`is_error` are READ from the published code, never re-derived from
     # the text; process exit, signal and artifact-registration facts come from
@@ -691,7 +698,7 @@ def _execute_single_tool(
     settled_row = _with_correlation({
         "ts": utc_now_iso(), **settlement, "elapsed_ms": elapsed_ms(invocation),
         "args": args_for_log,
-        "result_preview": truncate_for_log(sanitize_tool_result_for_log(result), 2000),
+        "result_preview": _result_preview(result, is_error, 2000),
         "is_error": is_error,
         # `status` is the code's coarse outcome bucket; the exact published code rides beside
         # it, so the row answers "how did this call end" without opening the trace.
@@ -920,7 +927,7 @@ def _emit_finished(tools: ToolRegistry, live: Dict[str, Any], result: Dict[str, 
         **({"verification": result_meta["verification"]} if "verification" in result_meta else {}),
         **({"tool_result_meta": {key: published[key] for key in ("refused_step", "control_reason") if key in published}}
            if published.get("refused_step") is True else {}),
-        "result_preview": truncate_for_log(sanitize_tool_result_for_log(result.get("result", "")), 500),
+        "result_preview": _result_preview(result.get("result", ""), bool(result.get("is_error")), 500),
         **extra,
     })
     return result
@@ -1122,17 +1129,35 @@ def handle_tool_calls(
     results, control = (execute_tool_batch(tool_calls, tools, drive_logs, task_id, stateful_executor, llm_trace)
                         if ended_by is None else  # nothing was entered: each call's own settlement
                         ([_left_by_control(tools, tc, ended_by, started=False, skipped=True) for tc in tool_calls], ended_by))
-    if (ended_by is None and (control := typed_model_control(control)) is not None and not pause_control_kind(control)
+    # A Stop, a passed deadline and any other failure leave here, before the results. A pause, a spent limit, a request to
+    # finish (its last answer reads the batch) and a refusal before its call's effect leave below, after them.
+    control = typed_model_control(control) if ended_by is None else control
+    finish = ended_by is None and isinstance(control, ModelWaitInterrupted) and control.control_reason == "finalize_requested"
+    if (ended_by is None and control is not None and not finish and not pause_control_kind(control)
             and not isinstance(control, BudgetExceeded)
             and (isinstance(control, ModelWaitInterrupted) or not getattr(control, "effect_not_started", False))):
-        raise control  # a raw one leaves typed; a spent limit, or a refusal before its call's effect, leaves below, after the results
-    errors = process_tool_results(results, messages, llm_trace, emit_progress, tools=tools,
-                                  fit_candidate=fit_candidate, tool_schemas=tool_schemas, project_results=project_results)
-    from ouroboros.loop_nudges import observe_handover_work
-    batch = llm_trace.get("tool_calls", [])[initial_count:]
-    observe_handover_work(tools._ctx, llm_trace, batch)
-    if substantive_tool_calls(batch):
-        tools._ctx._skill_finalization_injected = False
+        raise control
+    try:
+        errors = process_tool_results(results, messages, llm_trace, emit_progress, tools=tools,
+                                      fit_candidate=fit_candidate, tool_schemas=tool_schemas, project_results=project_results)
+        from ouroboros.loop_nudges import observe_handover_work
+        batch = llm_trace.get("tool_calls", [])[initial_count:]
+        observe_handover_work(tools._ctx, llm_trace, batch)
+        if substantive_tool_calls(batch):
+            tools._ctx._skill_finalization_injected = False
+    except Exception:
+        if control is None:
+            raise
+        from ouroboros.working_checkpoint import close_unanswered_calls
+
+        log.warning("A batch was not fully recorded; the control that ended it goes on", exc_info=True)
+        close_unanswered_calls(messages, "interruption")
+    if finish:
+        # What a tool itself had sent is for its own row to tell. As after a diagram's repair, its attempts stay named; they
+        # are never read as a lost answer of the author, which would forbid the last answer.
+        own, capture = getattr(control, "ledger_attempt_ids", None) or (), getattr(control, "physical_attempt_capture", None)
+        control = ModelWaitInterrupted("finalize_requested", role=control.model_role)
+        control.ledger_attempt_ids = [*own, *([capture.attempt_id] if capture is not None else [])]
     if control is not None:  # Either Pause rail now saves the closed batch in its own continuation.
         raise control
     return errors

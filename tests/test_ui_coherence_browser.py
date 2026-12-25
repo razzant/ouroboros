@@ -891,8 +891,8 @@ def test_question_mirrors_full_form_settle_and_reload(subscription_ui, width, he
                                for qid in quizzes},
             'owner_quiz': {qid: {'quiz_id': qid, **block} for qid, block in quizzes.items()},
             'owner_wait': wait if task_id == 'proof-task' else {'quiz_id': 'late-form', 'state': 'resumed'}})
-    page.route('**/api/tasks/proof-task', detail)
-    page.route('**/api/tasks/late-task', detail)
+    page.route('**/api/tasks/proof-task*', detail)
+    page.route('**/api/tasks/late-task*', detail)
 
     def pointer(qid, block):
         # The row the Python producer emits (project_question_pointer): complete for the form.

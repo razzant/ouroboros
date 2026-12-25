@@ -135,11 +135,29 @@ def runtime_owned_roots(ctx: Any) -> list[pathlib.Path]:
     return roots
 
 
+def opened_files_dir(ctx: Any) -> pathlib.Path:
+    """Where the documents stand that a person opened from chat in another program (``desktop_files``): the one place in
+    the data folder that is theirs, for there they edit a document and save others beside it."""
+    from ouroboros.desktop_files import OPENED_DIR
+
+    return _tool_access().canonical_data_root(ctx) / OPENED_DIR
+
+
+def opened_from_chat(ctx: Any, target: pathlib.Path) -> bool:
+    """Whether ``target`` really lies among the documents a person opened from chat, in any letter case. The place is
+    compared by its own address and never followed: what a link in its stead leads to is not theirs by that."""
+    place = opened_files_dir(ctx).parts
+    there = pathlib.Path(target).resolve(strict=False).parts[:len(place)]
+    return [part.casefold() for part in there] == [part.casefold() for part in place]
+
+
 def ouroboros_owns(ctx: Any, target: pathlib.Path) -> bool:
-    """Whether a resolved ``target`` lies in the drives and checkouts Ouroboros itself owns, in any letter case."""
+    """Whether a resolved ``target`` lies in the drives and checkouts Ouroboros itself owns, in any letter case, and is
+    no document a person opened from chat."""
     access = _tool_access()
-    return any(access.path_is_relative_to(target, root) or access._path_is_relative_to_casefold(target, root)
-               for root in (access.canonical_data_root(ctx), *runtime_owned_roots(ctx)))
+    inside = any(access.path_is_relative_to(target, root) or access._path_is_relative_to_casefold(target, root)
+                 for root in (access.canonical_data_root(ctx), *runtime_owned_roots(ctx)))
+    return inside and not opened_from_chat(ctx, target)
 
 
 def user_files_path_block_reason(
@@ -215,7 +233,7 @@ def user_files_path_block_reason(
         for protected in protected_roots:
             overlaps_protected = _tool_access().path_is_relative_to(resolved, protected) or _tool_access()._path_is_relative_to_casefold(resolved, protected)
             contains_protected = _tool_access().path_is_relative_to(protected, resolved) or _tool_access()._path_is_relative_to_casefold(protected, resolved)
-            if overlaps_protected or (
+            if (overlaps_protected and not opened_from_chat(ctx, resolved)) or (
                 not allow_protected_descendants and contains_protected
             ):
                 # Name the root that ACTUALLY contains the target (the v6.54.3

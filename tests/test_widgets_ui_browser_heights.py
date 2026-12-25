@@ -1444,12 +1444,30 @@ def test_documents_that_follow_their_frame_stop_where_they_scroll_and_whole_docu
 
 # --- the owner's height is exact; ordinary growth is followed to its end ----------------------------------------------
 
-_GROWTH_ROWS = ("const add = () => { const d = document.createElement('div'); d.style.height = '20px'; d.textContent = 'row';"
-                " document.getElementById('root').appendChild(d); };\n")
+# 20 px rows, with the order of what happened in their frame (`__trace`): each row, each size report as it leaves (the
+# window it was measured in, its echo and its stop among what it says) and each resize, in the frame's milliseconds. It
+# only takes notes and reads no layout, so the order stays the frame's own.
+_GROWTH_ROWS = """window.__trace = [];
+const note = (what, value) => window.__trace.push([Math.round(performance.now()), what, value]);
+let asked = 0;
+const send = window.__ouroWidgetReport;
+window.__ouroWidgetReport = (message) => { asked = message.height; note('report', message); send(message); };
+window.addEventListener('resize', () => note('resize', window.innerHeight));
+const add = () => { const d = document.createElement('div'); d.style.height = '20px'; d.textContent = 'row';
+    note('row', document.getElementById('root').appendChild(d).parentNode.childElementCount); };
+"""
 _GROWTH = {
     # Rows arriving every animation frame and every 120 ms, a height that eases over half a second, content that shrinks.
     "stream_frames": _GROWTH_ROWS + "let n = 0; const tick = () => { add(); if (++n < 40) requestAnimationFrame(tick); }; tick();\n",
     "stream_interval": _GROWTH_ROWS + "let n = 0; add(); const t = setInterval(() => { add(); if (++n >= 12) clearInterval(t); }, 120);\n",
+    # Ten rows and, when the test asks, three more: the last two each as soon as the frame has the height last asked,
+    # before the reporter measures it there (first in an animation frame; a timer where frames are slow).
+    "stream_answers": (_GROWTH_ROWS + "for (let i = 0; i < 10; i += 1) add();\nlet late = 0;\nlet met = 0;\n"
+                       "const answer = () => { if (late > 0 && window.innerHeight === asked && asked !== met) {"
+                       " met = asked; late -= 1; add(); } };\n"
+                       "const frames = () => { answer(); if (late > 0) requestAnimationFrame(frames); };\n"
+                       "window.grow = () => { late = 2; met = asked; add(); frames();"
+                       " const t = setInterval(() => { answer(); if (!late) clearInterval(t); }, 4); };\n"),
     "transition": ("const r = document.getElementById('root'); r.style.cssText = 'height:100px;transition:height .5s ease;background:#234';\n"
                    "setTimeout(() => { r.style.height = '500px'; }, 300);\n"),
     "shrinks": _GROWTH_ROWS + "for (let i = 0; i < 30; i += 1) add();\nwindow.shrink = () => { const r = document.getElementById('root'); while (r.children.length > 10) r.lastChild.remove(); };\n",
@@ -1945,8 +1963,20 @@ def test_the_owners_height_is_exact_and_ordinary_growth_is_followed_to_its_end(d
             # Rows and the transition end at their real height, whole and hidden; nothing was stopped by the growth.
             for tab, want in (("stream_frames", 800 + 16), ("stream_interval", 260 + 16), ("transition", 516)):
                 whole = inner(tab).evaluate(WHOLE)
-                report[tab] = whole
-                assert abs(settled[tab] - want) <= 1 and _whole(whole) and whole["hidden"], (tab, settled, whole)
+                report[tab] = {**whole, "trace": inner(tab).evaluate("() => window.__trace || []")}
+                assert abs(settled[tab] - want) <= 1 and _whole(whole) and whole["hidden"], (tab, settled, report[tab])
+            # Rows that each come as the frame gets the height last asked stop it as a follower does, and none comes
+            # after the last to end that stop (#5008: 256 px of 276): looked at once more, the list stands whole.
+            assert abs(settled["stream_answers"] - (200 + 16)) <= 1, settled
+            page.locator(growth("stream_answers")).scroll_into_view_if_needed()
+            inner("stream_answers").evaluate("() => window.grow()")
+            grown = _settle_frames(page, probe, ["stream_answers"])["stream_answers"]
+            whole = inner("stream_answers").evaluate(WHOLE)
+            trace = inner("stream_answers").evaluate("() => window.__trace")
+            report["stream_answers"] = {"frame": grown, **whole, "trace": trace}
+            stops = [said["held"] for _, what, said in trace if what == "report" and said.get("held")]
+            assert stops == [20], ("the rows did not come as the frame answered", report["stream_answers"])
+            assert abs(grown - (260 + 16)) <= 1 and _whole(whole) and whole["hidden"], report["stream_answers"]
             assert abs(settled["late_image"] - 400) <= 1, (settled, "the image is measured when it arrives")
             # A normal shrink follows immediately, and growth after it again.
             assert abs(settled["shrinks"] - (600 + 16)) <= 1, settled

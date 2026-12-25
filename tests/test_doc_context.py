@@ -601,5 +601,4 @@ def test_an_empty_seed_is_a_blank_drive_not_a_blank_context():
     rendered = json.dumps(messages, ensure_ascii=False)
     assert "I am Ouroboros." in rendered and "Principle 0: Agency" in rendered
     description = schedule_subagent_properties()["memory_mode"]["description"]
-    assert "starts blank" not in description and "not a blank context" in description
-    assert "canonical governance" in description and "empty seeds that drive with nothing" in description
+    assert "starts blank" not in description and "empty: none of them. It changes no view" in description

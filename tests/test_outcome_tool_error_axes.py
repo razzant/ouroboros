@@ -249,7 +249,8 @@ def test_a_held_call_is_identified_by_its_recorded_address_and_complete_argument
     gh = {"tool": "github_write", "args": {"method": "comment", "repo": "example/demo", "target": 12, "body": "Reviewed."}}
     assert recovered(gh, gh)
     assert not recovered(gh, {**gh, "args": {**gh["args"], "body": "A different comment."}})
-    for tool, args in (("send_file", {"file_path": "/r.pdf"}), ("pr_merge", {"number": 12, "method": "merge"})):
+    for tool, args in (("send_file", {"file_path": "/r.pdf"}), ("pr_merge", {"number": 12, "method": "merge"}),
+                       ("github_write", {"method": "api", "http_method": "DELETE", "route": "repos/o/r/git/refs/heads/x"})):
         assert recovered({"tool": tool, "args": args}, {"tool": tool, "args": args})
 
     name = extension_surface_name("example", "announce")
@@ -459,6 +460,15 @@ _MAKE = {"cmd": ["make"], "cwd": "app"}
                  [_call("github_write", method="create_issue", title="x", body="b")], "recovered", id="same-new-issue"),
     pytest.param(_call("github_write", "error", method="create_issue", title="x"),
                  [_call("github_write", method="create_issue", title="y")], "loud", id="another-new-issue"),
+    # GitHub's own API: a REST route is an address; a mutation names its object inside its text, so nobody can tell.
+    pytest.param(_call("github_write", "error", method="api", route="repos/o/r/issues/12/labels", input={"labels": ["a"]}),
+                 [_call("github_write", method="api", route="repos/o/r/issues/15/labels", input={"labels": ["a"]})],
+                 "loud", id="api-another-route"),
+    pytest.param(_call("github_write", "error", method="api", route="repos/o/r/issues/12/labels", input={"labels": "a"}),
+                 [_call("github_write", method="api", route="repos/o/r/issues/12/labels", input={"labels": ["a"]})],
+                 "details", id="api-same-route-another-body"),
+    pytest.param(_call("github_write", "error", method="api", graphql="mutation A"),
+                 [_call("github_write", method="api", graphql="mutation B")], "details", id="api-another-mutation"),
     pytest.param(_call("schedule_subagent", "error", subagent_id="one", objective="read the log"),
                  [_call("schedule_subagent", subagent_id="two", objective="read the log")], "details", id="same-help-another-helper"),
     pytest.param(_call("schedule_subagent", "error", subagent_id="one", objective="read the log"),

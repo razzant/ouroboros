@@ -266,7 +266,7 @@ export function signInSlotHtml(view, { opener = '', unsaved = false } = {}) {
 export const mcpNeedsSignIn = (row) => mcpServerOn(row) && ['needed', 'more_access'].includes(signInView(row)?.state);
 
 // Its listing or its skill failed; its latest tool call got no answer (`latest_call.ok` false, ouroboros/mcp_catalog.py:
-// a timeout, no connection or a refused sign-in; an answer that reports an error is an answer).
+// a timeout, no connection, a refusal by an HTTP status or a refused sign-in; an answer that reports an error is an answer).
 const failed = (row) => Boolean(row.skill_error || row.last_error || row.latest_attempt?.ok === false);
 export const callUnanswered = (row) => row?.latest_call?.ok === false;
 
@@ -287,7 +287,7 @@ export function troubleFacts(rows) {
 }
 
 // Why its latest tool call got no answer (`latest_call.code`, ouroboros/mcp_catalog.py failure_mark).
-const UNANSWERED = { MCP_TIMEOUT: 'no answer in time', MCP_ERROR: 'the server could not be reached',
+const UNANSWERED = { MCP_TIMEOUT: 'no answer in time', MCP_ERROR: 'the server could not be reached or refused the call',
     MCP_AUTH_REQUIRED: 'the server asked for a sign-in' };
 
 /** A saved server's status row in words, on its head and its page (`row` null: none read for it): `label`, its state as

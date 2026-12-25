@@ -448,15 +448,15 @@ export async function fetchTaskDetail(taskId) {
 }
 
 /**
- * Strict task-detail read for consumers that must tell a genuinely absent
- * record (404 → null) apart from a failed read (rejects). The lenient
- * fetchTaskDetail above keeps its every-failure→null contract for reconcile
- * flows that treat all misses alike.
+ * Strict task-detail read: a genuinely absent record (404) is null and a failed read rejects, where the lenient
+ * fetchTaskDetail above answers every failure with null for the reconcile flows that treat all misses alike.
+ * `quizId` asks for that one question alone, with its room and wait.
  * @param {string} taskId
  * @returns {Promise<Object|null>} — Python contract: `ouroboros/gateway/contracts.py::TaskDetailResponse`.
  */
-export async function fetchTaskDetailStrict(taskId, { signal } = {}) {
-    const resp = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}`, signal ? { signal } : {});
+export async function fetchTaskDetailStrict(taskId, { signal, quizId } = {}) {
+    const url = `/api/tasks/${encodeURIComponent(taskId)}`;
+    const resp = await apiFetch(quizId ? `${url}?quiz_id=${encodeURIComponent(quizId)}` : url, signal ? { signal } : {});
     if (resp && typeof resp.json === 'function') {
         if (resp.ok !== false) return resp.json();
         if (resp.status === 404) return null;
@@ -675,7 +675,7 @@ export const apiClient = {
     uiContributions: (init = {}) => fetchJson('/api/ui/contributions', { cache: 'no-store', ...init }),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/ui_i18n_contracts.py::UiI18nResponse`. */
     // `last`: the tag this window last showed, for a start that cannot read the settings which hold the choice.
-    uiI18n: (last = '') => fetchJson('/api/ui/i18n', { cache: 'no-store', ...(last ? { headers: { 'X-Ouroboros-Language': last } } : {}) }),
+    uiI18n: (last = '') => fetchJson('/api/ui/i18n', { cache: 'no-store', ...(last ? { headers: { 'X-Ouroboros-Language': last } } : {}) }, { requireBody: true }),
     /** @param {string|Object} payload — Python contract: `ouroboros/gateway/ui_i18n_contracts.py::UiI18nLanguageRequest`. */
     saveUiLanguage: (payload) => jsonPost('/api/ui/i18n/language', typeof payload === 'string' ? { language: payload } : payload),
     /** @param {Object} payload — Python contract: `ouroboros/gateway/ui_i18n_contracts.py::UiI18nMissingRequest`. */

@@ -11,6 +11,10 @@ import {
 import { domDouble } from './dom_double.js';
 import { overlayPage } from './helpers/overlay_page.js';
 import { countedFilterFaults } from './helpers/shared_parts.js';
+import { shellStack } from './helpers/shell_stack.js';
+import { captureSkillQuestion, openCompareDialog, openFirstStartDialog, openSkipReviewDialog } from '../modules/skill_dialogs.js';
+import { openConfirmDialog } from '../modules/confirm_dialog.js';
+import { openSkillDetailSheet } from '../modules/skill_detail_sheet.js';
 
 const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/skills_v4/${name}`, import.meta.url), 'utf8'));
 const CATALOG = fixture('skill_catalog.json');
@@ -626,6 +630,164 @@ test('a confirmed catalog change keeps the old sheet’s facts and withdraws its
         assert.equal(sheet.querySelector('[data-sheet-action]'), null);
         assert.equal(review(), opened);
     } finally { browse.destroy(); restore(); }
+});
+
+test('a skill\'s sheet is one layer over the page: Back closes it to the card\'s name, and opened again it is a new one', async (t) => {
+    const layers = shellStack(t);
+    const { doc, pane, chrome, restore } = browseDom();
+    t.mock.method(globalThis, 'fetch', () => assert.fail('This display test has no network'));
+    const browse = createSkillBrowse({ pane, chrome, host: {
+        installedByName: () => new Map(), sources: async () => {}, sourceSnapshot: () => ({ rows: [] }), catalog: async () => CATALOG,
+    }, api: { item: () => new Promise(() => {}) } });
+    try {
+        await browse.show();
+        const name = pane.querySelector('.skills-card-name');
+        for (const opening of ['first', 'second']) {
+            name.focus();
+            name.click();
+            assert.deepEqual([layers.size(), layers.get(layers.top())?.el === doc.body.querySelector('.skills-detail-sheet')], [1, true], opening);
+            layers.back('host-back');
+            assert.deepEqual([doc.body.querySelector('.skills-detail-sheet'), layers.size(), doc.activeElement === name], [null, 0, true], opening);
+        }
+    } finally { browse.destroy(); restore(); }
+});
+
+test('Compare… pressed in a skill\'s sheet asks in that sheet: one Back takes the question, the next the sheet', async (t) => {
+    const layers = shellStack(t);
+    const { doc, pane, chrome, restore } = browseDom();
+    t.mock.method(globalThis, 'fetch', () => assert.fail('This display test has no network'));
+    const source = { id: 'ouroboros', name: 'Ouroboros', kind: 'hub', part: 'official', trust: 'review', confirmed: true };
+    const here = installed('weather');
+    const elsewhere = { ...here, install: { ...here.install, source: { name: 'Elsewhere', kind: 'git' } } };
+    const answers = [];
+    const browse = createSkillBrowse({ pane, chrome, host: {
+        installedByName: () => new Map([[elsewhere.name, elsewhere]]), sources: async () => {}, sourceSnapshot: () => ({ rows: [source] }),
+        catalog: async () => ({ sources: [source], items: [{ ...item('ouroboros/weather'), source_id: source.id, source_name: source.name }] }),
+        compare: async (other, mine) => { answers.push(await openCompareDialog({ mine, other })); return answers.at(-1); },
+    }, api: { item: () => new Promise(() => {}), install: () => assert.fail('nothing was chosen') } });
+    try {
+        await browse.show();
+        pane.querySelector('.skills-card-name').click();
+        const sheet = doc.body.querySelector('.skills-detail-sheet');
+        const compare = sheet.querySelector('[data-sheet-action="compare"]');
+        compare.focus();
+        compare.click();
+        const question = doc.body.querySelector('.skills-dialog');
+        assert.deepEqual([sheet.contains(question), layers.size(), layers.get(layers.top())?.el === question], [true, 2, true],
+            'drawn in the sheet, over it, and the layer on top');
+        layers.back('host-back');
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.deepEqual([doc.body.querySelector('.skills-dialog'), layers.size(), layers.get(layers.top())?.el === sheet], [null, 1, true]);
+        assert.deepEqual([answers, sheet.children.some((node) => node.inert), doc.activeElement === compare], [[null], false, true],
+            'left as a cancel, with the sheet live again and the focus on the action that asked');
+        layers.back('host-back');
+        assert.deepEqual([doc.body.querySelector('.skills-detail-sheet'), layers.size()], [null, 0]);
+    } finally { browse.destroy(); restore(); }
+});
+
+test('Skip waits for its own skill sheet, survives its action repaint and never interrupts another skill’s Compare', async (t) => {
+    const layers = shellStack(t);
+    const { doc, restore } = browseDom();
+    t.after(restore);
+    const skipFacts = () => ({ name: 'Alpha' });
+    let finishRead, pending, comparison;
+    const alpha = () => openSkillDetailSheet({ item: { name: 'Alpha' },
+        actionsHtml: '<button data-sheet-action="skip">Skip review</button>',
+        onAction: () => {
+            const ask = captureSkillQuestion();
+            pending = new Promise((resolve) => { finishRead = resolve; }).then((facts) => ask(facts, openSkipReviewDialog));
+        } });
+    const press = (selector) => {
+        const button = doc.body.querySelector(selector);
+        button.focus(); button.click();
+        return button;
+    };
+    const a = alpha();
+    const old = press('[data-sheet-action="skip"]');
+    a.setActions('<button data-sheet-action="skip">Skip review now</button>');
+    assert.equal(old.isConnected, false);
+    const current = doc.body.querySelector('[data-sheet-action="skip"]');
+    current.focus();
+    finishRead(skipFacts());
+    await new Promise(setImmediate);
+    assert.match(doc.body.querySelector('.confirm-dialog h3').textContent, /Skip review for Alpha/);
+    doc.body.querySelector('[data-confirm-ok]').click();
+    assert.equal(await pending, true, 'the real acknowledgement still authorizes the action after a repaint');
+    assert.equal(doc.activeElement, current);
+
+    press('[data-sheet-action="skip"]');
+    a.close();
+    const b = openSkillDetailSheet({ item: { name: 'Beta' }, actionsHtml: '<button data-sheet-action="compare">Compare…</button>',
+        onAction: () => { comparison = openCompareDialog({ mine: { name: 'Beta' } }); } });
+    const compare = press('[data-sheet-action="compare"]');
+    const question = doc.body.querySelector('.skills-dialog');
+    const sheet = compare.closest('dialog');
+    const focused = doc.activeElement;
+    finishRead(skipFacts());
+    assert.equal(await pending, null);
+    assert.deepEqual([layers.size(), layers.get(layers.top()).el, doc.activeElement], [2, question, focused]);
+    assert.equal(sheet.querySelectorAll('[role="dialog"]').length, 1);
+    focused.emit('keydown', { key: 'Escape' });
+    assert.equal(await comparison, null);
+    assert.deepEqual([layers.size(), doc.activeElement === compare, sheet.children.some((node) => node.inert)], [1, true, false]);
+
+    // A valid newer question still settles a previous question through its own cancel path. It leaves no earlier
+    // capture listener or inert owner, including when the older question was the other dialog implementation.
+    compare.click();
+    const replacement = openConfirmDialog({ title: 'Another question' });
+    assert.equal(await comparison, null);
+    assert.equal(sheet.listeners.get('cancel').size, 2, 'only the native sheet and one question listen');
+    layers.back('host-back');
+    assert.equal(await replacement, false);
+    assert.deepEqual([sheet.listeners.get('cancel').size, sheet.children.some((node) => node.inert), doc.activeElement === compare], [1, false, true]);
+    layers.back('host-back');
+    assert.equal(b.closed, true);
+});
+
+// What a sheet asks after a read finds its owner gone on, here to the sheet's Close. That key was meant for the sheet: it
+// answers nothing, and the question's own button still does.
+for (const [what, open, about, confirm, answer] of [
+    ['Skip review', openSkipReviewDialog, { name: 'Alpha' }, '[data-confirm-ok]', true],
+    ['the first-start choice', openFirstStartDialog, [{ id: 'hub', name: 'Example hub', trust: 'trusted' }], '[data-first-ok]', { hub: 'trusted' }],
+]) {
+    test(`${what} asked late in a skill’s sheet takes no key meant for the sheet’s Close`, async (t) => {
+        const { doc, restore } = browseDom();
+        t.after(restore);
+        let finishRead, pending;
+        const sheet = openSkillDetailSheet({ item: { name: 'Alpha' }, actionsHtml: '<button data-sheet-action="ask">Ask</button>',
+            onAction: () => {
+                const ask = captureSkillQuestion();
+                pending = new Promise((resolve) => { finishRead = resolve; }).then(() => ask(about, open));
+            } });
+        const close = doc.body.querySelector('[data-sheet-close]'), asked = () => doc.body.querySelector('[role="dialog"]');
+        doc.body.querySelector('[data-sheet-action="ask"]').click();
+        close.focus();
+        finishRead();
+        await new Promise(setImmediate);
+        const question = asked();
+        doc.activeElement.click();  // what Enter does to a button
+        assert.deepEqual([asked() === question, question.contains(doc.activeElement), sheet.closed], [true, true, false]);
+        question.querySelector(confirm).click();
+        assert.deepEqual([await pending, asked(), doc.activeElement === close], [answer, null, true]);
+        sheet.close();
+    });
+}
+
+test('a newer question supersedes a pending Skills question even after returning to the same sheet', async (t) => {
+    const layers = shellStack(t);
+    const { doc, restore } = browseDom();
+    t.after(restore);
+    const sheet = openSkillDetailSheet({ item: { name: 'Alpha' } });
+    const ask = captureSkillQuestion();  // an earlier action awaits its file facts
+    const compare = openCompareDialog({ mine: { name: 'Alpha' } });
+    layers.back('host-back');
+    assert.equal(await compare, null);
+    const focused = doc.activeElement;
+    assert.equal(ask({ name: 'Alpha' }, openSkipReviewDialog), null);
+    assert.equal(doc.body.querySelector('.confirm-dialog'), null);
+    assert.equal(doc.activeElement === focused, true);
+    assert.equal(layers.size(), 1);
+    sheet.close();
 });
 
 test('Browse binds a completed detail read and an Install click to the drawn offer', async (t) => {
