@@ -26,6 +26,7 @@ log = logging.getLogger(__name__)
 # The address of the ONE from-scratch git tree a work's cooperative helpers share, on the work's first record.
 COOPERATIVE_WORKSPACE = "cooperative_workspace"
 _MINT_LOCK = threading.Lock()  # helpers of one response are scheduled at once: the first mints, the others find its tree
+_ASK_AGAIN = "ask again, and pass write_root explicitly only if it stays so"  # another folder would split the work
 
 
 @dataclass(frozen=True)
@@ -740,9 +741,6 @@ def ensure_cooperative_shared_root(ctx: Any, root_task_id: str, admit: Any = Non
     return (admit(shared) if admit else "") or shared
 
 
-_ASK_AGAIN = "ask again, and pass write_root explicitly only if it stays so"  # another folder would split the work
-
-
 def _coop_error(why: str, way_on: str = "pass write_root explicitly or schedule read-only children") -> str:
     return f"⚠️ COOP_WORKSPACE_ERROR: {why}; {way_on}."
 
@@ -785,10 +783,9 @@ def _kept_shared_tree(data_dir: Any, root_id: str) -> tuple[str, str, str]:
                 raise LookupError(f"not every earlier episode of work {work_id!r} could be read")
             return work_id, "", ""
         shared = _keep_shared_tree(data_dir, work_id, *granted) if work_id in episodes else next(iter(granted))
-    if not genesis_head(shared):
-        return work_id, "", (f"this work's shared folder {shared} is missing or Git finds no commit in it, "
-                             "and nothing was created in its place")
-    return work_id, shared, ""
+    gone = "" if genesis_head(shared) else (
+        f"this work's shared folder {shared} is missing or Git finds no commit in it, and nothing was created in its place")
+    return work_id, shared, gone
 
 
 def _keep_shared_tree(data_dir: Any, work_id: str, path: str) -> str:
