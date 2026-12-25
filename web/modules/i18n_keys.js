@@ -53,11 +53,11 @@ export function asRead(html) {
 const MAX_KEY_CHARS = 2000;
 
 /** Shape, not meaning: what can never translate (numbers, addresses, paths, timestamps, a single letter, a template
- *  whose words are all values). */
+ *  whose words are all values, a text with no Latin letter: the page's own English has one, the names of its slots
+ *  do not count). */
 export function looksVolatile(text) {
     const value = String(text || '').trim();
-    if (!value || value.length > MAX_KEY_CHARS) return true;
-    if (/^[\W\d_]*$/.test(value) || ADDRESS_RE.test(value)) return true;
+    if (!value || value.length > MAX_KEY_CHARS || ADDRESS_RE.test(value)) return true;
     const words = value.replace(/\{[^{}]*\}/g, '');
-    return (words.match(/\p{L}/gu) || []).length < (words === value ? 2 : 1);
+    return /^[\W\d_]*$/.test(words) || (words.match(/\p{L}/gu) || []).length < (words === value ? 2 : 1);
 }

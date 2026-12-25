@@ -576,6 +576,14 @@ test('untranslated chrome is reported as a miss; volatile strings and user conte
     assert.equal(sent[0].items[0].context.role, 'span');
 });
 
+test('a text in another alphabet is never asked for, whatever numbers stand in it; an English line with a number is', () => {
+    applyPayload(RU);
+    const theirs = ['Встреча с Зоей в 14:05', 'Проект 7', 'Оплата 41,07 $ из 50,00 $', 'Зоя, тел. +7 912 555-01-00', '2026年12月25日 14:05'];
+    createTranslator().applyTo(el('div', {}, ...[...theirs, 'Meeting at 14:05', '7 GB'].map((words) => el('span', {}, words))));
+    assert.deepEqual(pendingMisses(), ['Meeting at {n}', '{n} GB']);
+    applyPayload(EN);
+});
+
 test('a scoped word wins only inside its scope and restores like any other', () => {
     applyPayload(RU);
     const themes = el('div', {}, el('button', {}, 'Light'), el('button', {}, 'System'));
