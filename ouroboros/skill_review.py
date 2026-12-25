@@ -834,7 +834,7 @@ def review_candidate_tool(ctx, name, candidate, *, source_binding=None, reviewer
     except SkillInstallError as exc:
         code = "ACCESS_BLOCKED" if exc.code == "candidate_access" else "TOOL_ARG_ERROR"
         return publish_skill_review_refusal(ctx, code, f"{exc.code}: {exc}")
-    text = render_skill_review_block(outcome, detached=True) + (
+    text = render_skill_review_block(outcome, detached=True, ledger=ledger_root(ctx)) + (
         "\n\nThe installed skill was left in place. Replacement preview: " + json.dumps(preview, ensure_ascii=False, sort_keys=True))
     if outcome.record_id:
         from ouroboros.review_ledger import load_record

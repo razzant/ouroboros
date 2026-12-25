@@ -71,7 +71,7 @@ def test_producer_consumer_and_cas_have_one_contract_truth(tmp_path, monkeypatch
 
     def no_parse(*_a, **_kw):
         pytest.fail("a consumer reparsed the producer's answer")
-    monkeypatch.setattr(triad_review, "extract_json_array", no_parse)
+    monkeypatch.setattr(triad_review, "whole_answer", no_parse)
     monkeypatch.setattr(triad_review, "parse_two_part_answer", no_parse)
     parsed = triad_review.parse_seat_answers({"results": [{**actor, "text": "malformed new settings"}]}, {"seat": ["change"]})
     assert parsed.actor_records[0].answers == outcome["answers"]

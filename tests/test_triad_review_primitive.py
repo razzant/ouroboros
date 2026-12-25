@@ -3,44 +3,79 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros.triad_review import (
-    emit_review_model_error_events,
-    extract_json_array,
-    parse_seat_answers,
-)
+from ouroboros.triad_review import emit_review_model_error_events, parse_seat_answers, whole_answer
+
+CRITICAL = {"item": "code_quality", "verdict": "FAIL", "severity": "critical", "reason": "loses the row"}
+PASSED = {"item": "code_quality", "verdict": "PASS", "severity": "advisory", "reason": "ok"}
 
 
-def test_extract_json_array_handles_fences_and_normalizes():
-    raw = "```json\n[{\"item\":\"x\",\"verdict\":\"PASS\",\"severity\":\"critical\",\"reason\":\"ok\"}]\n```"
-    parsed = extract_json_array(raw, normalize=True)
-    assert parsed[0]["item"] == "x"
+def _answer(text, part="result", **kwargs):
+    record = parse_seat_answers({"results": [{"model": "m", "slot_id": "s", "text": text}]}, {"s": (part,)},
+                                **kwargs).actor_records[0]
+    return record.status, record.answers.get(part, {})
 
 
-def test_extract_json_array_tries_later_fenced_chunks_when_first_is_malformed():
-    raw = (
-        "```json\n"
-        "[{\"item\":\"bad\",\"verdict\":\"FAIL\",}]\n"
-        "```\n"
-        "```json\n"
-        "[{\"item\":\"good\",\"verdict\":\"PASS\",\"severity\":\"critical\",\"reason\":\"ok\"}]\n"
-        "```"
-    )
-    parsed = extract_json_array(raw, normalize=True)
-    assert parsed[0]["item"] == "good"
+@pytest.mark.parametrize("text", [
+    "I reviewed NOTHING: every read was denied. The contract asked for entries like " + json.dumps([PASSED]) + ". Please re-run.",
+    "I could not open the files. A finding would look like " + json.dumps([CRITICAL]),
+    "Here is my review.\n" + json.dumps([{**CRITICAL, "severity": "advisory"}]),
+    "Here is my review.\n```json\n" + json.dumps([CRITICAL]) + "\n```",
+    json.dumps([CRITICAL]) + "\n\nSee [1].",
+    json.dumps([CRITICAL]) + "\nOn reflection:\n" + json.dumps([PASSED]),
+    "I cannot review this diff.\n[]\nNO_FINDINGS",
+    '[{"item": "code_quality", "verdict": "FAIL", "severity": "critical", "reason": "x", "verdict": "PASS"}]',
+    json.dumps({"verdict": "FAIL", "findings": [CRITICAL]}),
+    json.dumps({"findings": []}),
+], ids=["refusal quoting a pass", "refusal quoting a finding", "a phrase before", "a phrase before a fence", "a citation after",
+        "a draft before", "refusal quoting the all-clear", "a key said twice", "another object", "an empty envelope"])
+def test_words_around_a_list_are_no_vote_and_nothing_is_looked_for_inside_them(text):
+    """A quoted example is neither an approval nor an objection: only an answer that is, whole, the asked form votes."""
+    assert whole_answer(text, ("result",)) is None
+    assert _answer(text) == ("parse_failure", {})
 
 
-def test_extract_json_array_normalizes_obligation_suffix():
-    raw = json.dumps([
-        {
-            "item": "code_quality (obligation obl-0001)",
-            "verdict": "PASS",
-            "severity": "critical",
-            "reason": "fixed",
-        }
-    ])
-    parsed = extract_json_array(raw, normalize=True)
-    assert parsed[0]["item"] == "code_quality"
-    assert parsed[0]["obligation_id"] == "obl-0001"
+@pytest.mark.parametrize("wrap", ["{}", "```json\n{}\n```", "{}\nNO_FINDINGS", "```json\n{}\n```\nNO_FINDINGS",
+                                  "```\n{}\nNO_FINDINGS\n```", "{}\\nNO_FINDINGS", '{{"findings": {}}}'])
+def test_a_whole_list_keeps_its_vote_in_every_form_the_contract_gives_it(wrap):
+    """One outer fence, the session schema's object, and the contract's own closing line after a list with findings
+    (17 % of 185 answers of eight small models, 24.12.2026), also with its line break spelled out."""
+    status, answer = _answer(wrap.format(json.dumps([PASSED, CRITICAL])))
+    assert (status, answer["verdict"], [row["reason"] for row in answer["findings"]]) == ("responded", "FAIL", ["loses the row"])
+    if "NO_FINDINGS" in wrap:
+        assert _answer(wrap.format("[]"))[1]["verdict"] == "PASS"
+
+
+@pytest.mark.parametrize("broken, said", [
+    ({**CRITICAL, "item": ""}, "1 of its 2 entries have no item or no PASS/FAIL verdict"),
+    ({**CRITICAL, "verdict": "BLOCK"}, "1 of its 2 entries have no item or no PASS/FAIL verdict"),
+    ("not a row", "1 of its 2 entries have no item or no PASS/FAIL verdict"),
+    ({**CRITICAL, "severity": "high"}, "1 FAIL did not say whether it is critical or advisory"),
+    ({k: v for k, v in CRITICAL.items() if k != "severity"}, "1 FAIL did not say whether it is critical or advisory"),
+])
+def test_a_list_approves_only_when_every_row_and_every_weight_was_read(broken, said):
+    status, answer = _answer(json.dumps([PASSED, broken]))
+    assert (status, answer["status"], answer["error"], answer["findings"]) == ("parse_failure", "unanswered", said, [])
+    assert [row["reason"] for row in answer["discarded"]] == [
+        broken["reason"] if isinstance(broken, dict) and broken.get("severity") != "critical" else json.dumps(broken)]
+    # Beside a finding that says it is critical nothing is lost: the vote is FAIL and the unread row is named beside it.
+    status, answer = _answer(json.dumps([broken, {**CRITICAL, "verdict": "fail ", "severity": " Critical"}]))
+    assert (status, answer["verdict"], answer["critical"], answer["error"]) == ("responded", "FAIL", 1, said)
+    assert answer["findings_incomplete"] is True and len(answer["discarded"]) == 1
+    assert [row["reason"] for row in answer["findings"]] == ["loses the row"]
+
+
+def test_a_skills_rule_weighs_a_finding_that_states_no_weight():
+    """The written rule sees the reviewer's own word: a missing one reads critical under "the seat's word" and follows
+    the checklist where it names the item; the same answer without a rule is no vote."""
+    text = json.dumps([PASSED, {k: v for k, v in CRITICAL.items() if k != "severity"}])
+    assert _answer(text, "skill", severity_policy={"code_quality": "seat", "*": "advisory"})[1]["verdict"] == "FAIL"
+    assert _answer(text, "skill", severity_policy={"*": "advisory"})[1]["verdict"] == "PASS"
+    assert _answer(text, "skill")[0] == "parse_failure"
+
+
+def test_an_obligation_named_in_the_item_rides_as_its_own_field():
+    [row] = _answer(json.dumps([{**CRITICAL, "item": "code_quality (obligation obl-0001)"}]))[1]["findings"]
+    assert (row["item"], row["obligation_id"]) == ("code_quality", "obl-0001")
 
 
 def test_a_single_question_seat_answers_the_findings_array_and_may_omit_items():
@@ -64,8 +99,8 @@ def test_a_single_question_seat_answers_the_findings_array_and_may_omit_items():
 @pytest.mark.parametrize("part", ["skill", "result", "change"])
 def test_a_non_empty_array_with_no_readable_entry_is_no_answer_not_a_clean_one(part):
     """Contract A, every single-question part alike (the rule contract B already applies to its change block):
-    an array whose entries carry no ``item`` or no PASS/FAIL ``verdict`` is a parse failure, never a PASS; a
-    seat with at least one readable entry keeps it (its junk siblings dropped); ``[]`` + NO_FINDINGS stays clean."""
+    an array whose entries carry no ``item`` or no PASS/FAIL ``verdict`` is a parse failure, never a PASS; a readable
+    critical beside junk still fails; ``[]`` + NO_FINDINGS stays clean."""
     unreadable = json.dumps([{"item": "host_token_handling", "severity": "critical", "reason": "prints the token"},
                              {"note": "looks fine"}])
     mixed = json.dumps([{"unexpected": "not a finding"},
@@ -79,7 +114,7 @@ def test_a_non_empty_array_with_no_readable_entry_is_no_answer_not_a_clean_one(p
     assert parsed.responsive_models == ["m2 [s2]", "m3 [s3]"]
     refused = parsed.actor_records[0].answers[part]
     assert refused["status"] == "unanswered" and refused["verdict"] == "" and refused["findings"] == []
-    assert refused["error"] == "none of the 2 entries has an item and a PASS/FAIL verdict"
+    assert refused["error"] == "2 of its 2 entries have no item or no PASS/FAIL verdict"
     assert parsed.actor_records[1].answers[part]["verdict"] == "FAIL"
     assert [f["item"] for f in parsed.findings] == ["bug_hunting"]
     assert parsed.actor_records[2].answers[part]["verdict"] == "PASS"

@@ -32,7 +32,6 @@ def test_review_slot_passes_explicit_local_transport_to_llm(tmp_path):
 class FencedArrayLLM:
     def chat(self, **kwargs):
         body = (
-            "Here is the review:\n"
             "```json\n"
             "[{\"verdict\":\"FAIL\",\"severity\":\"critical\",\"item\":\"x\",\"evidence\":\"e\",\"recommendation\":\"r\"}]\n"
             "```"
@@ -43,7 +42,6 @@ class FencedArrayLLM:
 class FencedObjectLLM:
     def chat(self, **kwargs):
         body = (
-            "Verdict below:\n"
             "```json\n"
             "{\"verdict\":\"PASS\",\"findings\":[]}\n"
             "```"
