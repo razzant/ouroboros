@@ -497,13 +497,13 @@ def test_workspace_patch_excludes_binary_junk_and_oversize(tmp_path, monkeypatch
 
     artifacts, manifest = write_workspace_patch_artifacts(repo, tmp_path / "artifacts", task={})
 
-    assert manifest["exclude_rules_version"] == 4
+    assert manifest["exclude_rules_version"] == 5
     excluded = {item["path"]: item["reason"] for item in manifest["untracked_excluded"]}
     assert "binary file" in excluded.get("app", "")
     assert "binary file" in excluded.get("dump.rdb", "") or "junk artifact" in excluded.get("dump.rdb", "")
     assert "run.log" in manifest["untracked_included"]
     assert "run.log" not in excluded
-    assert "junk artifact" in excluded.get("htmlcov/index.html", "")  # top-level htmlcov excluded
+    assert "directory segment: htmlcov" in excluded.get("htmlcov/index.html", "")  # coverage's own report folder
     assert "size cap" in excluded.get("big.txt", "")
     assert "fix.py" in manifest["untracked_included"]
     patch = (tmp_path / "artifacts" / "workspace.patch").read_text(encoding="utf-8")
