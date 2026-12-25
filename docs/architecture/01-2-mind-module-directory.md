@@ -258,6 +258,7 @@ ouroboros/memory_nomination_receipts.py — reads the old memory writer's positi
 ouroboros/memory_inventory.py — decides for the memory view and all writers which rows of a room no page holds yet (§6.11 "The memory view")
 ouroboros/memory_sealing.py — links a work's last reply and closing row to the page or telling it wrote before them (§6.11 "How the view is built")
 ouroboros/memory_members.py — answers `memory_read(members=true)`: what stands under a room or record, and what no record tells (§6.11 "Tellings and older records")
+ouroboros/memory_occasion.py — opens one work of mine about my memory when the talk new to it no longer fits (§6.11 "My body's occasion")
 ouroboros/memory_fallback.py — lets the Light model write at most one page or part after a root ends, unless consciousness is known to be on (§6.11 "The older kinds, and what the host writes")
 ouroboros/consolidator.py — sends the prompt of `memory_fallback.py` to the Light model and returns the answer (§6.11 "The older kinds, and what the host writes")
 ouroboros/late_review_marks.py — keeps a review that settled after its author had ended as a mark in that work's room (§6.7 "Result review")
