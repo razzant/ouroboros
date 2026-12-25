@@ -83,6 +83,7 @@ class UiI18nResponse(TypedDict):
     plural_categories: list[str] | None
     entries: dict[str, UiI18nEntry]
     stats: UiI18nStats
+    cleaned: dict[str, Any] | None  # {"at", "removed", "revision"}: values left a dictionary made by 7.14.8 or earlier; removed > 0: an earlier export may hold them
     updated_at: str
     memory_error: str  # nonempty when the stored file is malformed (English fallback in effect)
     languages: list[UiI18nLanguageSummary]

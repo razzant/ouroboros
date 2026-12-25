@@ -9,6 +9,8 @@ import test from 'node:test';
 import { promptCampaignObjective } from '../modules/evolution.js';
 import { sendPanic } from '../modules/chat_activity.js';
 import { chooseAndSendReview } from '../modules/review_command.js';
+import { currentPayload } from '../modules/i18n.js';
+import { ENGLISH, RUSSIAN, overlaid, speak } from './helpers/overlay_page.js';
 import { shouldPollStatus } from '../modules/claudexor_status_store.js';
 import {
     JOB_POLL_GIVE_UP_FAILURES,
@@ -47,6 +49,10 @@ test('promptCampaignObjective: cancel starts nothing, confirmed-empty starts the
 
     // A running campaign is asked for a new objective in place; its words say an empty one keeps the current one.
     const asked = [];
+    const said = [];
+    for (const waits of [false, true]) await promptCampaignObjective({ paused: true, waits, dialogImpl: async ({ body }) => { said.push(body); } });
+    assert.deepEqual(said, ['The paused campaign continues with this objective. Leave it empty to keep the current one.',
+        'The paused campaign continues with this objective. Leave it empty to keep the current one. Its next cycle waits for a restart of Ouroboros.']);
     const retarget = await promptCampaignObjective({ running: true,
         dialogImpl: async (options) => { asked.push(options); return { confirmed: true, value: ' faster history ' }; } });
     assert.deepEqual(retarget, { confirmed: true, objective: 'faster history', entered: ' faster history ' });
@@ -231,4 +237,17 @@ test('a stale confirmation never rides once a row is marked, nor on an empty cat
     const empty = availableSubagentsSavePayload({ loaded: true, allowEmptyReviewPool: true,
         setting: { enabled: true, items: [] } });
     assert.ok(!(ALLOW_EMPTY_REVIEW_POOL in empty));
+});
+
+test('/review asks the translator for the words of a choice, never for the agent it names', async (t) => {
+    speak({ ...RUSSIAN, entries: { ...RUSSIAN.entries, 'Subagent {number} — {name}': { text: 'Субагент {number}: {name}' } } });
+    t.after(() => speak(ENGLISH));
+    let choices = null;
+    await chooseAndSendReview({ openConfirmDialog: async (options) => { choices = options.choices; return false; }, ws: { send() {} },
+        readSettings: async () => ({ OUROBOROS_SUBAGENTS: { enabled: true, items: [{ subagent_id: 'quill', route: { kind: 'api_model', target_id: 'Settings' } }] } }) });
+    assert.match(choices[1].label, /^Субагент 1: Settings/);
+    const { page, asked } = overlaid(() => `<select>${choices.map(({ label }) => `<option>${label}</option>`).join('')}</select>`, currentPayload());
+    assert.match(page.textContent, /Субагент 1: Settings/);
+    assert.ok(asked.includes('Main model (default)'));
+    assert.deepEqual(asked.filter((said) => /quill|субагент/i.test(said)), []);
 });

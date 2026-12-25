@@ -269,7 +269,8 @@ def spent_work_refusal(drive: pathlib.Path, task_id: str) -> Dict[str, Any]:
 
     try:
         retry_presend(ask, check=False)
-    except ua.BudgetExceeded:
+    except ua.BudgetExceeded as spent:
+        spent.effect_not_started = True  # the calls beside it in one response keep their results (``batch_member_text``)
         raise
     except BillingAuthorityUnavailable as exc:
         return _authority_refusal(exc)

@@ -449,10 +449,6 @@ def local_http_client(*, follow_redirects: bool = True, extra_ca: bool = True):
         return None
 
 
-#: httpx ``mounts`` of a client that asks several servers: this computer's own past any proxy (``None``: directly).
-LOOPBACK_MOUNTS = {"all://127.0.0.1": None, "all://localhost": None, "all://[::1]": None}
-
-
 def reaches_directly(target: Mapping[str, Any]) -> bool:
     """Whether a send from this process, or a read about its server, reaches ``target`` through no proxy, whoever asks:
     at a loopback address; where no proxy is configured (``env_proxies_configured``) or none for the address's scheme;
@@ -479,6 +475,23 @@ def way_out(target: Mapping[str, Any]) -> tuple:
     """The way a send to ``target`` takes now, as part of a kept client's identity: a client keeps the way it was built
     for, while a person switches the system's proxy on and off under a living process."""
     return () if reaches_directly(target) else tuple(sorted(configured_proxies().items()))
+
+
+def through_proxy(route: Any, use_local: bool = False) -> str:
+    """The words that name the proxy a request to ``route`` (a target, or a model's id) takes, for one that did not get
+    through; "" for a direct one and for the built-in model (``use_local``). Host and port alone: the rest of a proxy's
+    address may be a password."""
+    from ouroboros.llm_routing import resolve_target
+
+    try:
+        target = resolve_target(route) if isinstance(route, str) else route
+        url, proxies = str(target.get("base_url") or ""), configured_proxies()
+        if use_local or not url or reaches_directly(target):
+            return ""
+        proxy = proxies.get(url.partition(":")[0].lower()) or proxies["all"]
+    except Exception:  # a connection or a proxy gone meanwhile: these words never end the wait they stand in
+        return ""
+    return f" through the proxy {proxy.rpartition('@')[2].rpartition('://')[2].partition('/')[0]} set on this computer"
 
 
 def sdk_http_client(target: Mapping[str, Any], *, follow_redirects: bool = True):

@@ -14,6 +14,7 @@ import {
 } from '../modules/storage.js';
 import { NodeStub } from './dashboard_dom_fixture.js';
 import { removerLine } from '../modules/storage_removers.js';
+import { overlayPage } from './helpers/overlay_page.js';
 
 // renderStorage escapes text through document.createElement, as a browser's innerHTML does.
 globalThis.document = globalThis.document || {
@@ -552,4 +553,16 @@ test('a retirer pass says what it released and what it holds, by typed reason si
     assert.equal(rows[0].label, 'Session scratch');
     assert.match(rows[0].why, /Released by the app once their task or reviewer seat is over/);
     assert.match(rows[0].remover, /^Scratch release: last change/);
+});
+
+test('the places a count found reach the translator as templates: no finished line, no part\'s name', (t) => {
+    const page = overlayPage(t, { entries: { 'Run history {size}': { text: 'История запусков {size}' } } });
+    const named = place('app_state', 'other', 9 * GB, { parts: [{ name: 'Settings', bytes: GB, files: 1 }, { name: 'quill-notes', bytes: GB, files: 1 }] });
+    const root = page.draw(renderStorage(response({ count: count({ places: [...count().places.slice(0, 2), named] }) }), { now: NOW }).places);
+    assert.match(root.textContent, /История запусков 76 GB · Account data 59 GB/);
+    assert.ok(root.querySelectorAll('.storage-parts-list span').length, 'its largest parts are drawn');
+    assert.match(root.textContent, /Settings/, 'a folder may be called Settings');
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill|История/i.test(key)), []);
+    for (const words of ['Account data {size}', 'Largest parts', 'App state']) assert.ok(asked.includes(words), words);
 });

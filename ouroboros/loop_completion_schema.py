@@ -42,6 +42,25 @@ _SCHEMA = {"name": SCHEDULE_DOOR, "description": (
         "pending_review": {"type": "string", "enum": ["wait", "finish"]}}}}
 
 
+def answer_in_finish_call(message: Any) -> str | None:
+    """The answer a model's message gives through ``finish_task``: "" without one, None where it chose to say nothing
+    (``silent``), whose words are a record and nobody's message. An answer stands in the call's arguments, and the prose
+    beside it is an aside: a task stopped before that answer went out still has it."""
+    finishes = []
+    for call in (message.get("tool_calls") if isinstance(message, dict) else None) or []:
+        function = call.get("function") if isinstance(call, dict) else None
+        if not isinstance(function, dict) or function.get("name") != "finish_task":
+            continue
+        try:
+            given = json.loads(function.get("arguments") or "{}")
+        except (TypeError, ValueError):  # a call the model did not finish writing
+            continue
+        finishes += [given] if isinstance(given, dict) else []
+    if any(given.get("silent") for given in finishes):
+        return None
+    return next((given["answer"].strip() for given in reversed(finishes) if isinstance(given.get("answer"), str)), "")
+
+
 def completion_schema(tools: Any, schemas: list | None = None) -> str:
     """Materialize the current permitted front door, including cold/Nano holds."""
     from ouroboros.tools.tool_discovery import mark_text_schemas
@@ -290,26 +309,62 @@ def _void_selection(live: Any, messages: list) -> None:
     _void_presence_completion(live, messages)
 
 
+def tell_held(tools: Any, messages: list, cause: str, then: str = "") -> None:
+    """Say to the author that its answer did not go out, and why. An author nobody tells answers only what came after it,
+    and a finished answer is lost without anyone having seen it."""
+    from ouroboros.loop_messages import _append_or_merge_user_message
+
+    text = getattr(getattr(tools._ctx, "_delivery_candidate", None), "full_text", "")
+    _append_or_merge_user_message(messages, f"[SYSTEM NOTICE] Completion held: {cause} after this answer was prepared"
+                                  f"{' (shown above)' if text.strip() else ''}. The answer was not sent.{then}", slot=tools._ctx)
+
+
+def owe_revision(tools: Any, ctx: Any, trace: dict, *, sealed: bool = False, last_call: bool = False) -> None:
+    """New words for this work reached its kept answer: one round reads them before any answer leaves. Inside a control
+    episode, or at a root whose admission was sealed, that round selects; otherwise its plain prose is the next answer
+    (``last_call``: a Wrap up's own prompt says how that call answers)."""
+    from ouroboros.delivery_facts import FACTS_NOTED_LINE
+    from ouroboros.loop_delivery import DeliveryCandidate, _arm_delivery_control
+
+    candidate = getattr(tools._ctx, "_delivery_candidate", None)
+    if not isinstance(candidate, DeliveryCandidate):
+        return
+    candidate.finalization_control = "owner_revision_required"
+    tools._ctx._delivery_control_required = selects = bool(candidate.control_episode_seen or sealed)
+    tell_held(tools, ctx.messages, "new words for this work arrived", "" if selects else
+              f" It is kept as answer_sha256={candidate.content_sha256}." + ("" if last_call else " " + FACTS_NOTED_LINE))
+    if selects:
+        _arm_delivery_control(tools, ctx, trace, control="owner_revision_required")
+
+
 def hold_selection_for_context(tools: Any, ctx: Any, *, origin: str, words: tuple = (), arm: bool = True) -> None:
     """A ready answer meets what a drain just showed and no round has read: new words for this work (``words``: the
     hold's typed codes), an agent's note or my human's files decided now. One model round reads it before any final and
     answers again, as the closing drain's holds ask (``loop_delivery._no_tool_final_answer``). ``arm``: that answer is
     a selection; without it prose will do, and the kept answer is named for whoever still wants it."""
     from ouroboros.loop_delivery import _arm_delivery_control, observe_completion_hold
-    from ouroboros.loop_messages import _append_or_merge_user_message
 
     _void_selection(tools._ctx, ctx.messages)
-    arrived = "new words for this work" if words else "context"
     candidate = getattr(tools._ctx, "_delivery_candidate", None)
     kept = getattr(candidate, "content_sha256", "")
-    _append_or_merge_user_message(ctx.messages, f"[SYSTEM NOTICE] Completion held: {arrived} arrived after this answer "
-                                  "was prepared (shown above). The answer was not sent."
-                                  + (f" It is kept as answer_sha256={kept}." if kept and not arm else ""), slot=tools._ctx)
+    tell_held(tools, ctx.messages, ("new words for this work" if words else "context") + " arrived",
+              f" It is kept as answer_sha256={kept}." if kept and not arm else "")
     if arm:
         _arm_delivery_control(tools, ctx, ctx.llm_trace, control="owner_revision_required" if words else "awaiting_control")
     elif candidate is not None:  # no selection was asked for, and a second restart asks for none either
         candidate.finalization_control = "owner_revision_required" if words else "candidate"
     observe_completion_hold(tools, ctx, origin, *(words or ("agent_note",)))
+
+
+def _show_prepared(live: Any, messages: list) -> Any:
+    """A prose answer that a restart cut stands in the saved candidate alone. Its author reads it where it was written,
+    before whatever came since; the row, or None where the transcript holds the answer already."""
+    kept = getattr(live, "_delivery_candidate", None)
+    text = "" if kept is None or kept.quiet or getattr(live, "_completion_selected", None) else kept.full_text
+    if not text.strip() or any(row.get("role") == "assistant" and row.get("content") == text for row in messages):
+        return None
+    messages.append({"role": "assistant", "content": text})
+    return messages[-1]
 
 
 def drain_before_completion(tools: Any, ctx: Any, *, pending_candidate: bool, drain=None) -> dict:
@@ -325,25 +380,27 @@ def drain_before_completion(tools: Any, ctx: Any, *, pending_candidate: bool, dr
     live = tools._ctx
     chosen = getattr(live, "_completion_selected", None)
     consume_completion_request(tools, ctx, ctx.llm_trace, emit_progress=getattr(ctx, "emit_progress", None))
+    prepared = _show_prepared(live, ctx.messages) if pending_candidate else None
     controls = (drain or _drain_incoming_messages)(ctx.messages, ctx.incoming_messages, ctx.drive_root, ctx.task_id,
         ctx.event_queue, ctx.owner_msg_seen, owner_ctx=live, defer_content_ack=True, place_live_runs=True)
-    if getattr(live, "_presence_returned", False):  # a restart cut this conversation (``presence_carrier``): what came
-        live._presence_returned = False  # since is read before anything it had ready ends it, its own stop included
-        controls["agent_note"] = controls["files_decided"] = True
+    if prepared is not None and ctx.messages[-1] is prepared:
+        ctx.messages.pop()  # nothing came since: the answer goes, as at its closing drain
+    if returned := bool(getattr(live, "_presence_returned", False)):  # a restart cut this conversation
+        live._presence_returned = False  # (``presence_carrier``, whose note names the unsent answer): what came since
+        controls["agent_note"] = controls["files_decided"] = True  # is read before anything ready ends it, a stop too
     selected, candidate = getattr(live, "_completion_selected", None), getattr(live, "_delivery_candidate", None)
     note, restored = controls.get("agent_note"), controls.get("restored_owner_input_changed")
     words = ("owner_input_changed",) if restored or selected and _owner_generation_changed(live) else (
         ("owner_followup", "owner_carried") if controls.get("owner_carried_addressed") else ())
     if restored and candidate is None:
         live._restored_owner_revision = None  # nothing prepared waits to be revised (``ends_before_revision``)
-    if words and candidate is not None and (selected or pending_candidate):
-        candidate.finalization_control = "owner_revision_required"
-    if words and pending_candidate and not note:
-        _void_selection(live, ctx.messages)  # the loop's own hold of a resumed answer reads them
+    if words and pending_candidate and not note:  # the loop's own hold of a resumed answer reads them
+        _void_selection(live, ctx.messages)
+        owe_revision(tools, ctx, ctx.llm_trace, last_call=bool(controls.get("finalize_now")))
     # Held here, before the loop's tail closes the selection: this drain is spent, and no later one repeats it. An
     # agent's note alone does not hold a stop.
-    elif (selected or restored and pending_candidate) and (
-            words or note and (controls.get("files_decided") or selected.get("action") != "stop")):
+    elif (selected or pending_candidate and (restored or not returned)) and (
+            words or note and (controls.get("files_decided") or (selected or {}).get("action") != "stop")):
         if restored:
             _release_for_owner_followup(live, ctx.llm_trace)
         hold_selection_for_context(tools, ctx, origin="resume" if pending_candidate else "selection", words=words,

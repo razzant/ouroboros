@@ -202,7 +202,9 @@ def test_tr_and_fmt_read_the_memory_and_fall_back_to_english(tmp_path, monkeypat
 def test_misses_are_shape_filtered_bounded_and_deduplicated(tmp_path):
     assert memory.looks_volatile("2026-10-03T12:00:00Z") and memory.looks_volatile("/api/tasks/abc")
     assert memory.looks_volatile("3f2a9c8e7d6b5a4c3b2a") and memory.looks_volatile("42") and memory.looks_volatile("x")
-    assert not memory.looks_volatile("Settings") and not memory.looks_volatile("3 notes")
+    assert not any(map(memory.looks_volatile, ("Settings", "3 notes", "{n} B", "Ask {name} again")))
+    # A text in another alphabet is no English of the page, whatever its numbers became; a slot's name is no word.
+    assert all(map(memory.looks_volatile, ("Встреча с Зоей в {n}", "Проект 7", "Чат отдела", "{n1}年{n2}月", "{name}: {value}")))
     result = memory.record_missing(tmp_path, "ru", [
         {"key": "Settings", "context": {"page": "settings"}}, {"key": "Settings"},
         {"key": "/var/log"}, {"key": "code:task.headline.done"}, {"key": ""},

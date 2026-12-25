@@ -550,7 +550,8 @@ def test_boot_sweep_keeps_a_live_presence_author_its_row_and_the_new_pool(author
     assert workers.kill_workers(preserve_pending=True, startup=True)
 
     assert 0 not in workers.WORKERS and "owner" not in workers.RUNNING  # retired and settled, as at every boot
-    assert author.torn == [42]  # its process tree met only the inert record; the author has none
+    # The number of a worker that is dead may be a stranger's: left alone, but on Windows, where it is given to nobody yet.
+    assert author.torn == ([42] if workers.IS_WINDOWS else [])  # met only the inert record; the author has no process
     assert workers.WORKERS[slot.wid] is slot and slot.proc.is_alive()
     assert not slot.reaping and not slot.proc.stop_requested  # neither asked to stop nor reaped
     assert workers.RUNNING["t-live-author"] is meta and meta["worker_id"] == slot.wid
@@ -637,7 +638,7 @@ def test_boot_sweep_spares_a_published_unbound_presence_admission_for_the_new_po
             meta = workers.RUNNING[turn_id]
             assert "_unpublished" not in meta and meta["worker_id"] is None
             assert workers.kill_workers(preserve_pending=True, startup=True)
-            assert 0 not in workers.WORKERS and author.torn == [42]
+            assert 0 not in workers.WORKERS and author.torn == ([42] if workers.IS_WINDOWS else [])
             assert "stale-worker-presence" not in workers.RUNNING and "stale-direct" not in workers.RUNNING
             assert workers.RUNNING[turn_id] is meta and meta["worker_id"] is None
             workers.spawn_workers()

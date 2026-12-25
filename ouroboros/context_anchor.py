@@ -87,6 +87,15 @@ def _anchor_model_key(plan: Any) -> str:
     return f"{key}|{tokenizer}" if tokenizer else key
 
 
+def _counts_only(plan: Any) -> bool:
+    """An engine route whose source names no account (Claude Code): its confirmed replies count this conversation's bytes
+    on their own tokenizer and witness no window, so neither an accepted floor nor an account's row comes of them."""
+    from ouroboros.response_limits import claude_code_route
+
+    return (not getattr(plan, "window_witness_bound", True) and getattr(plan, "provider", "") == "claudexor"
+            and bool(getattr(plan, "density_scope", "")) and claude_code_route(getattr(plan, "model", ""), False))
+
+
 def record_input_anchor(usage: Dict[str, Any], plan: Any, *, round_idx: int, rewrite_epoch: int = 0,
                         estimate_tokens: Optional[int], candidate: Any = None, start_price: Any = None) -> Any:
     """Make the Main request just accepted this conversation's size anchor and raise its accepted floor.
@@ -97,7 +106,8 @@ def record_input_anchor(usage: Dict[str, Any], plan: Any, *, round_idx: int, rew
     estimate of the transcript (``_context_raw_input_tokens``). A response another model served, an input
     total whose cache semantics are unknown, a gateway total that counts the cache read twice, a count an
     order of magnitude away from the raw estimate of the same bytes, or a missing count or B
-    leaves the previous anchor and floor as they were: unknown stays unknown.
+    leaves the previous anchor and floor as they were: unknown stays unknown. Of a Claude Code launch U is its first
+    response's own count (``density_input_tokens``), never the launch's total, and it moves no floor (``_counts_only``).
     Return the same plan unless an answered native receipt changes its tokenizer scope. The view and
     load policy stay; the next fit reads only that scope's anchor and never an old private count.
     """
@@ -107,11 +117,12 @@ def record_input_anchor(usage: Dict[str, Any], plan: Any, *, round_idx: int, rew
         return plan
     from ouroboros.context_window import observation_scope, observed_plan, record_observation, record_start_answer
     record_start_answer(usage, candidate, round_idx)  # raw candidate evidence needs no provider usage
-    next_plan = plan
+    next_plan, observed = plan, getattr(candidate, "density_scope", None)
     plan = observed_plan(plan, usage, candidate)
     if plan is None or not getattr(plan, "window_witness_bound", True):
-        return next_plan
-    observed = getattr(candidate, "density_scope", None)
+        if not _counts_only(next_plan) or observed != next_plan.density_scope:
+            return next_plan
+        plan = next_plan
     if getattr(plan, "provider", "") == "local" and observed is not None:
         # A new launch or a lost binding retires the old count even if the reply names no tokens.
         if not observed or observed != getattr(plan, "density_scope", ""):
@@ -128,7 +139,9 @@ def record_input_anchor(usage: Dict[str, Any], plan: Any, *, round_idx: int, rew
     if native_receipt and tokenizer != planned:
         plan = next_plan = replace(plan, density_scope=tokenizer, cold_sample=None)
         planned = tokenizer
-    real, estimate, transcript = last.get("prompt_tokens"), estimate_tokens, usage.get("_context_raw_input_tokens")
+    real = last.get("density_input_tokens") if _counts_only(plan) else last.get("density_input_tokens", last.get("prompt_tokens"))
+    estimate = estimate_tokens
+    transcript = usage.get("_context_raw_input_tokens")
     if not isinstance(real, int) or not isinstance(estimate, int) or real <= 0 or estimate <= 0:
         return next_plan
     if not estimate / 10 <= real <= estimate * 10:
@@ -160,17 +173,18 @@ def record_input_anchor(usage: Dict[str, Any], plan: Any, *, round_idx: int, rew
     # The answer, its paid usage and any density witness stay recorded either way.
     # No statement at all is an ordinary provider's: floor and row are written as before.
     order = pair[1] if pair and type(pair[1]) is int else None
-    if statement is None or order is not None:
+    witness = getattr(plan, "window_witness_bound", True) and (statement is None or order is not None)
+    if witness:
         floors, slot = usage.setdefault(ACCEPTED_INPUTS_KEY, {}), key if statement is None else f"{key}|{order}"
         floors[slot] = max(int(floors.get(slot) or 0), accepted)
-    if getattr(plan, "route_fp", "") and getattr(plan, "window_witness_bound", True):
+    if getattr(plan, "route_fp", ""):
         from ouroboros.capability_evidence import canonical_evidence_root, record_token_density, MAIN_DENSITY_BASIS
         from ouroboros.density_identity import section_scope
         from ouroboros.provider_models import normalize_model_identity
         root = canonical_evidence_root()
         # Only this accepted wire may teach the next local start. A rounded usage count is not its exact price.
         carried = start_price if provider == "local" and getattr(candidate, "prompt_tokens_exact", None) == real else None
-        if statement is None or order is not None:
+        if witness:
             record_observation(root, scope, accepted=accepted, kind="input",
                                reserve=int(usage.get("_context_response_reserve_tokens", plan.output_reserve_tokens) or 0),
                                transmitted=int(getattr(candidate, "max_completion_tokens", 0)  # what was sent, else planned
@@ -194,7 +208,8 @@ def main_input_anchor(usage: Optional[Mapping[str, Any]], plan: Any, *,
     the floor is the largest input accepted under the runner's current statement (``context_window.load_order``): an
     answer of an earlier load, or one that names none, still anchors the estimate and floors nothing.
     """
-    if not isinstance(usage, Mapping) or plan is None or not getattr(plan, "window_witness_bound", True):
+    if not isinstance(usage, Mapping) or plan is None or not (
+            getattr(plan, "window_witness_bound", True) or _counts_only(plan)):
         return None, None
     if getattr(plan, "provider", "") == "local" and getattr(plan, "density_scope", None) == "":
         return None, None  # do not revive a legacy unscoped anchor on a same-port restart
@@ -214,7 +229,7 @@ def main_input_anchor(usage: Optional[Mapping[str, Any]], plan: Any, *,
             rewritten=stale_p or rewrite_epoch is None or int(row.get("rewrite_epoch") or 0) != rewrite_epoch,
             transcript_tokens=int(row["estimate_tokens"] if stale_p else (row.get("transcript_tokens") or row["estimate_tokens"])),
         )
-    return anchor, (int(floor) if floor else None)
+    return anchor, (int(floor) if floor and not _counts_only(plan) else None)
 
 
 def sent_reply_tokens(candidate: Any) -> int:

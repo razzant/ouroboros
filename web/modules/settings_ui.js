@@ -9,6 +9,8 @@ import { apiClient, apiFetch } from './api_client.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { getContributions } from './contributions.js';
 import { mountDesktopShell } from './desktop_shell.js';
+import { saidMetaParts } from './harness_presentation.js';
+import { fmt } from './i18n.js';
 import { mountInterfaceSize } from './interface_size.js';
 import { getNotifier } from './notifications.js';
 import { bindAutostartControl } from './settings_autostart.js';
@@ -262,14 +264,14 @@ export function voiceFacts({ speech = getSpeech(), store = getContributions(), f
     const reader = speech.readAloud();
     let voices = [];
     try { voices = reader?.available ? reader.impl?.voices?.() || [] : []; } catch { voices = []; }
-    const voice = speech.voiceId();
+    const voice = voices.find((each) => each.id === speech.voiceId())?.label;
     const formed = new Set(forms.map((form) => form.skill));
     const talking = new Set(store.providers('conversation').map((item) => item.skill).filter((skill) => skill && formed.has(skill)));
     return {
         dictation: !engine.key ? 'Not chosen' : engine.label ? `${engine.label}${engine.available ? '' : ' · not ready here'}` : 'Chosen engine is not here',
         dictationNote: engine.key && !engine.available ? engine.reason || '' : '',
         readAloud: !reader ? 'No voice on this device' : !reader.available ? `${reader.label || 'Chosen engine'} · not ready here`
-            : `${voices.find((each) => each.id === voice)?.label || 'Automatic'}${reader.label ? ` · ${reader.label}` : ''}`,
+            : saidMetaParts([voice ? { raw: voice } : 'Automatic', reader.label]),
         readAloudNote: reader && !reader.available ? reader.reason || '' : '',
         calls: [...talking].map((skill) => ({ skill, name: title(skill) })),
     };
@@ -363,8 +365,8 @@ export function tuneComputerRows(rows, settings, row = (id) => rows.find((each) 
     const pending = CODECS.network.running(settings) !== undefined;
     const outside = Boolean(settings) && Boolean(meta.bind_host) && listens !== saved && !pending;
     host.control = { ...base.control, options: base.control.options.map((option) => (outside
-        ? { ...option, note: `It listens on ${meta.bind_host} now: the way Ouroboros was started sets that, not this choice.` } : { ...option })) };
-    host.meta = settings && !base.control.options.some((option) => option.value === saved) ? `Listens on ${saved}: set outside Settings.` : '';
+        ? { ...option, note: fmt('It listens on {host} now: the way Ouroboros was started sets that, not this choice.', { host: meta.bind_host }) } : { ...option })) };
+    host.meta = settings && !base.control.options.some((option) => option.value === saved) ? fmt('Listens on {host}: set outside Settings.', { host: saved }) : '';
     password.meta = !settings || settings[PASSWORD_KEY] ? rowById(PASSWORD_KEY).meta
         : 'Not set. Other devices are asked for it: set it before you open to your network.';
     const address = lanAddress(meta);
@@ -459,7 +461,7 @@ export function servedUiStatus(servedUi) {
     const label = { builtin: 'the built-in interface', directory: 'the interface directory', none: 'no main page' }[servedUi?.source];
     if (!label) return null;
     return servedUi.error
-        ? { text: `Serving now: ${label}. ${servedUi.error}`, tone: 'warn' }
+        ? { text: fmt('{serving} {error}', { serving: { own: `Serving now: ${label}.` }, error: servedUi.error }), tone: 'warn' }
         : { text: `Serving now: ${label}.`, tone: 'muted' };
 }
 
@@ -648,11 +650,12 @@ export async function resetAllData({ onAccepted } = {}) {
         } else {
             await openConfirmDialog({
                 title: res.ok ? 'Reset could not be confirmed' : 'Reset did not start',
-                body: data.error || 'Check the result in Settings → Host computer → About before trying again.',
+                body: data.error ? '{error}' : 'Check the result in Settings → Host computer → About before trying again.',
+                bodyParams: data.error ? { error: data.error } : null,  // the server's own words, never a label
                 alert: true,
             });
         }
     } catch (e) {
-        showToast('Reset was not confirmed. Check the app before trying again. ' + e.message, 'error');
+        showToast(fmt('Reset was not confirmed. Check the app before trying again. {error}', { error: e.message }), 'error');
     }
 }

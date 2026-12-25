@@ -6,7 +6,7 @@
 import { extensionRoutePath, extensionRoutePrefix, fetchJson, jsonPost, readStateJson, withinRequestLifetime } from './api_client.js';
 import { AGENT_COMPUTERS_KEY, LOCAL, isLocal } from './computers.js';
 import { apiRouteParts, routeEngine } from './harness_presentation.js';
-import { tr } from './i18n.js';
+import { isEnglish, tr } from './i18n.js';
 import { errorWords } from './ui_primitives.js';
 import { peerPlaceFacts } from './peer_links_api.js';
 
@@ -316,10 +316,11 @@ export async function readConsciousness(init = {}) {
 export const SWITCH_PREVIEW_LIFETIME_MS = 15_000;
 
 /** What turning the switch `to` ('on' | 'off') would change, read at the press (`GET /api/consciousness?switch=`):
- *  `{lines, places: [{id, label, state, people, atLeast}]}` in the host's words; a failed, stalled or unreadable answer
- *  throws, so the switch asks without it (never as «no place»). */
+ *  `{lines, places: [{id, label, state, people, atLeast}]}` in the host's words, which name places and so are said by the
+ *  host in the interface's own language (`localized`); a failed, stalled or unreadable answer throws, so the switch asks
+ *  without it (never as «no place»). */
 export async function readSwitchPreview(to, { lifetimeMs = SWITCH_PREVIEW_LIFETIME_MS, ...init } = {}) {
-    const data = await withinRequestLifetime((transport) => fetchJson(`/api/consciousness?switch=${encodeURIComponent(to)}`,
+    const data = await withinRequestLifetime((transport) => fetchJson(`/api/consciousness?switch=${encodeURIComponent(to)}${isEnglish() ? '' : '&localized=1'}`,
         { cache: 'no-store', ...init, signal: transport }), { signal: init.signal, lifetimeMs });
     if (!object(data) || !Array.isArray(data.lines) || !(data.places === null || Array.isArray(data.places))) {
         throw new Error('The switch preview could not be read.');

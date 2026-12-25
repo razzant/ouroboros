@@ -10,6 +10,7 @@ import { ENGINE_CONNECTIONS_KEY, engineDetails, computerHeads, engineConnectionR
     mountEnginePage, parseEnginePath, readComputerFacts, removedOwedLine } from './settings_engine_connections.js';
 import { DAEMON_STATES_STOPPED, claudexorStatus } from './claudexor_status_store.js';
 import { daemonAnswered } from './harness_accounts.js';
+import { fmt } from './i18n.js';
 import { commitSetting, doorSign, outcomeLine } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
 import { HAND_WRITTEN } from './settings_rows.js';
@@ -169,7 +170,7 @@ export function createComputersList(card, { api = apiClient, reread = () => {} }
         },
         say(note, added = '', warning = '') {
             reveal = added;
-            setResult(find('[data-engine-result]'), warning ? { text: `${note} ${warning}`, tone: 'warn' } : { text: note, tone: 'ok' });
+            setResult(find('[data-engine-result]'), warning ? { text: fmt('{note} {warning}', { note, warning }), tone: 'warn' } : { text: note, tone: 'ok' });
         },
         dispose() { gone = true; card.removeEventListener('click', onClick); },
     };

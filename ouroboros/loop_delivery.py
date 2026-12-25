@@ -15,7 +15,7 @@ in a returned request counts as seen."""
 from __future__ import annotations
 
 from ouroboros.loop_completion_schema import completion_schema as completion_schema, selected_completion_text as selected_completion_text
-from ouroboros.loop_completion_schema import record_stopped_completion
+from ouroboros.loop_completion_schema import owe_revision, record_stopped_completion, tell_held
 
 import hashlib
 import json
@@ -350,7 +350,8 @@ def _publish_delivery_candidate(
         "degraded": candidate.degraded,
         "degraded_reason": candidate.degraded_reason,
         "owner_source_sha256": candidate.owner_source_sha256,
-        "owner_source_current": not (candidate.overtaken or delivery_seal._owner_generation_changed(tools._ctx)),
+        "owner_source_current": not delivery_seal.words_overtook(tools._ctx, candidate),
+        "overtaken": candidate.overtaken,
         "subject_sha256": subject,
         **({} if subject else {"evidence_status": "unavailable"}),
     }
@@ -454,17 +455,28 @@ def _live_delivery_candidate(ctx: _RoundLimitContext) -> Optional[DeliveryCandid
     return candidate if isinstance(candidate, DeliveryCandidate) else None
 
 
-def with_kept_answer(ctx: _RoundLimitContext, line: str) -> str:
-    """The host's line of an ending whose call gives nothing, over the complete answer kept so far, quoted. An answer that
-    newer words or work overtook is neither lost nor passed off as an answer to them: the words stay unanswered (a host
-    text never answers: ``unanswered_owner_mail``) and its ``FINAL ANSWER:`` line is no program's result. A silent answer
-    stays unspoken; a current one goes by itself. Asked when the text is given: what lands during a last call counts."""
+def unread_by_last_call(ctx: _RoundLimitContext, llm_trace: Dict[str, Any]) -> bool:
+    """A row or files reached the transcript during the very last call: what it wrote goes out without having read them,
+    and says so. True when this marks it."""
+    gone = _live_delivery_candidate(ctx)
+    if gone is None:
+        return False
+    marked, gone.overtaken = not gone.overtaken, True
+    _publish_delivery_candidate(ctx.tools, gone, llm_trace)
+    return marked
+
+
+def quoted_kept_answer(ctx: _RoundLimitContext) -> str:
+    """The complete answer kept so far, quoted, for under the host's line of an ending that has no newer one; empty with
+    nothing kept, or a silent answer. One that newer words or work overtook is neither lost nor passed off as an answer to
+    them: the words stay unanswered (a host text never answers: ``unanswered_owner_mail``), and its ``FINAL ANSWER:`` line
+    is no program's result, whatever line break stands before it."""
     kept = _live_delivery_candidate(ctx)
-    if kept is None or kept.quiet or kept.full_text == line:  # a provider's ending already speaks its words
-        return line
-    unread = kept.overtaken or delivery_seal._owner_generation_changed(getattr(getattr(ctx, "tools", None), "_ctx", None))
-    since = "the newest words arrived" if unread else "the latest work was done"
-    return f"{line}\n\nThe last complete answer, written before {since}:\n\n> " + kept.full_text.replace("\n", "\n> ")
+    if kept is None or kept.quiet:
+        return ""
+    unread = delivery_seal.words_overtook(getattr(getattr(ctx, "tools", None), "_ctx", None), kept)
+    since = "the newest words arrived" if unread else "the work last changed"
+    return f"\n\nThe last complete answer, written before {since}:\n\n> " + "> ".join(kept.full_text.splitlines(keepends=True))
 
 
 def _current_delivery_candidate(
@@ -1299,16 +1311,10 @@ def _no_tool_final_answer(
                     admission_agent._accepting_owner_messages = True
                     follow_loop_admission(tools._ctx, True)
 
-    def mark_owner_revision(sealed: bool = False) -> None:  # the retained answer needs a revision round
-        if isinstance(candidate, DeliveryCandidate):
-            candidate.finalization_control = "owner_revision_required"
-            tools._ctx._delivery_control_required = bool(candidate.control_episode_seen or sealed)
-            if candidate.control_episode_seen or sealed:
-                _loop()._arm_delivery_control(tools, limit_ctx, llm_trace, control="owner_revision_required")
-
-    admitted = admission_lock is not None and admission_agent is not None
+    admitted, mail_gap = admission_lock is not None and admission_agent is not None, ""
 
     def owner_input():  # close admission, drain once: False lets the answer go on, anything else is this exit's return
+        nonlocal mail_gap
         before_directives = len(getattr(tools._ctx, "_owner_directives", []) or [])
         sealed = bool(getattr(tools._ctx, "_task_acceptance_sealed_fence_token", None))
         provisional_assistant = {"role": "assistant", "content": content} if content else None
@@ -1322,10 +1328,12 @@ def _no_tool_final_answer(
                     follow_loop_admission(tools._ctx, False)  # a remote Host's view closes before the drain reads
                 post_controls = _loop()._drain_incoming_messages(
                     messages, incoming_messages, limit_ctx.drive_root, limit_ctx.task_id,
-                    limit_ctx.event_queue, owner_msg_seen, owner_ctx=tools._ctx, defer_content_ack=True,
+                    limit_ctx.event_queue, owner_msg_seen, owner_ctx=tools._ctx, defer_content_ack=True, closing=True,
                 )
         if provisional_assistant is not None and messages[-1] is provisional_assistant:
             messages.pop()
+        mail_gap = ("⚠️ This work's mailbox could not be read when this answer left: newer words may be waiting in it."
+                    if post_controls.get("mailbox_read_failed") else "")
         from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN, presence_stop_now
         pressed = (str(post_controls.get("finalize_now") or "").splitlines() or [""])[0].strip()
         if pressed == REASON_OWNER_STOPPED_DIRECT_TURN or presence_stop_now(tools._ctx):
@@ -1341,7 +1349,7 @@ def _no_tool_final_answer(
             solving_again(release_seal=sealed)
             if sealed:
                 emit_progress("An owner follow-up reopened the sealed task; Main decides about the retained answer.")
-            mark_owner_revision(sealed)
+            owe_revision(tools, limit_ctx, llm_trace, sealed=sealed, last_call=bool(pressed))
             held("owner_followup", "" if grown else "owner_carried")
             if not pressed:
                 return None
@@ -1374,9 +1382,9 @@ def _no_tool_final_answer(
             incomplete = not evidence_fingerprint or evidence_fingerprint.startswith(_PARTIAL_EVIDENCE_PREFIX)
             if candidate.full_text:
                 messages.append({"role": "assistant", "content": candidate.full_text})
-            llm_trace["reasoning_notes"].append(
-                "Delivery evidence cannot be fully verified; restate the complete answer with the gap."
-                if incomplete else "Delivery evidence changed after the answer was retained; a complete replacement answer is required.")
+            tell_held(tools, messages, *(
+                ("some of this work's evidence could no longer be read", " Choose it again, or restate it with the gap.")
+                if incomplete else ("this work's evidence changed", " Choose it again only if it still holds.")))
             from ouroboros.delivery_facts import evidence_notice_control
             _loop()._arm_delivery_control(tools, limit_ctx, llm_trace,
                                           control=evidence_notice_control(evidence_revision, evidence_fingerprint))
@@ -1414,7 +1422,7 @@ def _no_tool_final_answer(
     # flag types the clause the notice states, as the forced rails do (one degraded_reason slot cannot hold it beside
     # an unsettled child); the marks go on the live candidate and on the trace its fresh pass just published.
     set_terminal_plan_review_open(limit_ctx.accumulated_usage, plan_suffix)
-    set_terminal_host_notice(limit_ctx.accumulated_usage, plan_suffix, orphan, gap)
+    set_terminal_host_notice(limit_ctx.accumulated_usage, plan_suffix, orphan, gap, mail_gap)
     if isinstance(candidate, DeliveryCandidate) and (not candidate.degraded or candidate.degraded_reason in _SUFFIX_MARKS):
         mark = ("host_child_status_suffix" if orphan else  # other owners' degradation marks are preserved
                 "plan_review_advisory" if plan_suffix and not _plan_review_only_awaited(llm_trace) else "")
@@ -1443,7 +1451,7 @@ def finish_completed_stop(tools: ToolRegistry, ctx: Any, emit_progress: Any,
     if request.get("action") != "stop":
         return None
     controls = _loop()._drain_incoming_messages(ctx.messages, ctx.incoming_messages, ctx.drive_root,
-        ctx.task_id, ctx.event_queue, ctx.owner_msg_seen, owner_ctx=tools._ctx, defer_content_ack=True)
+        ctx.task_id, ctx.event_queue, ctx.owner_msg_seen, owner_ctx=tools._ctx, defer_content_ack=True, closing=True)
     from ouroboros.deadline_utils import dispatch_window_remaining_sec
     from ouroboros.loop_completion_schema import hold_selection_for_context
     reason = str(controls.get("finalize_now") or "").splitlines()

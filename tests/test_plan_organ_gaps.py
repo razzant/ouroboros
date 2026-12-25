@@ -189,6 +189,14 @@ def test_a_session_that_resolved_its_model_is_observed_as_that_model_and_a_wordl
     assert "s1 (requested m/a): failed[run_failed] — delegated review session" in text
 
 
+def test_a_participant_the_work_wrote_to_meanwhile_is_named_beside_its_answer(harness):
+    wrote = {"raw_text": CLEAN, "usage": {"cost": 0.0, "capability_delta": [{"kind": "capability_delta", "author_wrote_to_it": 1}]}}
+    harness.install({"s1": CLEAN, "s2": wrote, "s3": CLEAN})
+    text, _ = _write(harness.make_ctx(), ask="council")
+    assert text.count("; the work under review wrote to it meanwhile") == 1
+    assert "s2 (model not reported; requested m/b): answered; the work under review wrote to it meanwhile" in text
+
+
 # ---------------------------------------------------------------- (E) the «runs as» row of a settled seat
 
 def test_a_seat_that_settles_after_the_barrier_gets_its_runs_as_row(harness):

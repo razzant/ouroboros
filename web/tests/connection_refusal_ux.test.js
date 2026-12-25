@@ -5,7 +5,9 @@ import { keyHeadChip, keyRefusalBannerHtml } from '../modules/connection_server_
 import { routePreferencesPresentation } from '../modules/costs.js';
 import { connectionSettingsPath, createModelWaitController } from '../modules/model_wait.js';
 import { connectionRowFacts, keyHeads } from '../modules/settings_connections.js';
+import { escapeHtmlAttr } from '../modules/utils.js';
 import { domDouble } from './dom_double.js';
+import { overlaid } from './helpers/overlay_page.js';
 
 test('keyHeads surfaces active refusal_episode on both owner and fixed org-managed keys without breaking door anatomy', () => {
     const refusal = {
@@ -160,4 +162,25 @@ test('connectionSettingsPath and failed task card render deep-linking Open Accou
     } finally {
         ctrl.destroy();
     }
+});
+
+test('an address, a provider\'s words and a key\'s route are never asked of the translator; the facts beside them are', () => {
+    const refused = { status_code: 402, words: 'Quill has no credit', failing_since: '2026-12-09T10:00:00Z', count: 2,
+        model: 'openrouter@quill::vendor/quill-1', upstream: [['Quill Cloud', 400]] };
+    const address = 'https://quill.private.test/v1';
+    const settings = { OPENAI_BASE_URL: address, OPENAI_API_KEY: 'sk-***', _meta: { connections: [{ id: 'openai-compatible', kind: 'openai-compatible',
+        name: '', builtin: true, enabled: true, configured: true, source: 'settings' }] } };
+    const { page, asked } = overlaid(() => [
+        ...[{ usedBy: ['Main'], legacyAddress: address, refusalEpisode: refused }, { usedBy: ['Light'], refusalEpisode: { ...refused, words: 'Settings' } }, {}]
+            .map((facts) => connectionRowFacts({ configured: true, ...facts }).meta),
+        keyHeads(settings).keys[0].meta,
+    ].map((line) => `<p>${escapeHtmlAttr(line)}</p>`).join('') + keyRefusalBannerHtml(refused));
+    const [first, second] = page.querySelectorAll('p').map((line) => line.textContent);
+    assert.equal(first, `Quill has no credit · Legacy OpenAI Base URL ${address} with the OpenAI API key · change the address in Settings → Accounts and keys · used by Main`);
+    assert.equal(second, 'Settings · Enabled · used by Light', 'a provider may answer with a word the page knows');
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    for (const key of ['Legacy OpenAI Base URL {address} with the OpenAI API key · change the address in Settings → Accounts and keys', 'used by Main', 'used by Light',
+        'Enabled', 'Legacy address {address}', 'Route: {model}', 'Upstream attempts: {attempts}', 'Refusals in this episode: {n}',
+        'Last requests refused (HTTP {n}). {words}. Clears automatically on the next accepted request or key update.']) assert.ok(asked.includes(key), `${key} is asked for`);
+    assert.ok(asked.some((key) => key.endsWith('not used by any role')), 'a line with nobody\'s words is asked for as before');
 });

@@ -452,7 +452,7 @@ def test_size_ratchet_manifest_matches_live_tree():
 def test_size_ratchet_transition_against_explicit_base():
     """Official CI enforces the pairwise base-vs-tip shrink-only transition.
 
-    CI exports ``OURO_SIZE_RATCHET_BASE_REF`` (PR base SHA / push
+    CI exports ``OURO_SIZE_RATCHET_BASE_REF`` (a push's
     ``event.before``); without it the check degrades to the tip's parent
     manifest — the merge-aware local semantics. An all-zeros base (new-branch /
     tag push) degrades the same way (never a skip), while the manifest matching

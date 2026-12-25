@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import pathlib
-import re
 import threading
 import uuid
 from dataclasses import dataclass
@@ -26,6 +25,7 @@ log = logging.getLogger(__name__)
 # The address of the ONE from-scratch git tree a work's cooperative helpers share, on the work's first record.
 COOPERATIVE_WORKSPACE = "cooperative_workspace"
 _MINT_LOCK = threading.Lock()  # helpers of one response are scheduled at once: the first mints, the others find its tree
+_ASK_AGAIN = "ask again, and pass write_root explicitly only if it stays so"  # another folder would split the work
 
 
 @dataclass(frozen=True)
@@ -713,7 +713,7 @@ def ensure_cooperative_shared_root(ctx: Any, root_task_id: str, admit: Any = Non
         data_dir = canonical_data_root(ctx)
         work_id, shared, why_not = _kept_shared_tree(data_dir, str(root_task_id or "").strip() or task_id)
     except Exception as exc:
-        return _coop_error(f"could not read this work's shared folder address ({type(exc).__name__}: {exc})")
+        return _coop_error(f"could not read this work's shared folder address ({type(exc).__name__}: {exc})", _ASK_AGAIN)
     if why_not:
         return _coop_error(why_not)
     if not shared:
@@ -732,7 +732,7 @@ def ensure_cooperative_shared_root(ctx: Any, root_task_id: str, admit: Any = Non
             kept = _keep_shared_tree(data_dir, work_id, shared)
         except Exception as exc:  # written or not is unknown: the next wave reads the record, this one gets no tree
             return _coop_error(f"could not keep the address of the new shared folder {shared} "
-                               f"({type(exc).__name__}: {exc})")
+                               f"({type(exc).__name__}: {exc})", _ASK_AGAIN)
         if kept == shared:
             return shared
         remove_genesis_project(shared, data_dir=data_dir)  # ours and unused: another helper of this work was first
@@ -740,22 +740,17 @@ def ensure_cooperative_shared_root(ctx: Any, root_task_id: str, admit: Any = Non
     return (admit(shared) if admit else "") or shared
 
 
-def _coop_error(why: str) -> str:
-    return f"⚠️ COOP_WORKSPACE_ERROR: {why}; pass write_root explicitly or schedule read-only children."
+def _coop_error(why: str, way_on: str = "pass write_root explicitly or schedule read-only children") -> str:
+    return f"⚠️ COOP_WORKSPACE_ERROR: {why}; {way_on}."
 
 
 def _kept_shared_tree(data_dir: Any, root_id: str) -> tuple[str, str, str]:
     """``(work id, its shared tree, why it cannot be used)``: no tree and no reason before one is minted.
 
     A Continue is a new root of the same work and names the first one (``continuation.work_id``). A missing tree is
-    named and never replaced: an empty folder in its place would look like the work's own. Work that shared a tree
-    before its address was kept has it only in the grants of its helpers, under whichever episode scheduled them: one
-    such tree is adopted, several are named. While an episode cannot be read, one is used but not kept (that episode may
-    name another), and none is no answer."""
+    named and never replaced: an empty folder in its place would look like the work's own."""
     from ouroboros.genesis_project import genesis_head
-    from ouroboros.project_facts import project_folder_basename
-    from ouroboros.task_store import read_document, select_lineage
-    from supervisor.continuation_admission import continuation_ancestry
+    from ouroboros.task_store import read_document
 
     record = read_document(data_dir, root_id) or {}
     metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
@@ -766,26 +761,9 @@ def _kept_shared_tree(data_dir: Any, root_id: str) -> tuple[str, str, str]:
     if not record:
         raise LookupError(f"no stored record of work {work_id!r}")
     shared = str(record.get(COOPERATIVE_WORKSPACE) or "")
-    if not shared:
-        granted, episodes = {}, continuation_ancestry(data_dir, root_id)
-        for episode in dict.fromkeys((work_id, *reversed(episodes))):
-            minted = re.compile(re.escape(project_folder_basename(f"coop_{episode[:12]}")) + r"(_\d+)?")
-            for child in select_lineage(data_dir, episode, episode):
-                grant = child.get("task_constraint") or {}
-                root = pathlib.Path(str(grant.get("write_root") or ""))
-                if grant.get("surface") == "external_workspace" and minted.fullmatch(root.name):
-                    granted[str(root)] = True
-        if len(granted) > 1:
-            return work_id, "", "earlier helpers of this work built in more than one shared folder: " + ", ".join(granted)
-        if not granted:
-            if work_id not in episodes:  # the walk back ended before the first one
-                raise LookupError(f"not every earlier episode of work {work_id!r} could be read")
-            return work_id, "", ""
-        shared = _keep_shared_tree(data_dir, work_id, *granted) if work_id in episodes else next(iter(granted))
-    if not genesis_head(shared):
-        return work_id, "", (f"this work's shared folder {shared} is missing or is no longer a Git repository, "
-                             "and nothing was created in its place")
-    return work_id, shared, ""
+    gone = "" if not shared or genesis_head(shared) else (
+        f"this work's shared folder {shared} is missing or Git finds no commit in it, and nothing was created in its place")
+    return work_id, shared, gone
 
 
 def _keep_shared_tree(data_dir: Any, work_id: str, path: str) -> str:

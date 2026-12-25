@@ -7,6 +7,34 @@ from urllib.parse import urlsplit
 
 
 PREFIX = "tokenizer-v1:"
+# Claude Code sends a conversation as JSON Lines through its CLI, which its model's class alone does not price: long Main
+# requests came to 17 to 20% over that class's estimate by the provider's own count (live, 24 Dec 2026; rounded up). Scope:
+# the engine's ``claude`` source, whatever its model. It sizes only a route without a count of its own: the first count of
+# a reply replaces it. Stale, a first start is smaller than it could be, or is refused once and goes again smaller. Recheck
+# when that CLI's input format changes.
+CLAUDE_CODE_OVER_CLASS = 1.2
+
+
+def cold_density(model) -> float:
+    """Tokens per four characters of a request whose route has no comparable count: empirical tokenizer classes (audit
+    D8) and what a transport adds to them, never a per-model window table."""
+    from ouroboros.provider_models import parse_model_route
+    from ouroboros.response_limits import claude_code_route
+
+    native = parse_model_route(str(model).lower(), use_local=False).model
+    return (4 / 2.7 if "claude" in native else 1.0) * (CLAUDE_CODE_OVER_CLASS if claude_code_route(model, False) else 1.0)
+
+
+def sendable_estimate(raw: int, tokens, model) -> int:
+    """The estimated size a start's density is looked up at: its uncut request's, but no more than what ``tokens`` (the
+    usable window or the preparation limit; none known bounds nothing) hold of this route's, read at its cold density: a
+    witness is kept in the estimator's units, and the window's own tokens would pass every start this route can send."""
+    from ouroboros.response_limits import claude_code_route
+
+    if not tokens:
+        return max(1, raw)
+    bound = max(1, int(tokens / cold_density(model))) if claude_code_route(model, False) else tokens
+    return min(max(1, raw), bound)
 
 
 def _key(kind, *facts):
@@ -89,6 +117,35 @@ def realtime_scope(route, native_model):
 def section_scope(price):
     """An exact section-price witness may survive where no scalar tokenizer key is known."""
     return _key("section", calibration) if (calibration := (price or {}).get("calibration")) else ""
+
+
+def engine_reply_facts(result: dict, target: dict, engine_ref) -> dict:
+    """What one usable engine reply may teach of its tokenizer: whether its receipt names the route its send asked for,
+    and for Claude Code the input of its first provider response (None: not stated).
+
+    That source answers an alias or a context selector (``opus``, ``claude-opus-5-6[1m]``) under the model's full name, so
+    where the two differ its engine's own explicit ``modelMismatch: null`` confirms the model, and what the reply teaches
+    stays under the selector that was asked. Its usage is the total of a launch that can hold several provider requests,
+    so only ``firstInputTokens`` counts the bytes sent, where the same result states it of the model that answered (either
+    of the two names may keep its ``[1m]``); a reply without it teaches no density. Billing and ordinary statistics read
+    that total as before."""
+    from ouroboros.claudexor_model_recovery import stated_limits
+    from ouroboros.claudexor_model_source import SOURCE_ID
+
+    route, asked, engine = result["route"], (target.get("source"), target.get("resolved_model")), target.get("_density_engine")
+    launch = target.get("source") == SOURCE_ID
+    # A route receipt from a newly pointed engine still belongs to that send, not its old fit's key.
+    same_engine = not target.get("connection") or (bool(engine) and engine == remote_engine_scope(engine_ref))
+    confirmed = (route.get("source"), route.get("model")) == asked or (
+        launch and route.get("source") == SOURCE_ID and bool(route.get("model"))
+        and "modelMismatch" in result and result["modelMismatch"] is None)
+    facts = {"_density_route_confirmed": same_engine and confirmed}
+    if launch:
+        limits = stated_limits(result) or {}
+        answered = str(route.get("model") or "").removesuffix("[1m]")
+        matches = answered and answered == str(limits.get("model") or "").removesuffix("[1m]")
+        facts["_density_input_tokens"] = limits.get("firstInputTokens") if same_engine and confirmed and matches else None
+    return facts
 
 
 def settled_scope(request, usage) -> str | None:

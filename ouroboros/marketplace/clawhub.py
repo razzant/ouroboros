@@ -63,13 +63,16 @@ class ClawHubNotFoundError(ClawHubClientError):
 
 
 class ClawHubAuthorNeeded(ClawHubClientError):
-    """A bare name several authors publish; ``choices`` are their skills as ``<author>/<name>``."""
+    """A bare name several authors publish; ``choices`` are their skills as ``<author>/<name>``, or as catalog ids where
+    the asker names skills by those (``under``)."""
 
     def __init__(self, choices: List[str]) -> None:
         self.choices = list(choices)
-        authors = [choice.partition("/")[0] for choice in choices]
-        super().__init__(f"{skill_name(choices[0])!r} has several authors on ClawHub: {', '.join(authors)}. Say whose: "
-                         f"{choices[0]}, or author {authors[0]} to update an installed copy.")
+        super().__init__(f"{skill_name(choices[0])!r} has several authors on ClawHub: {', '.join(choices)}. Name one of them; "
+                         "an update takes it as the author (--author in the terminal).")
+
+    def under(self, source_id: str) -> "ClawHubAuthorNeeded":
+        return ClawHubAuthorNeeded([f"{source_id}/{choice}" for choice in self.choices]) if source_id else self
 
 
 def skill_name(slug: str) -> str:

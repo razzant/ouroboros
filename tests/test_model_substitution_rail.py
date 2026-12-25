@@ -131,9 +131,9 @@ def test_second_request_drops_the_substituting_account_preference(setup):
     client.chat(history, MODEL, None, "high")
     first, second = (payload for payload, _ in gateway.uploads)
     # The first request prefers the account the conversation ran on; the redo
-    # names none, so the engine alone decides where it lands.
+    # names none, so the engine alone decides where it lands. Nothing else changes.
     assert first["account"] == {"mode": "auto", "preferredProfileId": "account-a"}
-    assert second["account"] == {"mode": "auto"}
+    assert second == {**first, "account": {"mode": "auto"}}
 
 
 def test_exhausted_redos_refuse_instead_of_returning_the_other_model(setup, monkeypatch):
@@ -153,6 +153,15 @@ def test_exhausted_redos_refuse_instead_of_returning_the_other_model(setup, monk
     assert [row["disposition"] for row in events(root, "model_served_mismatch")] == ["redo", "redos_exhausted"]
 
 
+def test_an_account_that_answers_so_twice_ends_the_redos(setup):
+    """With one account every redo lands on it again, and each is a whole answer of the subscription for nothing."""
+    root, gateway, client = setup
+    gateway.results, gateway.dispatch = [substituted(), substituted(), result()], ["response_received"] * 3
+    with pytest.raises(transport.ClaudexorModelError) as raised:
+        call(client)
+    assert raised.value.problem["context"]["reason"] == "redos_exhausted" and len(gateway.creates) == 2
+
+
 def test_no_redo_is_spent_on_a_pinned_account(setup, monkeypatch):
     root, gateway, client = setup
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
@@ -165,13 +174,30 @@ def test_no_redo_is_spent_on_a_pinned_account(setup, monkeypatch):
 
 
 def test_no_redo_changes_the_bytes_of_an_admitted_candidate(setup):
+    """A forced last answer may leave only as it was admitted: its own check refuses the redo."""
     root, gateway, client = setup
-    gateway.results = [substituted()]
-    with ua.bind_physical_attempt_context(None, lambda request: True):
+    gateway.results, gateway.dispatch = [substituted(), result()], ["response_received"] * 2
+    judged = []
+
+    def only_as_admitted(request):
+        judged.append(request.candidate_raw_sha256)
+        return len(judged) == 1
+
+    with ua.bind_physical_attempt_context(None, only_as_admitted):
         with pytest.raises(transport.ClaudexorModelError) as raised:
             call(client)
-    assert raised.value.problem["context"]["reason"] == "admitted_candidate"
-    assert len(gateway.creates) == 1
+    assert raised.value.code == "model_substituted" and raised.value.problem["context"] == {
+        "requested_model": "exact-model", "observed_model": "cheaper-model", "reason": "admitted_candidate", "redos": 0}
+    assert len(judged) == 2 and len(gateway.creates) == 1
+
+
+def test_a_round_that_checks_its_sends_asks_again_too(setup):
+    """Every ordinary round binds a check of size, and that was taken for a ban on the redo."""
+    root, gateway, client = setup
+    gateway.results, gateway.dispatch = [substituted(), result()], ["response_received"] * 2
+    with ua.bind_physical_attempt_context(None, lambda request: True):
+        message, _usage = call(client)
+    assert message["content"] == "Ответ 🐍" and len(gateway.creates) == 2
 
 
 def test_a_redo_never_spends_a_send_its_caller_still_needs(setup):
@@ -243,7 +269,7 @@ def test_every_redo_of_one_call_carries_no_account_preference(setup, monkeypatch
                                 "payload": [{"type": "reasoning"}]}},
         {"role": "user", "content": "second"},
     ]
-    gateway.results = [substituted(), substituted(), result(route=OTHER_ACCOUNT)]
+    gateway.results = [substituted(), substituted({**ROUTE, "credentialProfileId": "account-c"}), result(route=OTHER_ACCOUNT)]
     gateway.dispatch = ["response_received"] * 3
     client.chat(history, MODEL, None, "high")
     accounts = [payload["account"] for payload, _ in gateway.uploads]

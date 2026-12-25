@@ -1615,12 +1615,12 @@ def test_files_api_write_blocks_settings_json(isolated_settings, monkeypatch):
         "api_files_write",
         "api_files_delete",
         "api_files_transfer",
-        "api_files_upload",
+        "_upload",  # what api_files_upload does once the form is read
     ):
-        endpoint_idx = source.find(f"async def {endpoint}(")
+        endpoint_idx = source.find(f"\ndef {endpoint}(")
         assert endpoint_idx != -1, f"Endpoint {endpoint} not found"
-        # Find the next async def boundary so we scope the guard search.
-        next_idx = source.find("\nasync def ", endpoint_idx + 1)
+        # Find the next function so we scope the guard search.
+        next_idx = source.find("\ndef ", endpoint_idx + 1)
         body = source[endpoint_idx:next_idx if next_idx != -1 else len(source)]
         assert "_is_owner_only_file" in body or "_contains_owner_only_file" in body, (
             f"Endpoint {endpoint} must call ``_is_owner_only_file`` "

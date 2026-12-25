@@ -33,7 +33,6 @@ from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN
 from tests._native_model_testing import CLAUDE, ROUTE, _ends_unoffered, result
 from tests._native_model_testing import claude as claude  # noqa: F401 - fixture
 from tests._native_model_testing import setup as gateway_fixture
-from tests._native_model_testing import setup as setup  # noqa: F401 - dependency of claude
 from tests.test_transport_death_retry import _events, _ledger
 from tests._usage_store_testing import dispatched_attempts
 from tests._shared import saved_settings

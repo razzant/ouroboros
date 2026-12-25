@@ -71,8 +71,7 @@ def test_an_answer_whose_evidence_changed_while_its_diagram_was_repaired_is_rest
     restated = "The answer, restated on the new evidence."
     text, _usage, trace = turn.run([{"content": _REJECTED}, finish(answer=restated)])
     assert (text, world.calls, len(turn.calls)) == (restated, [[0]], 2)
-    assert any(note.startswith("Delivery evidence changed after the answer was retained")
-               for note in trace["reasoning_notes"])
+    assert "this work's evidence changed after this answer was prepared" in json.dumps(turn.calls[1], ensure_ascii=False)
     assert f"retained as {sha(_FIXED)}" in json.dumps(turn.calls[1], ensure_ascii=False)  # kept, as repaired
 
 

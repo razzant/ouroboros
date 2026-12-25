@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { accountResourcesMarkup, confirmAccountReset, resourceAmount, resourceFacetNote,
+import { accountResourcesMarkup, capabilityMarkup, confirmAccountReset, resourceAmount, resourceFacetNote,
     resourceReadGap, resetOutcome, resourceSummary } from '../modules/account_resources.js';
 import { createClaudexorStatusStore, mergeAccountResources } from '../modules/claudexor_status_store.js';
 import { accountRowFacts, quotaSummary } from '../modules/harness_accounts.js';
 import { sessionRouteVerdict } from '../modules/subagent_status_primitives.js';
+import { overlaid } from './helpers/overlay_page.js';
 
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/account_resources.json', import.meta.url)));
 const target = fixture.receipt.request.target;
@@ -53,7 +54,7 @@ test('a usage check\'s sign-in rejection asked before Google\'s refusal is dated
         subject: { harness: 'agy', credential_route: 'vendor_native', subject_id: 'abroad' },
         detail: 'authentication required. Run agy to log in', observed_at: new Date(at).toISOString() }] });
     const earlier = accountResourcesMarkup(abroad, revoked(asked - 1000));
-    assert.match(earlier, /Usage check started 4m ago, before Google&#39;s refusal: authentication required\. Run agy to log in/);
+    assert.match(earlier, /Usage check started 4m ago, before Google&#39;s refusal: <span data-i18n-authored>authentication required\. Run agy to log in</);
     assert.match(earlier, /Usage not reported/);
     const later = accountResourcesMarkup(abroad, revoked(asked + 1000));
     assert.ok(later.includes('>authentication required. Run agy to log in<') && !later.includes('before Google'), later);
@@ -798,7 +799,6 @@ test('a full refresh preceding a queued reset cannot freshen its failed readback
 });
 
 test('a temporary model mark is one escaped line per model, only beside a successful account read', async () => {
-    const { capabilityMarkup } = await import('../modules/account_resources.js');
     const { capabilityMarksReadFailedAt } = await import('../modules/claudexor_status_store.js');
     const now = Date.now();
     const mark = (model, state, expiresIn) => ({ harness_id: row.harness, profile_id: row.profile_id,
@@ -819,6 +819,31 @@ test('a temporary model mark is one escaped line per model, only beside a succes
     assert.equal(capabilityMarksReadFailedAt(failed), '2026-10-21T02:00:00Z');
     assert.equal(capabilityMarkup(row, failed), '');
     assert.equal(capabilityMarksReadFailedAt({ ...failed, reads: { ...failed.reads, accounts: 'failed' } }), '');
+});
+
+test('what the engine or a provider says of an account is never a word to translate; the labels beside it are', () => {
+    const said = (words) => `Quill ${words} quill@private.test`;
+    const payload = { ...snapshot(), quota_absences: [{ subject: { harness: row.harness, credential_route: 'vendor_native',
+        subject_id: row.profile_id }, reason: 'refresh_failed', detail: 'Settings' }],
+    profiles: { routing_evidence: { capabilities: [{ harness_id: row.harness, profile_id: row.profile_id, requested_model: 'quill-model',
+        provider_reason: said('refused'), observed_at: new Date(Date.now() - 25 * 60_000).toISOString() }] } } };
+    payload.quota[0].constraints[0].applies_to_models = ['quill-model'];
+    const [resource] = payload.resources;
+    resource.spending.value[0].reason = said('spent');
+    resource.balances.last_error = said('balance');
+    const [offer] = resource.resets.value;
+    Object.assign(offer, { reason: said('offer'), weekly_limit_applies: true });
+    const action = { error: said('no answer'), activity: 'refresh', receipt: { detail: said('receipt'), readback: { detail: said('readback') } } };
+    const { page, asked } = overlaid(() => accountResourcesMarkup({ ...row, identity: { plan: 'quill_plan' } }, payload, { action })
+        + capabilityMarkup(row, payload));
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    const notes = page.querySelectorAll('.resource-age').map((node) => node.textContent);
+    assert.ok(notes.includes('Settings') && !notes.includes('Настройки'), 'the engine\'s own words are said as they came');
+    for (const key of ['Resources', 'Showing last-known values. Other accounts are unchanged.', 'Applies to {models}',
+        'Restores the five-hour and weekly included limits. Weekly limits still apply.',
+        'Cannot serve {model} \u00b7 temporary mark set {when}; {retry}', '{n}m ago', 'the next request may recheck it', 'Plan id']) {
+        assert.ok(asked.includes(key), `${key} is asked for`);
+    }
 });
 
 const attempt = (envelope, reused = false) => ({ ...envelope, refresh_attempt: {

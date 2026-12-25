@@ -4,7 +4,8 @@ Settings › Accounts and keys › Claude Code (off, a declined question, on and
 preview and the model requests it cuts off, Settings › Models › Main (source, account, catalogue and a typed model,
 window, what Claude Code spends and its conditions, save, reload), the chat's model sheet, then off again. A second
 test covers what the page says when it did not read: a failed sources read, an engine Ouroboros does not manage,
-unreadable settings and a choice seeded by the launch environment.
+unreadable settings and a choice seeded by the launch environment. A third follows one Restart whose engine recovers
+longer than the server waits, on the Claude Code page and beside the Main model.
 
 The engine is simulated: what it was started with decides what its sources and catalogue answer. Every other answer is
 the shared subscription fixture's. Shapes follow the gateway (gateway/models.py, gateway/settings.py,
@@ -44,6 +45,10 @@ NAMED = "Claudexor offers Claude Code models now: in Models, set the Main model�
 IN_PROGRESS = "Restarting stops active and queued model requests."
 UNCOUNTED = "Restarting stops active and queued model requests. The total is unknown."
 SWITCH_EFFECT = "applies when Ouroboros next starts Claudexor"
+OWED = "The running Claudexor was started without it. Restart Claudexor above to apply it."
+OWED_IN_MODELS = ("Claude Code is turned on. The running Claudexor was started without it. "
+                  "Restart Claudexor in Settings › Accounts and keys › Claude Code to apply it.")
+RECOVERING = "Claudexor is still recovering after its start. Its model sources are read here when it is ready."
 FOREIGN = "ownership marker names a different data plane (/elsewhere/data); this home is not ours to manage"
 
 
@@ -59,11 +64,19 @@ def claude_models():
             for account, _name, kind in ACCOUNTS if kind == "config_dir_login" for model in ("default", "sonnet")]
 
 
+def unread_sources(code: str):
+    """`gateway/models.py` answers an engine read that failed with 200, no sources and the engine's error."""
+    return {"items": [], "model_sources": [], "errors": [
+        {"provider_id": "claudexor", "source_id": "", "code": code, "error": "fixture read failure"}]}
+
+
 class Engine:
     """The fixture's engine: what it was started with decides what it offers."""
 
     def __init__(self, ui, *, given: bool = False):
         self.ui, self.given = ui, given
+        # A start can recover for longer than the server waits (claudexor_daemon.py): it answers, refusing every read.
+        self.slow_start = self.recovering = False
         self.runs, self.requests = 1, (0, 0)  # live runs of other programs; model requests (active, queued) or unread
         fixture = ui["fixture"]
         self.status, self.catalog = fixture["status"], fixture["catalog"]
@@ -77,8 +90,12 @@ class Engine:
 
     def publish(self, *, foreign: str = "", lists_claude: bool | None = None):
         lists_claude = self.given if lists_claude is None else lists_claude
+        facets = ("catalog", "accounts", "quota")
+        self.status["reads"] = dict.fromkeys(facets, "failed" if self.recovering else "ok")
+        self.status["facets"] = {facet: {"error": "daemon_recovery_only"} for facet in facets if self.recovering}
         self.status["daemon"] = {
-            "state": "running", "engine_version": "fixture", "engine_build_sha": "b" * 40,
+            "state": "running", "servingMode": "recovery_only" if self.recovering else "normal",
+            "engine_version": "fixture", "engine_build_sha": "b" * 40,
             "self_started": not foreign, "claude_model_source": None if foreign else {"given": self.given},
             "ownership_problem": foreign or None, "admission": None if self.requests is None else {
                 key: {"model": count, "non_model": 0} for key, count in zip(("active", "queued"), self.requests)}}
@@ -127,10 +144,11 @@ def arrange(ui, *, saved: bool = False, given: bool = False):
             return
         ui["posts"].append(("/api/claudexor/restart", route.request.post_data_json))
         ended, engine.runs, engine.requests = engine.runs, 0, (0, 0)  # the new engine has neither yet
-        engine.given = str(settings[KEY]).lower() == "true"
+        engine.given, engine.recovering = str(settings[KEY]).lower() == "true", engine.slow_start
         engine.publish()
         route.fulfill(json={"status": engine.status, "restart": {
-            "stop": "stopped", "serving": True, "error": None,
+            "stop": "stopped", "serving": not engine.recovering,
+            "error": "daemon_recovery_only: fixture still recovering" if engine.recovering else None,
             "runs": {"status": "known", "total": ended, "ouroboros": 0, "other": ended}}})
 
     def state(route):
@@ -141,6 +159,9 @@ def arrange(ui, *, saved: bool = False, given: bool = False):
     def claude_catalog(route):
         # gateway/models.py: a named source the engine does not list answers its whole source list and this error, with
         # the empty account catalogues of an engine that has that view.
+        if engine.recovering:
+            route.fulfill(json=unread_sources("daemon_recovery_only"))
+            return
         listed = any(source["id"] == "claude" for source in engine.catalog["model_sources"])
         if listed or "source_id=claude" not in route.request.url:
             route.fallback()
@@ -438,37 +459,40 @@ def test_claude_source_claims_nothing_it_did_not_read(role_ui, width, height):
     settings.update(OUROBOROS_MODEL=CLAUDE_MAIN, OUROBOROS_MODEL_ACCOUNTS={"main": "claude-work"})
 
     def unread(route):
-        # gateway/models.py answers an engine read that failed with 200, no sources and the engine's error.
-        route.fulfill(json={"items": [], "model_sources": [], "errors": [
-            {"provider_id": "claudexor", "source_id": "", "code": "catalog_unavailable", "error": "fixture read failure"}]})
+        route.fulfill(json=unread_sources("catalog_unavailable"))
 
     page.route("**/api/model-catalog*", unread)
     page.goto(ui["url"] + "/#settings")
     card, row, switch, line = claude_page(ui)
     expect(switch).to_be_checked()
-    expect(line).to_contain_text("Could not read which model sources Claudexor offers. Refresh to read them again.")
+    # The engine's own start fact tells the owed Restart: a list that cannot be read hides it neither here nor in Models.
+    expect(line).to_contain_text(OWED)
     fits(card)
-    shot(page, "claude-s1-sources-unread", width, card)
+    shot(page, "claude-s1-owed-while-unread", width, card)
     open_settings(page, "models/role/main")
     role = settings_page(page, "models/role/main").locator('[data-model-role="main"]')
     expect(role.locator("[data-model-role-source]")).to_have_value("subscription:claude")
     expect(role.locator("[data-model-role-model]")).to_have_value(TYPED)
     expect(role.locator("[data-model-role-account]")).to_have_value("claude-work")
     expect(role.locator("[data-model-claude-note]")).to_be_visible()  # an unread list keeps the way to its conditions
+    expect(role.locator("[data-model-claude-step]")).to_have_text(OWED_IN_MODELS)
+    fits(role)
     shot(page, "claude-s2-main-while-unread", width, role.locator("[data-model-role-model]"))
 
-    # Refresh reads the sources again although the engine did not change. The page is returned to while the read still
-    # fails, so only the button can recover the line.
+    # Started with it on, the unread list is all there is to say. Refresh reads the sources again although the engine
+    # did not change: the page is on screen while the read still fails, so only the button can recover the line.
     card, row, switch, line = claude_page(ui)
-    expect(line).to_contain_text("Could not read which model sources Claudexor offers.")
-    page.wait_for_timeout(300)  # every read the return started is answered before the failing route goes
+    engine.given = True
+    engine.publish()
+    page.locator("#btn-harness-refresh").click()
+    expect(line).to_contain_text("Could not read which model sources Claudexor offers. Refresh to read them again.")
+    page.wait_for_timeout(300)  # every read that press started is answered before the failing route goes
     page.unroute("**/api/model-catalog*", unread)
     expect(line).to_contain_text("Could not read which model sources Claudexor offers.")
     page.locator("#btn-harness-refresh").click()
-    expect(line).to_contain_text("The running Claudexor was started without it. Restart Claudexor above to apply it.")
+    expect(line).to_contain_text("Claudexor offers Claude Code, and the Main model uses it.")
 
     # Started with it on and listing none: the engine's version is where to look.
-    engine.given = True
     engine.publish(lists_claude=False)
     page.locator("#btn-harness-refresh").click()
     expect(line).to_contain_text("Claudexor was started with Claude Code on but lists no Claude Code models.")
@@ -509,6 +533,69 @@ def test_claude_source_claims_nothing_it_did_not_read(role_ui, width, height):
     # Refresh also asks for the accounts' quota again (a read by POST); nothing is saved.
     assert {path for path, _ in ui["posts"]} <= {"/api/claudexor/quota/refresh"}, ui["posts"]
     assert settings["OUROBOROS_MODEL"] == CLAUDE_MAIN and settings[KEY] is True
+
+
+@pytest.mark.parametrize("width,height", SIZES)
+def test_a_start_that_recovers_past_the_wait_is_followed_until_it_serves(role_ui, width, height):
+    """One Restart, no second press: both pages say what the engine is doing until a status read says it serves."""
+    from playwright.sync_api import expect
+
+    ui = role_ui
+    page = ui["page"]
+    page.set_viewport_size({"width": width, "height": height})
+    engine = arrange(ui, saved=True)
+    ui["settings"]["OUROBOROS_MODEL"] = "claudexor::codex=gpt-test"
+    page.goto(ui["url"] + "/#settings")
+
+    def main_role():
+        open_settings(page, "models/role/main")
+        role = settings_page(page, "models/role/main").locator('[data-model-role="main"]')
+        return role, role.locator("[data-model-claude-step]"), role.locator(
+            '[data-model-role-source] option[value="subscription:claude"]')
+
+    # On is saved and the running engine does not have it: Main's list has no such source yet, and its page says why.
+    role, step, listed = main_role()
+    expect(step).to_have_text(OWED_IN_MODELS, timeout=20_000)
+    expect(listed).to_have_count(0)
+    fits(role)
+    shot(page, "claude-r1-main-owed", width, step, themes=("light", "dark"))
+
+    # Restart answers while the new engine still recovers: that is no failed start.
+    card, _row, _switch, line = claude_page(ui)
+    expect(line).to_contain_text(OWED)
+    engine.slow_start = True
+    restart_claudexor(ui, "claude-r2-restart", width, lists="example-project",
+                      says="Restarting Claudexor ends 1 run: 0 of Ouroboros, 1 of other programs.",
+                      outcome="Claudexor restarted. 1 run ended. It is still recovering and takes no new work yet.")
+    note = page.locator("#harness-accounts-error")
+    expect(note).to_have_attribute("data-tone", "muted")
+    expect(line).to_have_text(RECOVERING)
+    expect(card.locator("xpath=..")).to_contain_text("Agents, accounts and limits await recovery")
+    fits(card)
+    shot(page, "claude-r3-recovering", width, card, themes=("light", "dark"))
+
+    # The open page's own status poll sees the recovery end. Nothing is pressed, and no API provider is asked.
+    before = len(ui["reads"])
+    engine.recovering = False
+    engine.publish()
+    expect(line).to_contain_text(NAMED, timeout=20_000)
+    expect(note).to_have_text("Claudexor restarted. 1 run ended.")
+    expect(note).to_have_attribute("data-tone", "ok")
+    asked = [url.partition("?")[2] for url in ui["reads"][before:] if "/api/model-catalog" in url]
+    assert asked and all(query.startswith(("view=sources", "source_id=")) for query in asked), asked
+    shot(page, "claude-r4-ready", width, card, themes=("light", "dark"))
+
+    # Main's page follows a start the same way, and the source joins its list.
+    engine.recovering = True
+    engine.publish()
+    role, step, listed = main_role()
+    expect(step).to_have_text(f"Claude Code is turned on. {RECOVERING}", timeout=20_000)
+    shot(page, "claude-r5-main-recovering", width, step, themes=("light", "dark"))
+    engine.recovering = False
+    engine.publish()
+    expect(step).to_be_hidden(timeout=20_000)
+    expect(listed).to_have_count(1)
+    assert [path for path, _ in ui["posts"]].count("/api/claudexor/restart") == 1
 
 
 def test_saved_off_is_not_a_report_from_the_running_engine(role_ui):
