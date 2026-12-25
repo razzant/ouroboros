@@ -115,7 +115,11 @@ def test_real_turn_rebuilds_after_captured_80128_refusal(tmp_path, monkeypatch, 
         assert ANSWER not in str(text)
         assert json.loads(raw)["error"] in str(text)
         assert not any(refused)
-        assert episode.tools._ctx.active_context_mode == "max"
+        # The work's own call is not rebuilt for a refusal of another kind. The wrap-up after it goes out in Nano: as it
+        # stands it is longer than the window this host reads of the server, and no pass would shorten it.
+        [own, repaired, *wrap_up] = [len(post["tools"]) for post in server.posts]
+        assert own == repaired > max(wrap_up) and observations[1] > 80_000 > max(observations[2:])
+        assert episode.tools._ctx.active_context_mode == "nano"
     else:
         assert ANSWER in str(text), (text, observations)
         assert delivered == [ANSWER], delivered

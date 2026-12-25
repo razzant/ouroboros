@@ -268,9 +268,9 @@ def test_first_contact_preference_reaches_the_next_real_chat_request(tmp_path, m
                     # E refuses the uncut view, but can hold its ordinary telling plus a real required book.
                     # M refuses its first two sends (the whole view, then memory's pass) and holds anything smaller
                     # than the second: the books rung, the Body Map at its parts, is the first request it accepts.
-                    # N holds nothing it is sent: since #4818's smaller standing schemas its smallest send is 83,428
-                    # (A1's held tellings 89,520, which 100,000 once refused), so its limit sits well under that.
-                    self.limit = {"enough": raw - 1_000, "maps": 0, "none": 60_000}[scenario]
+                    # N holds nothing it is sent, the round's last step in Nano (37,672) included; a server of 60,000,
+                    # which holds that one, answers there (``test_nano_overflow_recovery``'s unread windows).
+                    self.limit = {"enough": raw - 1_000, "maps": 0, "none": 30_000}[scenario]
                 elif scenario == "maps" and len(self.wire) == 1:
                     self.limit = raw  # memory's pass is refused at its own size; a smaller request is held
                 rooms = tuple(i for i in range(16) if room_needle(FIRST_ROOM + i) in text)
@@ -280,7 +280,7 @@ def test_first_contact_preference_reaches_the_next_real_chat_request(tmp_path, m
                     tools=sorted(tool["function"]["name"] for tool in body["tools"]), bible="owed on body changes" in text,
                     development="Hermetic preflight isolation" in text, story=len(rooms), rooms=rooms,
                     leads=text.count("settled its mock work"),  # every room's telling lead (``told_page``)
-                    cap=body.get("max_tokens"), owner="fixture 3896" in text,
+                    cap=body.get("max_tokens"), owner="fixture 3896" in text, nano="this task runs in Nano" in text,
                     facts=re.findall(r"\[CONTEXT_FACTS\][^|]+\| mode ([^|]+)", text)))
                 if raw >= self.limit:
                     raise StubHttpError(400, "Prompt too long")
@@ -346,10 +346,13 @@ def test_first_contact_preference_reaches_the_next_real_chat_request(tmp_path, m
                 keyed(dispatch_key)
             text, usage, _ = _run(SimpleNamespace(plan=plan, task=task, drive=drive, tools=registry))
             assert (ANSWER in str(text)) is answered, (server.wire, usage.get("_last_llm_error"))
-            # Recovery steps memory and the Body Map, never a tool: every request of this chat carries the same tools.
-            assert len({tuple(row["tools"]) for row in server.wire[start:]}) == 1, server.wire[start:]
+            # Recovery steps memory and the Body Map, never a tool: every request of this chat carries the same tools, until
+            # the round's last step: a server that held nothing above Nano is asked in Nano, with Nano's own.
+            above = [row for row in server.wire[start:] if not row["nano"]]
+            assert len({tuple(row["tools"]) for row in above}) == 1 and server.wire[start:start + len(above)] == above, server.wire[start:]
+            assert (len(server.wire) - start > len(above)) is (scenario == "none"), server.wire[start:]
             sends[room] = registry._ctx.context_fit_plan
-            return plan, server.wire[start:], dispatch_target(task["model"], settings), str(text)
+            return plan, above, dispatch_target(task["model"], settings), str(text)
 
         sends = {}
 
@@ -1003,7 +1006,8 @@ def test_a_measured_second_pass_cannot_hide_an_unhelpful_book_switch(tmp_path, m
 @pytest.mark.parametrize("refused", [False, True])
 def test_a_just_chosen_body_pays_last_and_only_what_a_providers_refusal_left(monkeypatch, refused):
     """Owner 2A: an estimate never cuts a chosen read. After a provider's refusal memory, books and unasked
-    bodies go first; a chosen body that fits alone pays only what they left (everything when nothing measures it)."""
+    bodies go first; a chosen body that fits alone pays only what they left (everything when nothing measures it).
+    Once only chosen reads are left, the one that just came waits until no shown one yields, measured or not."""
     shed, chosen = {}, []
     monkeypatch.setattr(lmc, "_apply_refusal_step", lambda _ctx, step, _fit, _target, _slack=None: shed.get(step))
     monkeypatch.setattr(lmc, "_run_emergency_address_pass", lambda _ctx, _fit, *, rung, goal_tokens=None: (
@@ -1019,6 +1023,12 @@ def test_a_just_chosen_body_pays_last_and_only_what_a_providers_refusal_left(mon
         changed = lmc._apply_refusal_pass(_ctx(), steps, _fit(1), target, None, refused)
         assert chosen == (expected if refused else [])
         assert changed is bool(paid or chosen)
+    shed.clear()
+    for target in (None, 100_000):
+        for shown_yielded in (True, False):
+            chosen.clear()
+            lmc._apply_refusal_pass(_ctx(), lmc.READ_PASSES[1], _fit(1), target, None, refused, earlier_change=shown_yielded)
+            assert chosen == ([("chosen_bodies", target)] if refused and not shown_yielded else [])
 
 
 def _books_core(tmp_path, form="parts"):

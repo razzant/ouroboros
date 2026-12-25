@@ -885,7 +885,7 @@ def held_primary_view(owner, plan, start_mode, *, model: str, use_local: bool, r
     primary's model with another account keeps the view it is shown, as before. The primary and the target are the
     models their roles resolve to under the owner's wait-card choices, while the acting pair is the route that showed
     the view (a card writes its choice before this rebind). A switch on the same route (account rotation, a wait's
-    reprepare) or to a primary whose model changed meanwhile never raises the mode. The hold is in memory only;
+    reprepare) or to a primary whose model changed meanwhile never raises Low to Max. The hold is in memory only;
     after a restart a return keeps the acting view.
     """
     primary = getattr(owner, "primary_route", None)
