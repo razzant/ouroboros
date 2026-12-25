@@ -631,7 +631,7 @@ class LLMClient(
         return runtime_setting("OUROBOROS_MODEL", OPENROUTER_DEFAULTS["main"])
 
     def available_models(self) -> List[str]:
-        """Return list of available models from env (for switch_model tool schema)."""
+        """Main's and Light's models: the two a work moves between by itself (``switch_model``)."""
         main = self.default_model()
         light = runtime_setting("OUROBOROS_MODEL_LIGHT", "")
         models = [main]

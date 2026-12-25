@@ -169,7 +169,7 @@ def test_return_request_keeps_fallback_until_its_own_accepted_reply(monkeypatch,
     departed = ctx.event_queue.get()["lead"]
     assert _switch_model(ctx, primary=action).startswith("OK:")
     assert leads.lead_fact(ctx) == departed  # requesting is not returning
-    assert "Unknown model" in _switch_model(ctx, model="openai::not-configured")
+    assert "Nothing was switched" in _switch_model(ctx, model="openai::not-configured")
     assert leads.lead_fact(ctx) == departed  # a refused switch changes nothing
     if explicit_switch:
         assert _switch_model(ctx, model=C).startswith("OK:")  # same tool batch, before the boundary

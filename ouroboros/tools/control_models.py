@@ -111,6 +111,10 @@ def known_models() -> list[dict]:
     return list(rows.values())
 
 
+UNLISTED = ("Model id not verified: used as typed. Local configuration and available host-cached catalogues only; "
+            "no live catalog check.")
+
+
 def resolve_model(model: str, *, model_as_typed: bool = False) -> tuple[dict, str]:
     """Known ids pass; suggestions ask for a choice or explicit use of the typed id.
 
@@ -158,7 +162,7 @@ def resolve_model(model: str, *, model_as_typed: bool = False) -> tuple[dict, st
             return choice, "Model id not verified: used as typed. " + suggestions + "\nNo live catalog check."
         raise ValueError("Model id is not verified. " + suggestions
                          + "\nPass an exact known route or model_as_typed=true to use this id as typed. No live catalog check.")
-    return choice, "Model id not verified: used as typed. Local configuration and available host-cached catalogues only; no live catalog check."
+    return choice, UNLISTED
 
 
 def _cited_choice(basis):
@@ -174,12 +178,39 @@ def own_choice_refusal(ctx) -> str:
 
     if not cyber_pro(ctx):
         return ("primary='set' is my own choice of this work's model, and only Cyber Pro allows it. Here cite your human's "
-                "words, press or its row address in owner_words, or pass an available model without primary.")
+                "words, press or its row address in owner_words, or pass Main's or Light's model without primary.")
     picked = getattr(getattr(ctx, "model_wait_context", None), "overrides", None) or {}  # their picks on this work's wait cards:
     theirs = (work_choice(lead_snapshot((getattr(ctx, "task_metadata", None) or {}).get("lead")))
               or (getattr(ctx, "primary_route", None) or {}).get("role") in picked  # one for the primary, or one acting now
               or (getattr(ctx, "route_choice", None) or {}).get("source") == "wait_card")
     return BINDING_REFUSAL.format(where="this work") if theirs else ""
+
+
+def beyond_main_and_light(asked: str = "") -> str:
+    """``switch_model``'s answer to a call that names no model, or one (``asked``) that a bare call does not take: Main's
+    and Light's names are what such a call reaches, never the whole list. It names the roads to every other model and
+    grants none: whether this very work may take one is answered by the call that takes it."""
+    from ouroboros.provider_connections import configured_connections
+    from ouroboros.provider_models import parse_model_route
+    from ouroboros.route_choice import following_route
+
+    near = ", ".join(dict.fromkeys(local_lane_label(*following_route(role)) for role in ("main", "light")))
+    roads = ("Any other model is your human's choice, cited in owner_words: scope='work' for this work, 'room' for its room, "
+             "'new' or 'main'; in Cyber Pro it can be your own, with primary='set'. Every call checks whether this work may.")
+    if not asked:
+        return (f"A call without anyone's word moves this work between the models of Main and Light: {near}. Pass model and/or "
+                "effort to switch, or primary='return'/'wait' to go back to this turn's primary route. These are not all it can "
+                f"run on. {roads} Part of a name lists the known routes that match it.")
+    try:
+        choice, found = resolve_model(asked)
+        route = parse_model_route(choice["model"], use_local=choice["use_local"])
+        if found == UNLISTED:
+            found = "No list of this host names that id, which says nothing against it."
+        if route.kind not in ("local", "claudexor") and (route.kind, route.connection) not in configured_connections():
+            found += f" No {route.kind} connection serves here now: Settings → Accounts and keys adds one."
+    except ValueError as exc:  # a role's name, or words that known routes match
+        found = str(exc)
+    return f"⚠️ Nothing was switched: a call without anyone's word takes only {near}. {roads} {found}"
 
 
 def _new_room_choice(ctx, choice: dict, scope: str, cited: bool) -> tuple[dict, str]:

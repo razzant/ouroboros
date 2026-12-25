@@ -737,7 +737,7 @@ def _cut_tier(messages, group, superseded, listed=()):
 
 
 def _restated_host_kinds():
-    """Host state its producer appends again unchanged whenever no visible copy states it: the roster chain and skill
+    """Host state its producer appends again unchanged whenever no visible copy states it: roster notes and skill
     snapshots. The facts row and the clock are sampled afresh for every request instead."""
     from ouroboros.peer_roster import ROSTER_SNAPSHOT_NAME, ROSTER_UPDATE_NAME
     from ouroboros.skill_context_snapshot import SNAPSHOT_KIND
@@ -947,7 +947,7 @@ def _cut_units(messages, *, usable_input=None, density=1.0, standing=()):
 
     Protected: the core and assignment, the mind's and a predecessor's notes, chosen reads with their whole exchange
     (when they fit known usable input alone) and restored reads, current review decisions and feedback, current host
-    state its producer would send again unchanged (the roster chain, skill snapshots, mark changes, the newest list of
+    state its producer would send again unchanged (roster notes, skill snapshots, mark changes, the newest list of
     held quote handles and a return's row no later row states anew: cutting them frees nothing; an earlier facts row,
     clock or list pays, each request samples its own facts and clock),
     earlier cut records (folded into the new one), the newest owner turn with the citation and return context beside
