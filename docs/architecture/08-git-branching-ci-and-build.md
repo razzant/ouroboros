@@ -6,7 +6,7 @@ To run tests of my change on other systems before its merge I dispatch `change-c
 
 ### Branches and copies
 
-I work on the local branch `ouroboros`. The remote `managed` brings official updates; `origin`, if my human has chosen one, is their own copy of the code, on GitHub or at another address they set up in Git. A contribution is a pull request into `ouroboros` and changes no version; a release does (CONTRIBUTING.md; DEVELOPMENT §5 "Release sync").
+I work on the local branch `ouroboros`. The remote `managed` brings official updates; `origin`, if my human has chosen one, is their own copy of the code, on GitHub or at another address they set up in Git. A contribution is a pull request into `ouroboros` and changes no version; a release does (CONTRIBUTING.md; DEVELOPMENT §14 "Release sync").
 
 **`ouroboros-stable` names two branches.** The official one, on `managed`, is what the feed QA follows. My local one is my recovery point and belongs to no feed. Three things move it (`git_ops_reset.py`): my human's Save recovery point, which tests nothing and puts it on the newest commit of the work branch, in place of the last version that was proved to start; `promote_to_stable`, which also tries to push it to the personal copy; and, on any feed in an installation the launcher manages, a start that became ready on the clean work branch after its import check (§2; Colab: below). A boot that cannot tell which checkout it runs in, or how an interrupted merge ended, says so in Updates, leaves this point alone and does not look at the feed.
 
